@@ -48,6 +48,10 @@ superseded_by: N/A
 - `wiki_retrieval.command_search` invokes `raw_fallback_lane` when raw fallback
   is requested and all requested wiki lanes are empty. Raw candidates appear
   separately in `lanes.raw.anchors`.
+- `vault_config_lock.retrieval_lock` coordinates SQLite mode transitions and
+  index and configuration writers through `state/retrieval.lock`.
+- `reindex_sqlite_operational.sqlite_write_lock` rechecks that the vault's
+  schema is installed after acquiring the lock.
 - `reindex_sqlite_operational.rebuild`: streams generated-wiki page bodies,
   retains only page metadata, and checks exact source content before atomic
   publication.

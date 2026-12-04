@@ -8,7 +8,7 @@ import datetime as dt
 import runpy
 import shutil
 import sys
-from contextlib import closing, nullcontext
+from contextlib import closing
 from pathlib import Path
 
 
@@ -22,15 +22,8 @@ def write_text(path: Path, content: str) -> None:
 
 
 def gitignore_text() -> str:
-    return """.venv/
-__pycache__/
-*.pyc
-.DS_Store
-.omx/
-.gstack/
-state/*.sqlite
-state/retrieval_config.json
-"""
+    return "\n".join((".venv/", "__pycache__/", "*.pyc", ".DS_Store", ".omx/",
+                      ".gstack/", *RETRIEVAL_IGNORES, ""))
 
 
 def sqlite_operational_schema_sql() -> str:
@@ -178,8 +171,8 @@ def retrieval_contract(sqlite_enabled: bool = True) -> str:
 
 - SQLite retrieval was not enabled during bootstrap.
 - Markdown remains the complete truth and reading surface.
-- SQLite may be enabled later by installing the active retrieval helpers intentionally; it is not required for wiki maintenance.
-- Final workflow output reports retrieval as `not_enabled`; canonical Markdown completion remains independent.
+- To enable retrieval, run the current `llm-wiki-bootstrap` script with `--force --sqlite on`. It installs the helpers and the SQL schema. Build the wiki index before searching.
+- While the SQLite bundle is absent, workflow output reports retrieval as `not_enabled`. Canonical Markdown completion remains independent.
 """
     return """
 
@@ -200,12 +193,12 @@ def retrieval_contract(sqlite_enabled: bool = True) -> str:
   explicitly when desired, or fall back to reading Markdown directly.
 - Pages at or below the default 64 KiB threshold stay whole. Larger pages split at Markdown headings, with paragraph fallback for oversized sections.
 - `search --mode lexical` is the dependable default: exact title/path, FTS5, then bounded wikilinks.
-- From the vault root, use `python3 scripts/wiki_retrieval.py --repo-root . search "<query>" --mode auto` for wiki lookup. It reads lexical candidates first and adds semantic candidates when ONNX is configured and vectors exist.
-- For raw fallback, add Markdown under `raw/` and run `python3 scripts/raw_retrieval.py rebuild`. Add `--raw-fallback` to the wiki query to consult this separate index only when all requested wiki lanes are empty. Raw candidates retain their own rank.
+- From the vault root, run `python3 scripts/wiki_retrieval.py rebuild` before the first wiki search. Then use `python3 scripts/wiki_retrieval.py --repo-root . search "<query>" --mode auto`. It reads lexical candidates first and attempts semantic retrieval when ONNX is configured and vectors exist.
+- For raw fallback, build the wiki index first. Add Markdown under `raw/` and run `python3 scripts/raw_retrieval.py rebuild`. Add `--raw-fallback` to the wiki query to consult this separate index only when all requested wiki lanes are empty. Raw candidates retain their own rank.
 - `search --mode semantic` is an optional local ONNX cosine-similarity candidate lane. Similarity candidates are not accepted evidence.
 - `search --mode both` keeps lexical and semantic ranks separate, applies deterministic page/chunk deduplication, and still succeeds when ONNX or semantic vectors are unavailable.
 - Run `refresh` once after the final canonical writer. It atomically rebuilds lexical state, reuses compatible vectors, and embeds only missing chunks when local model artifacts are configured.
-- Save vault-local paths with `configure --model-path models/model.onnx --tokenizer-path models/tokenizer.json`, then run `refresh`. Check `semantic_status: ready` on refresh and `semantic_lane: ready` on search. The README lists the optional Python packages and setup commands. Command-line options override environment variables such as `WIKI_ONNX_MODEL` and `WIKI_TOKENIZER`, which override saved settings. Local ONNX uses zero API tokens.
+- Save vault-local paths with `configure --model-path models/model.onnx --tokenizer-path models/tokenizer.json`, then run `refresh`. Check `semantic_status` on refresh and `semantic_lane` on search. The README lists the optional Python packages and setup commands. Command-line options override environment variables such as `WIKI_ONNX_MODEL` and `WIKI_TOKENIZER`, which override saved settings. Local ONNX uses zero API tokens.
 - Workflow completion reports `wiki_complete` separately from derived `retrieval_ready` and semantic status; optional retrieval failure never reverses canonical Markdown completion.
 - The runtime uses no reciprocal-rank fusion (RRF), never compares BM25 with cosine, and never requires ONNX for ingest or query completion.
 - Lexical search and wikilink traversal reuse one structurally compatible SQLite connection and return `freshness: unchecked` candidates; reopen the listed Markdown paths before relying on their content as evidence.
@@ -220,14 +213,21 @@ def retrieval_readme(sqlite_enabled: bool = True) -> str:
 
 ## Retrieval
 
-This workspace was created without the optional SQLite retrieval helpers. Markdown remains the complete truth and reading surface. Final workflow completion reports retrieval as `not_enabled`. If SQLite was previously enabled, saved ONNX settings are retained for use when it is enabled again.
+This workspace starts without the optional SQLite retrieval helpers. To enable
+the helpers and schema, run the current `llm-wiki-bootstrap` script with `--force --sqlite on`
+against this vault. Rebuild the wiki index before searching and build the raw
+index separately for raw search. Workflow completion reports `not_enabled`
+while the SQLite bundle is absent. Saved ONNX settings are used when SQLite
+is enabled again.
 """
     return """
 
 ## Markdown-Derived Retrieval
 
-From the vault root, use the loop's Python 3 environment to build and query
-the wiki index.
+From the vault root, use the loop's Python 3 executable for package installation
+and retrieval. Examples use `python3`. Use `python` instead if that is the
+executable in your activated environment. Add a page under `wiki/concepts/`
+to try the search with known content.
 
 ```bash
 python3 scripts/wiki_retrieval.py rebuild
@@ -235,8 +235,8 @@ python3 scripts/wiki_retrieval.py search "your query" --mode auto
 ```
 
 To enable the semantic lane, supply a local ONNX model and matching tokenizer.
-Keep external weight files at the locations referenced by the model. Supply
-your artifact paths and any required query and document prefixes to `configure`.
+Keep inference weight files at the locations referenced by the model. Supply
+your artifact paths to `configure`.
 
 ```bash
 python3 -m pip install onnx onnxruntime tokenizers numpy
@@ -245,11 +245,14 @@ python3 scripts/wiki_retrieval.py refresh
 python3 scripts/wiki_retrieval.py search "your query" --mode both
 ```
 
-Check for `semantic_status: ready` in the refresh output and `semantic_lane: ready`
-in the query output. With `--mode auto`, lexical lookup also works before setup.
+When required by your model, include distinct query and document prefixes in
+`configure`, for example `--query-prefix "query: " --document-prefix "passage: "`.
+Check `semantic_status` in the refresh output and `semantic_lane` in the query
+output. A query that ran semantic retrieval reports `semantic_lane: ready`.
+Auto mode can return lexical results on its own.
 
-After adding source Markdown under `raw/`, build the separate raw index before
-using fallback.
+For raw fallback, build the wiki index first. Build the raw index separately
+after adding source Markdown under `raw/`.
 
 ```bash
 python3 scripts/raw_retrieval.py rebuild
@@ -294,12 +297,23 @@ def ensure_safe_target(target: Path, force: bool) -> None:
     if has_entries and not force:
         raise SystemExit(
             f"Refusing to scaffold into non-empty directory: {target}\n"
-            "Use --force only if you intentionally want to overwrite scaffold files."
+            "Use --force to install or remove retrieval helpers in an existing vault."
         )
 
 
 ACTIVE_PROFILE = "wiki-only"
 ARCHIVED_PROFILES = ("wiki-plus-ontology", "llm-first-ontology")
+RETRIEVAL_HELPERS = (
+    "reindex_sqlite_operational.py",
+    "wiki_retrieval.py",
+    "raw_retrieval.py",
+    "vault_config_lock.py",
+)
+RETRIEVAL_IGNORES = (
+    "state/*.sqlite",
+    "state/retrieval_config.json",
+    "state/retrieval.lock",
+)
 
 
 def wiki_only_agents_md(sqlite_enabled: bool = True) -> str:
@@ -1263,26 +1277,38 @@ def scaffold(
             f"({archived}); create a wiki-only workspace instead"
         )
     ensure_safe_target(target, force)
-    admission = nullcontext()
-    if (target / "AGENTS.md").is_file():
-        # Load the gate shipped with this bootstrap, never a target vault's code.
-        gate = runpy.run_path(str(Path(__file__).with_name("vault_config_lock.py")))
-        admission = gate["config_admission"](target)
-    with admission:
-        if force and not sqlite_enabled:
-            lock_path = target / "state" / "retrieval_config_lock.sqlite"
-            if lock_path.exists():
-                import sqlite3
+    if not any(target.iterdir()):
+        _write_scaffold(target, sqlite_enabled)
+        _sync_retrieval(target, sqlite_enabled)
+        return
 
-                # Existing configure transactions complete before the schema or lock
-                # is removed. New writers must pass the admission gate above.
-                with closing(sqlite3.connect(lock_path)) as lock:
-                    lock.execute("BEGIN EXCLUSIVE")
-                lock_path.unlink()
-        _write_scaffold(target, force, sqlite_enabled)
+    # The bootstrap can also be imported directly from this file. Load its own
+    # lock helper without a dependency on the caller's import path.
+    gate = runpy.run_path(str(Path(__file__).with_name("vault_config_lock.py")))
+    with gate["retrieval_lock"](target):
+        _retire_legacy_config_lock(target)
+        _write_scaffold(target, sqlite_enabled)
+        _sync_retrieval(target, sqlite_enabled)
 
 
-def _write_scaffold(target: Path, force: bool, sqlite_enabled: bool) -> None:
+def _retire_legacy_config_lock(target: Path) -> None:
+    lock_path = target / "state" / "retrieval_config_lock.sqlite"
+    if not lock_path.exists():
+        return
+    import sqlite3
+
+    # Wait for old writers already using the legacy DB. Old tools still
+    # awaiting admission must be stopped before switching to the new helpers.
+    try:
+        with closing(sqlite3.connect(lock_path)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+    except sqlite3.DatabaseError as exc:
+        if exc.sqlite_errorcode not in (sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT):
+            raise OSError(f"cannot retire legacy retrieval lock {lock_path}: {exc}") from exc
+    lock_path.unlink(missing_ok=True)
+
+
+def _write_scaffold(target: Path, sqlite_enabled: bool) -> None:
     date = today()
     directories = [
         target / "raw" / "inbox",
@@ -1301,41 +1327,52 @@ def _write_scaffold(target: Path, force: bool, sqlite_enabled: bool) -> None:
         target / "wiki" / "timelines",
     ]
 
-    if sqlite_enabled:
-        directories.append(target / "templates" / "llm-wiki-three-layer")
-
     for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
 
-    write_text(target / "AGENTS.md", wiki_only_agents_md(sqlite_enabled))
-    write_text(target / "README.md", readme(target, sqlite_enabled))
-    write_text(target / ".gitignore", gitignore_text())
-    write_text(target / "scripts" / "llm_wiki.py", llm_wiki_py())
+    scaffold_files = {
+        "AGENTS.md": wiki_only_agents_md(sqlite_enabled),
+        "README.md": readme(target, sqlite_enabled),
+        ".gitignore": gitignore_text(),
+        "scripts/llm_wiki.py": llm_wiki_py(),
+        "templates/source_page_template.md": source_template(),
+        "wiki/_meta/dashboard.md": dashboard_md(date),
+        "wiki/_meta/index.md": index_md(date),
+        "wiki/_meta/log.md": log_md(date),
+    }
+    for relative, content in scaffold_files.items():
+        path = target / relative
+        if not path.exists() and not path.is_symlink():
+            write_text(path, content)
+
+    ignore = target / ".gitignore"
+    content = ignore.read_bytes()
+    existing_lines = set(content.splitlines())
+    rules = [line.encode() for line in RETRIEVAL_IGNORES]
+    missing = [line for line in rules if line not in existing_lines]
+    if missing:
+        with ignore.open("ab") as stream:
+            if content and not content.endswith(b"\n"):
+                stream.write(b"\n")
+            stream.write(b"\n".join(missing) + b"\n")
+
+
+def _sync_retrieval(target: Path, sqlite_enabled: bool) -> None:
+    schema = target / "templates" / "llm-wiki-three-layer" / "sqlite_operational.schema.sql"
     if sqlite_enabled:
-        for helper in ("reindex_sqlite_operational.py", "wiki_retrieval.py", "raw_retrieval.py", "vault_config_lock.py"):
+        for helper in RETRIEVAL_HELPERS:
             shutil.copyfile(Path(__file__).with_name(helper), target / "scripts" / helper)
-        write_text(target / "templates" / "llm-wiki-three-layer" / "sqlite_operational.schema.sql", sqlite_operational_schema_sql())
-    elif force:
-        for managed_path in (
-            target / "scripts" / "reindex_sqlite_operational.py",
-            target / "scripts" / "wiki_retrieval.py",
-            target / "scripts" / "raw_retrieval.py",
-            target / "scripts" / "vault_config_lock.py",
-            target
-            / "templates"
-            / "llm-wiki-three-layer"
-            / "sqlite_operational.schema.sql",
-            target / "state" / "wiki_index.sqlite",
-            target / "state" / "raw_index.sqlite",
-        ):
-            managed_path.unlink(missing_ok=True)
-        sqlite_template_dir = target / "templates" / "llm-wiki-three-layer"
-        if sqlite_template_dir.is_dir() and not any(sqlite_template_dir.iterdir()):
-            sqlite_template_dir.rmdir()
-    write_text(target / "templates" / "source_page_template.md", source_template())
-    write_text(target / "wiki" / "_meta" / "dashboard.md", dashboard_md(date))
-    write_text(target / "wiki" / "_meta" / "index.md", index_md(date))
-    write_text(target / "wiki" / "_meta" / "log.md", log_md(date))
+        write_text(schema, sqlite_operational_schema_sql())
+        return
+
+    for database in ("wiki_index.sqlite", "raw_index.sqlite"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            (target / "state" / f"{database}{suffix}").unlink(missing_ok=True)
+    for helper in RETRIEVAL_HELPERS:
+        (target / "scripts" / helper).unlink(missing_ok=True)
+    schema.unlink(missing_ok=True)
+    if schema.parent.is_dir() and not any(schema.parent.iterdir()):
+        schema.parent.rmdir()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1346,7 +1383,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("on", "off"),
         help="Include the optional derived SQLite retrieval tools. Interactive runs ask when omitted; non-interactive runs default to on.",
     )
-    parser.add_argument("--force", action="store_true", help="Allow writing scaffold files into a non-empty directory.")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="Install or remove retrieval helpers in an existing directory while preserving its Markdown.",
+    )
     return parser
 
 
@@ -1367,12 +1407,16 @@ def main() -> int:
     args = parser.parse_args()
     target = Path(args.target).expanduser().resolve()
     sqlite_enabled = resolve_sqlite_choice(args.sqlite)
-    scaffold(
-        target,
-        args.force,
-        profile=ACTIVE_PROFILE,
-        sqlite_enabled=sqlite_enabled,
-    )
+    try:
+        scaffold(
+            target,
+            args.force,
+            profile=ACTIVE_PROFILE,
+            sqlite_enabled=sqlite_enabled,
+        )
+    except OSError as exc:
+        print(f"Wiki scaffold error: {exc}", file=sys.stderr)
+        return 2
     sqlite_status = "on" if sqlite_enabled else "off"
     print(f"Scaffolded wiki-only LLM Wiki workspace at {target} with sqlite={sqlite_status}")
     return 0

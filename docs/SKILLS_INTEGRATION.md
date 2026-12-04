@@ -26,17 +26,28 @@ Install all three with `python3 scripts/manage_skills.py install`. Copying only 
 
 Use the directory containing the bootstrap skill's `SKILL.md` for
 `<SKILL_DIR>`. Replace `/absolute/path/to/vault` with the new vault's location.
+Use the loop's Python 3 executable for package installation and retrieval.
+Examples use `python3`. Use `python` instead if that is the executable in your
+activated environment.
 
 ```bash
 python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" "/absolute/path/to/vault" --sqlite on
 cd "/absolute/path/to/vault"
 ```
 
-For optional semantic search, activate the Python 3 environment used to run
-`llm-wiki-loop`. Supply the ONNX model, its matching tokenizer and any external
-weight files in the locations referenced by the model. Replace the example
-paths below with yours. Paths saved by `configure` may be relative to the vault.
-Include query and document prefixes if required by your model.
+Create a page under `wiki/concepts/` to try the search with known content.
+Initialize the wiki index before any wiki search, including raw fallback.
+
+```bash
+python3 scripts/wiki_retrieval.py rebuild
+python3 scripts/wiki_retrieval.py search "your query"
+```
+
+For optional semantic search, supply an ONNX model, its matching tokenizer,
+and any inference weight files in the locations referenced by the model.
+Replace the example paths with yours. Paths saved by `configure` may be
+relative to the vault. Inference uses verified temporary copies, so the
+temporary directory needs space for the model, inference weights, and tokenizer.
 
 ```bash
 python3 -m pip install onnx onnxruntime tokenizers numpy
@@ -45,10 +56,17 @@ python3 scripts/wiki_retrieval.py refresh
 python3 scripts/wiki_retrieval.py search "your query" --mode auto
 ```
 
-Check the JSON output. A completed embedding refresh reports
-`semantic_status: ready`, and a query that ran semantic search reports
-`semantic_lane: ready`. Auto mode can still return lexical results if semantic
-search is unavailable. The loop's final refresh uses the same vault settings.
+When the model requires distinct query and document prefixes, include flags
+such as `--query-prefix "query: " --document-prefix "passage: "` in the
+`configure` command. Use the prefixes specified by your model.
+
+Check `semantic_status` in the refresh JSON and `semantic_lane` in the search
+JSON. A search that ran semantic retrieval reports `semantic_lane: ready`.
+The `status` and `doctor` commands report the recorded vector cohort and
+Markdown index state. The search command exercises the configured runtime.
+Auto mode can return lexical results on its own, and deduplication can leave
+a successful semantic lane with no additional candidates. The loop's final
+refresh uses the same vault settings.
 
 Raw fallback requires a separate index of the source Markdown under `raw/`.
 Rebuild it after adding source files.
@@ -66,10 +84,36 @@ skill leaves an existing vault's scripts on their original version. To upgrade
 a SQLite-enabled vault, finish pending retrieval and configuration commands,
 then copy `reindex_sqlite_operational.py`, `wiki_retrieval.py`,
 `raw_retrieval.py`, and `vault_config_lock.py` together from the bootstrap
-skill's `scripts/` into the vault's `scripts/`. Run `refresh` in the vault
-to regenerate vectors under the new preprocessing version. This upgrade needs
-no scaffold overwrite. Finish older configuration commands before the first
-SQLite-off transition as well. They predate the shared transition lock.
+skill's `scripts/` into the vault's `scripts/`. Add `state/retrieval.lock` to
+the vault's `.gitignore`. For semantic search, run the package installation
+command above in the loop's Python environment so it includes `onnx`. Run
+`refresh` in the vault to rebuild the index and regenerate incompatible vectors.
+The external-weight identity update rebuilds vectors for models with external
+data on the first refresh.
+The first refresh also rebuilds older vectors configured with `--pooling cls`.
+For token-level output, this pooling mode selects the first token marked in the
+attention mask, so left padding cannot occupy the selected position.
+
+## Switch SQLite on or off in an existing vault
+
+Finish any active commands from older versions of the retrieval helpers
+before switching modes. Use the bootstrap from the current skill installation.
+For example, replace the path below with the vault's location.
+
+```bash
+python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" "/absolute/path/to/vault" --force --sqlite off
+```
+
+This removes the installed SQLite helpers, the schema, and the derived wiki
+and raw databases. It preserves your Markdown, wiki index and log pages, and
+saved ONNX settings. The bootstrap keeps `state/retrieval.lock` across mode
+changes so retrieval writes and mode switches use the same lock. Keep this
+file in place.
+
+To re-enable retrieval, use `--force --sqlite on` against the same vault. Then
+run the wiki rebuild or refresh and, for raw search, the separate raw rebuild.
+The current mode is shown by the installed retrieval helpers and schema. An
+existing vault's onboarding files may still describe the mode chosen at creation.
 
 ## Skill references and repository retrieval
 

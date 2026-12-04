@@ -13,8 +13,10 @@ import struct
 import sys
 import tempfile
 import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 
@@ -50,6 +52,18 @@ DEFAULT_CHUNK_THRESHOLD = 64 * 1024
 SCHEMA_VERSION = "wiki-heading-index-v8"
 STRUCTURE_SCHEMA_VERSION = "markdown-structure-v1"
 FINITE_ATTESTATION_VERSION = "finite-nonzero-v2"
+# Keep whitespace-only Markdown available to lexical retrieval and byte-range
+# verification. It has no semantic content to embed or rank.
+SEMANTIC_WHITESPACE = (
+    " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+    "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+SEMANTIC_TEXT_SQL = (
+    "trim(c.content, char("
+    + ",".join(str(ord(character)) for character in SEMANTIC_WHITESPACE)
+    + ")) != ''"
+)
 PAGE_TYPE_BY_DIR = {
     "concepts": "concept",
     "entities": "entity",
@@ -726,7 +740,11 @@ def carry_forward_embeddings(
         }
         if columns != EMBEDDING_COLUMNS:
             return 0
-        current_chunks = dict(connection.execute("SELECT id, content_hash FROM chunks"))
+        current_chunks = dict(
+            connection.execute(
+                f"SELECT c.id, c.content_hash FROM chunks c WHERE {SEMANTIC_TEXT_SQL}"
+            )
+        )
         cohort_dimensions: dict[tuple[str, str, str], set[int]] = {}
         for row in source.execute(
             """
@@ -883,7 +901,36 @@ def attest_semantic_vectors(connection: sqlite3.Connection) -> str:
     return semantic_finite_attestation(connection)
 
 
+@contextmanager
+def sqlite_write_lock(repo_root: Path, *, allow_standalone_raw: bool = False):
+    schema = schema_path_for(repo_root)
+    spec = spec_from_file_location(
+        "vault_config_lock", Path(__file__).with_name("vault_config_lock.py")
+    )
+    if spec is None or spec.loader is None:
+        raise RebuildError("could not load the vault retrieval lock")
+    gate = module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    if allow_standalone_raw and not schema.is_file() and not gate.lock_path_for(repo_root).exists():
+        # Raw discovery can also index an independent collection. A vault that
+        # has switched off keeps its lock as evidence of the managed mode.
+        yield
+        return
+    if not schema.is_file():
+        raise RebuildError(f"write requires a SQLite-enabled wiki vault: {schema}")
+    with gate.retrieval_lock(repo_root):
+        if not schema.is_file():
+            raise RebuildError(f"write requires a SQLite-enabled wiki vault: {schema}")
+        yield
+
+
 def rebuild(repo_root: Path, threshold: int) -> tuple[int, int, Path]:
+    with sqlite_write_lock(repo_root):
+        return rebuild_locked(repo_root, threshold)
+
+
+def rebuild_locked(repo_root: Path, threshold: int) -> tuple[int, int, Path]:
+    """Build the derived wiki index while the caller holds sqlite_write_lock."""
     if threshold <= 0:
         raise ValueError("chunk threshold must be positive")
     schema = schema_path_for(repo_root).read_text(encoding="utf-8")
@@ -899,6 +946,7 @@ def rebuild(repo_root: Path, threshold: int) -> tuple[int, int, Path]:
     temporary_path = Path(temporary_name)
     temporary_path.unlink()
     chunk_count = 0
+    semantic_chunk_count = 0
     try:
         connection = sqlite3.connect(temporary_path)
         try:
@@ -968,6 +1016,9 @@ def rebuild(repo_root: Path, threshold: int) -> tuple[int, int, Path]:
                 )
                 connection.executemany("INSERT OR IGNORE INTO tags VALUES (?, ?)", tags)
                 chunk_count += len(chunks)
+                semantic_chunk_count += sum(
+                    bool(chunk.content.strip(SEMANTIC_WHITESPACE)) for chunk in chunks
+                )
             carry_forward_embeddings(connection, db_path)
             connection.executemany(
                 "INSERT INTO index_metadata VALUES (?, ?)",
@@ -985,6 +1036,7 @@ def rebuild(repo_root: Path, threshold: int) -> tuple[int, int, Path]:
                         attest_semantic_vectors(connection),
                     ),
                     ("chunk_threshold_bytes", str(threshold)),
+                    ("semantic_chunk_count", str(semantic_chunk_count)),
                     ("truth_source", "markdown"),
                     ("rebuildable", "true"),
                 ],

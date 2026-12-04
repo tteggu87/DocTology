@@ -178,11 +178,14 @@ changing that canonical contract after planning intentionally stales the batch.
 
 Resolve or create source identity without modifying `raw/`.
 
-Search the wiki first for existing coverage and affected pages. With SQLite enabled,
-use the same Python 3 environment as the loop and substitute the vault's absolute
-path for `<target-repo>`. To prepare raw fallback after adding Markdown under
-`raw/`, run `python3 "<target-repo>/scripts/raw_retrieval.py" --repo-root "<target-repo>" rebuild`.
-The absolute paths allow lookup from any working directory.
+Search the wiki first for existing coverage and affected pages. With SQLite
+enabled, use the loop's Python 3 executable and substitute the vault's absolute
+path for `<target-repo>`. Use `python` in the examples if that is the executable
+in your activated environment. If the wiki index has yet to be built, run
+`python3 "<target-repo>/scripts/wiki_retrieval.py" --repo-root "<target-repo>" rebuild`.
+For raw fallback, run `python3 "<target-repo>/scripts/raw_retrieval.py" --repo-root "<target-repo>" rebuild`
+after adding Markdown under `raw/`. The absolute paths allow lookup from any
+working directory.
 
 ```bash
 python3 "<target-repo>/scripts/wiki_retrieval.py" --repo-root "<target-repo>" search "<query>" --mode auto --raw-fallback

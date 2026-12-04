@@ -722,11 +722,14 @@ class WikiWorkflowGateTest(unittest.TestCase):
             root, _source = self.make_vault(Path(tmp))
             run = self.workflow.start_run(root, "raw/inbox/example.md")
             self.record_ready_completion(root, run["run_id"])
-            with mock.patch.object(
-                self.workflow,
-                "run_retrieval_refresh",
-                wraps=self.workflow.run_retrieval_refresh,
-            ) as refresh:
+            with (
+                mock.patch.dict(os.environ, {"WIKI_ONNX_MODEL": "", "WIKI_TOKENIZER": ""}),
+                mock.patch.object(
+                    self.workflow,
+                    "run_retrieval_refresh",
+                    wraps=self.workflow.run_retrieval_refresh,
+                ) as refresh,
+            ):
                 first = self.workflow.finish_run(root, run["run_id"])
                 second = self.workflow.finish_run(root, run["run_id"])
 

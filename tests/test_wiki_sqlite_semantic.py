@@ -823,6 +823,22 @@ class WikiSqliteSemanticTests(unittest.TestCase):
                 self.assertEqual(feed["input_ids"].rows[0], [0, expected, expected])
                 self.assertEqual(feed["attention_mask"].rows[0], [1, 0, 0])
 
+    def test_cls_pooling_rejects_output_with_no_attended_tokens(self) -> None:
+        provider = self.retrieval.OnnxSemanticProvider(
+            Path("model"), Path("tokenizer"), pooling="cls"
+        )
+        provider._numpy = FakeNumpy
+        provider._tokenizer = RecordingTokenizer(3)
+        provider._session = RecordingSession()
+        encoding = FakeEncoding(3)
+        encoding.attention_mask = [0, 0, 0]
+
+        with self.assertRaisesRegex(
+            self.retrieval.SemanticLaneUnavailable,
+            "CLS pooling requires an attended token",
+        ):
+            provider._infer_batch([encoding], 3)
+
     def test_prefix_and_pad_identity_distinguishes_legacy_padding(self) -> None:
         def identity(**kwargs):
             provider = self.retrieval.OnnxSemanticProvider(
@@ -1110,7 +1126,7 @@ class WikiSqliteSemanticTests(unittest.TestCase):
 
     def test_concurrent_configure_merges_updates_after_lock_release(self) -> None:
         first_ready, second_started = Event(), Event()
-        real_connect = sqlite3.connect
+        real_lock = self.retrieval.indexer.sqlite_write_lock
         real_write = self.retrieval.write_onnx_config
 
         def write(path, config):
@@ -1119,15 +1135,10 @@ class WikiSqliteSemanticTests(unittest.TestCase):
                 self.assertTrue(second_started.wait(5), "second writer never started")
             real_write(path, config)
 
-        def connect(*args, **kwargs):
-            connection = real_connect(*args, **kwargs)
+        def lock(repo_root):
             if first_ready.is_set():
-                connection.set_trace_callback(
-                    lambda sql: (
-                        second_started.set() if sql == "BEGIN IMMEDIATE" else None
-                    )
-                )
-            return connection
+                second_started.set()
+            return real_lock(repo_root)
 
         def update(flag, value):
             args = self.retrieval.build_parser().parse_args(["configure", flag, value])
@@ -1135,7 +1146,7 @@ class WikiSqliteSemanticTests(unittest.TestCase):
 
         with (
             mock.patch.object(self.retrieval, "write_onnx_config", side_effect=write),
-            mock.patch.object(self.retrieval.sqlite3, "connect", side_effect=connect),
+            mock.patch.object(self.retrieval.indexer, "sqlite_write_lock", side_effect=lock),
             mock.patch.object(self.retrieval, "emit"),
             ThreadPoolExecutor(max_workers=2) as workers,
         ):
@@ -1418,6 +1429,265 @@ class WikiSqliteSemanticTests(unittest.TestCase):
                    JOIN pages p ON p.id = d.page_id"""
             )
             return {title: struct.unpack("<2f", vector) for title, vector in rows}
+
+    @unittest.skipUnless(HAS_ONNX_PACKAGES, "requires the local ONNX dependencies")
+    def test_cls_pooling_skips_padding_and_reembeds_legacy_vectors(self) -> None:
+        import onnx
+        from onnx import TensorProto, helper
+        from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+        model = self.root / "cls.onnx"
+        graph = helper.make_graph(
+            [helper.make_node("Gather", ["weights", "input_ids"], ["hidden_states"])],
+            "per_token_embeddings",
+            [
+                helper.make_tensor_value_info(
+                    "input_ids", TensorProto.INT64, ["batch", 7]
+                )
+            ],
+            [
+                helper.make_tensor_value_info(
+                    "hidden_states", TensorProto.FLOAT, ["batch", 7, 2]
+                )
+            ],
+            [
+                helper.make_tensor(
+                    "weights", TensorProto.FLOAT, [3, 2], [1, 1, 0, 1, 1, 0]
+                )
+            ],
+        )
+        onnx.save_model(
+            helper.make_model(
+                graph, ir_version=8, opset_imports=[helper.make_opsetid("", 13)]
+            ),
+            model,
+        )
+        tokenizer_path = self.root / "cls-tokenizer.json"
+        tokenizer = Tokenizer(
+            models.WordLevel({"[UNK]": 0, "[PAD]": 1, "[CLS]": 2}, unk_token="[UNK]")
+        )
+        tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        tokenizer.post_processor = processors.TemplateProcessing(
+            single="[CLS] $A", special_tokens=[("[CLS]", 2)]
+        )
+        tokenizer.enable_padding(direction="left", pad_id=1, length=7)
+        tokenizer.save(str(tokenizer_path))
+        query = tokenizer.encode("Alpha")
+        self.assertEqual(query.ids[0], 1)
+        self.assertEqual(query.ids[query.attention_mask.index(1)], 2)
+        self.run_cli(
+            "configure",
+            "--model-path",
+            model.name,
+            "--tokenizer-path",
+            tokenizer_path.name,
+            "--pooling",
+            "cls",
+        )
+
+        # The former CLI pooled index 0, so both left-padded pages stored PAD.
+        legacy_embedder = mock.Mock(spec=["embed"])
+        legacy_embedder.embed.side_effect = lambda texts: [[0.0, 1.0] for _ in texts]
+        legacy_identity = (
+            "preprocess:max_sequence_length=512;output_index=0;pooling=cls;padding=v2"
+        )
+        with closing(sqlite3.connect(self.root / "state/wiki_index.sqlite")) as db:
+            db.row_factory = sqlite3.Row
+            self.retrieval.persist_embeddings(
+                db,
+                legacy_embedder,
+                f"onnx:{model.name}:{hashlib.sha256(model.read_bytes()).hexdigest()}",
+                f"tokenizer:{tokenizer_path.name}:{hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()}",
+                legacy_identity,
+            )
+        self.assertEqual(self.stored_page_vectors(), {"Alpha": (0, 1), "Beta": (0, 1)})
+        self.run_cli("semantic", "Alpha", expected_returncode=1)
+
+        refreshed = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(
+            (refreshed["embedded_chunks"], refreshed["reused_chunks"]), (2, 0)
+        )
+        expected = {"Alpha": (1, 0), "Beta": (1, 0)}
+        self.assertEqual(self.stored_page_vectors(), expected)
+        result = json.loads(self.run_cli("semantic", "Alpha").stdout)
+        self.assertTrue(result["results"])
+        self.assertTrue(all(row["semantic_score"] == 1.0 for row in result["results"]))
+        reused = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual((reused["embedded_chunks"], reused["reused_chunks"]), (0, 2))
+
+        tokenizer.enable_padding(direction="right", pad_id=1, length=7)
+        tokenizer.save(str(tokenizer_path))
+        right_padded = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(right_padded["semantic_status"], "ready")
+        self.assertEqual(
+            (right_padded["embedded_chunks"], right_padded["reused_chunks"]), (2, 0)
+        )
+        self.assertEqual(self.stored_page_vectors(), expected)
+
+    @unittest.skipUnless(HAS_ONNX_PACKAGES, "requires the local ONNX dependencies")
+    def test_blank_markdown_remains_lexical_and_does_not_enter_semantic_cohort(
+        self,
+    ) -> None:
+        self.configure_padding_sensitive_model(external=False)
+        self.run_cli("refresh")
+        baseline = self.stored_page_vectors()
+        draft = self.root / "wiki/concepts/draft.md"
+        draft.write_text(" \t\u3000\n", encoding="utf-8")
+
+        result = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual((result["chunks"], result["reused_chunks"]), (3, 2))
+        self.assertEqual(result["semantic_status"], "ready")
+        self.assertEqual(self.stored_page_vectors(), baseline)
+        lexical = json.loads(
+            self.run_cli("search", "draft", "--mode", "lexical").stdout
+        )
+        self.assertEqual(
+            [row["path"] for row in lexical["results"]], ["wiki/concepts/draft.md"]
+        )
+        semantic = json.loads(self.run_cli("semantic", "Alpha").stdout)
+        self.assertEqual(
+            [row["title"] for row in semantic["results"]], ["Alpha", "Beta"]
+        )
+        self.run_cli("doctor")
+
+        # A forged metadata count cannot make a partial cohort searchable.
+        with closing(sqlite3.connect(self.root / "state/wiki_index.sqlite")) as db, db:
+            db.execute(
+                "DELETE FROM chunk_embeddings WHERE chunk_id IN "
+                "(SELECT c.id FROM chunks c JOIN documents d ON c.document_id = d.id "
+                "WHERE d.path = 'wiki/concepts/beta.md')"
+            )
+            db.execute(
+                "UPDATE index_metadata SET value = '1' WHERE key = 'semantic_chunk_count'"
+            )
+        rejected = self.run_cli("semantic", "Alpha", expected_returncode=1)
+        self.assertIn("cohort is incomplete", json.loads(rejected.stdout)["reason"])
+        self.run_cli("doctor", expected_returncode=1)
+
+    @unittest.skipUnless(HAS_ONNX_PACKAGES, "requires the local ONNX dependencies")
+    def test_reused_vectors_do_not_bypass_model_bounds_or_runtime_import(self) -> None:
+        self.configure_padding_sensitive_model(external=False, input_shape=(2, 5))
+        self.assertEqual(
+            json.loads(self.run_cli("refresh").stdout)["semantic_status"], "ready"
+        )
+        baseline = self.stored_page_vectors()
+        with mock.patch(
+            "onnxruntime.InferenceSession", side_effect=AssertionError("no inference")
+        ):
+            reused = self.invoke("refresh")
+        self.assertEqual(reused["semantic_status"], "ready")
+        self.assertEqual((reused["embedded_chunks"], reused["reused_chunks"]), (0, 2))
+
+        self.run_cli("configure", "--batch-size", "1")
+        refresh = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(refresh["semantic_status"], "unavailable")
+        self.assertIn("fixed dimension 0", refresh["semantic_reason"])
+        explicit = self.run_cli("embed", expected_returncode=1)
+        self.assertIn("fixed dimension 0", json.loads(explicit.stdout)["reason"])
+        fallback = json.loads(self.run_cli("search", "Alpha", "--mode", "auto").stdout)
+        self.assertEqual(fallback["semantic_lane"], "unavailable")
+        self.assertEqual([row["title"] for row in fallback["results"]], ["Alpha"])
+        self.assertEqual(self.stored_page_vectors(), baseline)
+
+        self.run_cli("configure", "--batch-size", "2")
+        with mock.patch.dict(sys.modules, {"onnxruntime": None}):
+            missing_runtime = self.invoke("refresh")
+        self.assertEqual(missing_runtime["semantic_status"], "unavailable")
+        self.assertIn("onnxruntime", missing_runtime["semantic_reason"])
+        self.assertEqual(self.stored_page_vectors(), baseline)
+
+    @unittest.skipUnless(HAS_ONNX_PACKAGES, "requires the local ONNX dependencies")
+    def test_inference_reads_verified_sidecar_when_original_symlink_flips(self) -> None:
+        import onnxruntime as ort
+
+        self.configure_padding_sensitive_model(external=True)
+        weight_link = self.root / "arbitrary-weight-file"
+        original = self.root / "initial.bin"
+        alternate = self.root / "alternate.bin"
+        weight_link.rename(original)
+        alternate.write_bytes(struct.pack("<8f", 1, 1, -1, 1, 0, 3, 3, 0))
+        try:
+            weight_link.symlink_to(original.name)
+        except OSError as exc:
+            self.skipTest(f"cannot create symbolic link: {exc}")
+
+        session_constructor = ort.InferenceSession
+        staged_models = []
+
+        def exchange_link(target):
+            replacement = self.root / "replacement-link"
+            replacement.symlink_to(target.name)
+            os.replace(replacement, weight_link)
+
+        def load_during_link_switch(path, *args, **kwargs):
+            staged_models.append(Path(path))
+            exchange_link(alternate)
+            try:
+                return session_constructor(path, *args, **kwargs)
+            finally:
+                exchange_link(original)
+
+        with mock.patch.object(
+            ort, "InferenceSession", side_effect=load_during_link_switch
+        ):
+            result = self.invoke("refresh")
+        self.assertEqual(result["semantic_status"], "ready", result)
+        self.assertEqual(len(staged_models), 1)
+        self.assertFalse(staged_models[0].exists())
+        stored = self.stored_page_vectors()
+        self.assertAlmostEqual(stored["Alpha"][0], 7 / math.hypot(7, 1))
+        control = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual((control["embedded_chunks"], control["reused_chunks"]), (0, 2))
+        self.assertEqual(self.stored_page_vectors(), stored)
+        with closing(sqlite3.connect(self.root / "state/wiki_index.sqlite")) as db, db:
+            db.execute(
+                "UPDATE chunk_embeddings SET model_identity = "
+                "replace(model_identity, ':external:v2:', ':external:')"
+            )
+        upgraded = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(
+            (upgraded["embedded_chunks"], upgraded["reused_chunks"]), (2, 0)
+        )
+        self.assertEqual(self.stored_page_vectors(), stored)
+
+    @unittest.skipUnless(HAS_ONNX_PACKAGES, "requires the local ONNX dependencies")
+    def test_training_sidecar_is_not_required_for_inference_or_reuse(self) -> None:
+        import numpy as np
+        import onnx
+        from onnx import TensorProto, helper, numpy_helper
+
+        model_path = self.configure_padding_sensitive_model(external=False)
+        model = onnx.load_model(model_path)
+        auxiliary = numpy_helper.from_array(
+            np.array([1.0], dtype=np.float32), "auxiliary"
+        )
+        training_path = self.root / "training.bin"
+        training_path.write_bytes(auxiliary.raw_data)
+        onnx.external_data_helper.set_external_data(
+            auxiliary, location=training_path.name
+        )
+        auxiliary.ClearField("raw_data")
+        model.training_info.add().initialization.CopyFrom(
+            helper.make_graph(
+                [helper.make_node("Identity", ["auxiliary"], ["state"])],
+                "training_init",
+                [],
+                [helper.make_tensor_value_info("state", TensorProto.FLOAT, [1])],
+                [auxiliary],
+            )
+        )
+        model_path.write_bytes(model.SerializeToString())
+        onnx.checker.check_model(str(model_path))
+        first = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(first["semantic_status"], "ready", first)
+        baseline = self.stored_page_vectors()
+        training_path.unlink()
+        reuse = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(reuse["semantic_status"], "ready", reuse)
+        self.assertEqual((reuse["embedded_chunks"], reuse["reused_chunks"]), (0, 2))
+        search = json.loads(self.run_cli("semantic", "Alpha").stdout)
+        self.assertEqual(search["results"][0]["title"], "Alpha")
+        self.assertEqual(self.stored_page_vectors(), baseline)
 
     @unittest.skipUnless(HAS_ONNX_PACKAGES, "requires the local ONNX dependencies")
     def test_upgrade_from_zero_padding_matches_clean_rebuild(self) -> None:

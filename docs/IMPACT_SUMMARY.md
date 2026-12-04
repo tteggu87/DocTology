@@ -9,58 +9,69 @@ superseded_by: N/A
 
 ## Changed
 
-Generated vaults now bind semantic vector reuse to the full model contents
-and deterministic preprocessing. Vault configuration updates and SQLite
-transitions coordinate writers, and each search lane applies its result limit
-after deduplication.
+The generated vault keeps blank Markdown chunks in the lexical index. Semantic
+coverage and ranking use nonblank chunks. Refresh checks the model's input
+bounds and runtime dependencies before reporting reusable vectors ready.
+Inference uses verified temporary copies of the model, tokenizer and external
+inference weights.
+Token-level CLS pooling uses the first attended token and refreshes older
+CLS vectors once.
+
+SQLite mode changes and vault retrieval writers share a persistent lock.
+Existing Markdown, wiki metadata and saved ONNX settings survive mode switches.
+CI installs the ONNX dependencies in a separate job for synthetic regression tests.
 
 - `.agents/skills/llm-wiki-bootstrap/SKILL.md`
 - `.agents/skills/llm-wiki-bootstrap/references/scaffold-spec.md`
 - `.agents/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py`
+- `.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py`
+- `.agents/skills/llm-wiki-bootstrap/scripts/reindex_sqlite_operational.py`
 - `.agents/skills/llm-wiki-bootstrap/scripts/vault_config_lock.py`
 - `.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py`
 - `.agents/skills/llm-wiki-loop/SKILL.md`
+- `.github/workflows/ci.yml`
 - `README.md`
 - `docs/CURRENT_STATE.md`
 - `docs/IMPACT_SUMMARY.md`
 - `docs/SKILLS_INTEGRATION.md`
-- `docs/evidence/2026-12-04-onnx-review-remediation.md`
-- `docs/evidence/README.md`
-- `docs/plans/2026-12-04-onnx-review-remediation.md`
-- `docs/plans/README.md`
 - `docs/repo-map/SYMBOL_GRAPH.md`
-- `docs/reviews/2026-12-04-skills-onnx-hardening.md`
+- `docs/reviews/2026-12-04-onnx-remediation-followup.md`
 - `docs/reviews/README.md`
 - `tests/test_wiki_sqlite_index.py`
 - `tests/test_wiki_sqlite_retrieval.py`
 - `tests/test_wiki_sqlite_semantic.py`
+- `tests/test_wiki_workflow_gate.py`
 - `wiki/_meta/log.md`
 
 ## Checked Not Changed
 
-The installer continues to distribute three skills. The loop uses the vault's
-own retrieval CLI. Studio, the certification gates and the SQLite index schema
-retain their existing interfaces.
+The installer still distributes three skills. Existing SQLite schemas remain
+compatible with the four updated helpers. Studio and wiki certification retain
+their current entrypoints. Schema-free raw collections can still build a
+standalone raw index.
 
 ## Legacy split
 
-The first refresh after updating older helpers replaces their vectors. Finish
-old configuration commands before deploying the cooperating helpers. Existing
-user JSON survives an explicitly forced SQLite-off transition.
+An existing vault can upgrade its retrieval helpers without overwriting
+scaffold documents. Complete writes from older helpers before a mode switch.
+External-data models rebuild their vectors once under the new artifact
+identity. The stable lock file remains in place across on/off transitions.
 
 ## Wiki memory
 
-The [maintenance log](../wiki/_meta/log.md) points to the
-[verification record](evidence/2026-12-04-onnx-review-remediation.md).
+The [maintenance log](../wiki/_meta/log.md) links to the
+[follow-up review and patch verification](reviews/2026-12-04-onnx-remediation-followup.md).
 
 ## Remaining Drift
 
-The CPU checks ran on macOS. The Windows lock branch remains unverified on a
-Windows host. Inspecting inline ONNX graph data adds peak memory and elapsed
-time even for a refresh that can reuse all document vectors.
+The transition and model checks ran on macOS. Windows concurrency and the
+new job's remote CI execution remain unverified. Model and weight snapshots
+consume local disk space during inference. A tokenizer that discards all the
+tokens of nonblank Markdown still reports a semantic refresh error.
 
 ## Validator Summary
 
-The verification record lists the repository suite, real model rerun and Repo
-Docs result on the isolated candidate. Existing SQLite connection cleanup
-warnings continue to appear in the Python tests.
+The isolated change set passed the Repo Docs final and receipt verification
+checks. The full Python 3.12 suite with the local E5 model passed all 491 tests.
+See the [patch verification](reviews/2026-12-04-onnx-remediation-followup.md#patch-verification)
+for independent CLI results.

@@ -1,22 +1,26 @@
-"""Coordinate SQLite configuration and scaffold transitions across processes."""
+"""Coordinate vault retrieval writes and SQLite mode transitions."""
 
-from contextlib import contextmanager
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 
-@contextmanager
-def config_admission(repo_root: Path):
-    """Lock an existing vault file whose inode survives SQLite on/off switches.
+def lock_path_for(repo_root: Path) -> Path:
+    return repo_root / "state" / "retrieval.lock"
 
-    Only admission to the SQLite writer lock and its retirement use this lock.
-    The far byte on Windows leaves the Markdown text readable while it is held.
-    """
-    with (repo_root / "AGENTS.md").open("rb") as anchor:
+
+@contextmanager
+def retrieval_lock(repo_root: Path):
+    """Use one lock file across enabled and disabled modes and Markdown edits."""
+    path = lock_path_for(repo_root)
+    path.parent.mkdir(exist_ok=True)
+    # Keep the file when disabling retrieval so waiting processes retain the
+    # same lock identity as new processes.
+    with path.open("a+b") as anchor:
         if os.name == "nt":
             import msvcrt
 
-            anchor.seek(2**30)
+            anchor.seek(0)
             msvcrt.locking(anchor.fileno(), msvcrt.LK_LOCK, 1)
             try:
                 yield

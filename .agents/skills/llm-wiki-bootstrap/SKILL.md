@@ -7,7 +7,7 @@ description: Use this skill when the user wants to scaffold a new Obsidian-first
 
 ## Overview
 
-Create a fresh markdown-first LLM Wiki workspace that is ready for Codex-style maintenance. The skill has one active product shape: `wiki-only`. It scaffolds the folder structure, `AGENTS.md`, starter `README.md`, local CLI, template files, and meta pages so the next agent can operate the vault consistently.
+Create a fresh Markdown-first LLM Wiki workspace with repository-local instructions for the maintenance agent. The skill scaffolds the `wiki-only` folder structure, `AGENTS.md`, starter `README.md`, local CLI, templates, and meta pages.
 
 Certified source ingest is intentionally owned by `llm-wiki-loop`, not this
 scaffold. The generated `AGENTS.md` routes full-coverage or `ready` ingest to
@@ -32,7 +32,7 @@ Do not use this skill when the user only wants to ingest one source into an exis
 ## Workflow
 
 1. Confirm the target directory and whether it is new or already contains files.
-2. If the directory is non-empty, avoid destructive overwrite unless the user explicitly wants replacement.
+2. For an existing vault, confirm the intended retrieval mode before using `--force`.
 3. Ask whether to enable the optional local SQLite retrieval index. Recommend yes for large or growing vaults; choose no for the smallest pure-Markdown scaffold.
 4. Run `python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" <target-dir> --sqlite on|off`. Interactive runs ask when the flag is omitted; non-interactive runs default to `on`.
 5. Inspect the generated tree and verify that these exist:
@@ -48,6 +48,7 @@ Do not use this skill when the user only wants to ingest one source into an exis
      - `scripts/reindex_sqlite_operational.py`
      - `scripts/wiki_retrieval.py`
      - `scripts/raw_retrieval.py`
+     - `scripts/vault_config_lock.py`
      - `templates/llm-wiki-three-layer/sqlite_operational.schema.sql`
 6. Spot-check the generated repo contract:
    - `AGENTS.md` includes a startup ritual for future agents
@@ -73,7 +74,11 @@ python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" /absolute/path/to/new-projec
 python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" /absolute/path/to/new-project --sqlite off
 ```
 
-Add `--force` only when the user explicitly wants overwrites.
+For an existing vault, add `--force --sqlite on` or `--force --sqlite off` to
+install or remove the retrieval bundle. Finish any active commands from older
+helper versions before switching. The switch preserves existing Markdown and
+saved ONNX settings. See the [scaffold specification](references/scaffold-spec.md)
+for the files affected by a mode switch.
 
 ## What The Script Generates
 
@@ -100,7 +105,14 @@ For the archived ontology profiles, consult the [three-layer taxonomy](reference
 
 ## Optional ONNX search in a SQLite-enabled vault
 
-Use the same Python 3 environment for the loop and retrieval. Supply a local ONNX model and its matching tokenizer. Keep external weight files in the locations referenced by the model. The commands below assume the vault root as the working directory and a `models/` folder containing the artifacts.
+From the vault root, run `python3 scripts/wiki_retrieval.py rebuild` before the
+first wiki search. Add a wiki page to try the search with known content.
+
+Use the loop's Python 3 executable for package installation and retrieval. The
+examples use `python3`. Use `python` instead if that is the executable in your
+activated environment. Supply a local ONNX model and its matching tokenizer.
+Keep inference weight files in the locations referenced by the model. The
+commands below assume the vault root and artifacts in `models/`.
 
 ```bash
 python3 -m pip install onnx onnxruntime tokenizers numpy
@@ -109,7 +121,15 @@ python3 scripts/wiki_retrieval.py refresh
 python3 scripts/wiki_retrieval.py search "<query>" --mode auto
 ```
 
-Use `--query-prefix` and `--document-prefix` at configuration time if the model requires them. Check for `semantic_status: ready` in the refresh output and `semantic_lane: ready` in the search output. To enable raw fallback, add Markdown under `raw/`, run `python3 scripts/raw_retrieval.py rebuild`, then add `--raw-fallback` to the search.
+For models that require distinct query and document prefixes, pass
+`--query-prefix "query: " --document-prefix "passage: "` to `configure`, using
+the prefixes specified by your model. Check `semantic_status` after `refresh`
+and `semantic_lane` after a search. Successful semantic execution reports
+`semantic_lane: ready`. Auto mode can return lexical results on its own, and
+deduplication can leave a successful semantic lane with no additional
+candidates. For raw fallback, build the wiki index first. Add Markdown under
+`raw/`, run `python3 scripts/raw_retrieval.py rebuild`, then add
+`--raw-fallback` to the wiki query.
 
 Paths saved in `state/retrieval_config.json` may be absolute or relative to the vault. Use `configure --show` to inspect them or `configure --clear` to clear them. Re-scaffolding with SQLite off preserves the saved settings for a future SQLite-enabled run.
 

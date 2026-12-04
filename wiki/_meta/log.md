@@ -7,6 +7,8 @@ updated: 2026-12-04
 
 # Maintenance log
 
+- 2026-12-04: Excluded blank chunks from semantic ranking, tied ONNX inference to verified model files, corrected left-padded CLS pooling, and preserved Markdown across SQLite mode switches. See the [ONNX follow-up review and patch verification](../../docs/reviews/2026-12-04-onnx-remediation-followup.md).
+
 - 2026-12-04: Bound wiki vector reuse to the padding policy and all referenced model weights. Verified incremental and fresh results against independent vectors, corrected search limits, and synchronized SQLite configuration transitions. See the [remediation verification](../../docs/evidence/2026-12-04-onnx-review-remediation.md).
 
 - 2026-12-04: Added optional saved ONNX settings and automatic wiki search to generated vaults. Reduced the bootstrap to its active wiki-only profile and split detailed Repo Docs instructions into references. See the [implementation and verification](../../docs/evidence/2026-12-04-skills-onnx-hardening.md).

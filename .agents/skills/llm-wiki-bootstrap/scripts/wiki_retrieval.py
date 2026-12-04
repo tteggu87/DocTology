@@ -16,13 +16,13 @@ import struct
 import sys
 import tempfile
 from collections import Counter, deque
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import BinaryIO, Protocol, Sequence
 
 import reindex_sqlite_operational as indexer
-from vault_config_lock import config_admission
 
 
 ROOT = indexer.ROOT
@@ -80,13 +80,28 @@ def _artifact_stat_key(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _artifact_digest(path: Path, stat_key: tuple[int, ...]) -> str:
+def _artifact_digest(
+    path: Path,
+    stat_key: tuple[int, ...],
+    *,
+    inspect: Callable[[BinaryIO], None] | None = None,
+    copy_to: Path | None = None,
+) -> str:
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with ExitStack() as stack:
+        handle = stack.enter_context(path.open("rb"))
         if _artifact_stat_key(os.fstat(handle.fileno())) != stat_key:
             raise SemanticLaneUnavailable(f"artifact changed before hashing: {path}")
+        destination = (
+            stack.enter_context(copy_to.open("wb")) if copy_to is not None else None
+        )
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
+            if destination is not None:
+                destination.write(block)
+        if inspect is not None:
+            handle.seek(0)
+            inspect(handle)
         if _artifact_stat_key(os.fstat(handle.fileno())) != stat_key:
             raise SemanticLaneUnavailable(f"artifact changed while hashing: {path}")
     return digest.hexdigest()
@@ -168,14 +183,25 @@ class OnnxSemanticProvider:
         self._model_identity: str | None = None
         self._tokenizer_identity: str | None = None
         self._artifacts: dict[Path, tuple[tuple[int, ...], str]] = {}
+        self._model_sidecars: list[tuple[Path, Path]] = []
+        self._snapshot: tempfile.TemporaryDirectory | None = None
 
-    def _hash_artifact(self, kind: str, path: Path) -> str:
+    def close(self) -> None:
+        # ORT can memory-map external tensors, so release it before deleting files.
+        self._session = None
+        if self._snapshot is not None:
+            self._snapshot.cleanup()
+            self._snapshot = None
+
+    def _hash_artifact(
+        self, kind: str, path: Path, *, inspect: Callable[[BinaryIO], None] | None = None
+    ) -> str:
         try:
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 raise SemanticLaneUnavailable(f"{kind} path is not a file: {path}")
             key = _artifact_stat_key(info)
-            digest = _artifact_digest(path, key)
+            digest = _artifact_digest(path, key, inspect=inspect)
         except FileNotFoundError as exc:
             raise SemanticLaneUnavailable(f"{kind} file is missing: {path}") from exc
         except OSError as exc:
@@ -184,6 +210,14 @@ class OnnxSemanticProvider:
             ) from exc
         self._artifacts[path] = key, digest
         return digest
+
+    def _stage_artifact(self, path: Path, destination: Path) -> None:
+        key, digest = self._artifacts[path]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if _artifact_digest(path, key, copy_to=destination) != digest:
+            raise SemanticLaneUnavailable(
+                f"semantic artifact changed while preparing inference: {path}; retry"
+            )
 
     def verify_artifacts(self, *, before_use: bool = False) -> None:
         """Fail a changing operation before accepting inference or publishing vectors."""
@@ -205,24 +239,29 @@ class OnnxSemanticProvider:
     @property
     def model_identity(self) -> str:
         if self._model_identity is None:
-            graph_digest = self._hash_artifact("onnx", self.model_path)
+            locations = set()
+
+            def inspect(stream: BinaryIO) -> None:
+                try:
+                    import onnx
+                except Exception as exc:
+                    raise SemanticLaneUnavailable(
+                        "install the onnx package to identify model weights for semantic retrieval"
+                    ) from exc
+                model = onnx.load_model(stream, load_external_data=False)
+                self._inspect_graph(model.graph)
+                # TrainingInfoProto can reference tensors unused during inference.
+                for graph in (model.graph, *model.functions):
+                    locations.update(_external_tensor_locations(graph, onnx.TensorProto))
+
             try:
-                import onnx
-            except Exception as exc:
-                raise SemanticLaneUnavailable(
-                    "install the onnx package to identify model weights for semantic retrieval"
-                ) from exc
-            try:
-                with self.model_path.open("rb") as stream:
-                    model = onnx.load_model(stream, load_external_data=False)
-                locations = sorted(
-                    set(_external_tensor_locations(model, onnx.TensorProto))
+                graph_digest = self._hash_artifact(
+                    "onnx", self.model_path, inspect=inspect
                 )
-                # Release inline tensors before loading the runtime session.
-                del model
                 base = self.model_path.parent.resolve()
                 sidecars = []
-                for location in locations:
+                model_sidecars = []
+                for location in sorted(locations):
                     relative = Path(location)
                     if relative.is_absolute() or ".." in relative.parts:
                         raise SemanticLaneUnavailable(
@@ -236,6 +275,7 @@ class OnnxSemanticProvider:
                     sidecars.append(
                         (location, self._hash_artifact("external ONNX tensor", path))
                     )
+                    model_sidecars.append((path, relative))
             except SemanticLaneUnavailable:
                 raise
             except Exception as exc:
@@ -245,7 +285,10 @@ class OnnxSemanticProvider:
             identity = f"onnx:{self.model_path.name}:{graph_digest}"
             if sidecars:
                 manifest = json.dumps(sidecars, separators=(",", ":")).encode()
-                identity += ":external:" + hashlib.sha256(manifest).hexdigest()
+                # Older fingerprints could pair these bytes with weights loaded
+                # via a mutable path. Rebuild those cohorts once.
+                identity += ":external:v2:" + hashlib.sha256(manifest).hexdigest()
+            self._model_sidecars = model_sidecars
             self._model_identity = identity
         self.verify_artifacts()
         return self._model_identity
@@ -264,6 +307,8 @@ class OnnxSemanticProvider:
             f"preprocess:max_sequence_length={self.max_sequence_length};"
             f"output_index={self.output_index};pooling={self.pooling};padding=v2"
         )
+        if self.pooling == "cls":
+            identity += ";cls=first_attended"
         if self.query_prefix or self.document_prefix or self.pad_token_id is not None:
             options = json.dumps(
                 [self.query_prefix, self.document_prefix, self.pad_token_id],
@@ -272,11 +317,50 @@ class OnnxSemanticProvider:
             identity += ";prefix_pad=" + hashlib.sha256(options.encode()).hexdigest()
         return identity
 
-    def _load(self) -> None:
-        if self._session is not None:
-            return
-        self.model_identity
-        self.tokenizer_identity
+    def _validate_input_sizes(self, shapes: Sequence[Sequence[int | str | None]]) -> None:
+        dimensions = []
+        for axis, limit in enumerate((self.batch_size, self.max_sequence_length)):
+            fixed = {
+                shape[axis]
+                for shape in shapes
+                if len(shape) == 2 and type(shape[axis]) is int
+            }
+            if len(fixed) > 1:
+                raise SemanticLaneUnavailable(
+                    "ONNX token inputs have conflicting fixed shapes"
+                )
+            size = next(iter(fixed), None)
+            if size is not None and not 1 <= size <= limit:
+                raise SemanticLaneUnavailable(
+                    f"ONNX fixed dimension {axis} ({size}) exceeds configured input bounds (1..{limit})"
+                )
+            dimensions.append(size)
+        self._fixed_batch_size, self._fixed_width = dimensions
+
+    def _inspect_graph(self, graph) -> None:
+        initializers = {item.name for item in graph.initializer}
+        initializers.update(item.values.name for item in graph.sparse_initializer)
+        inputs = [item for item in graph.input if item.name not in initializers]
+        token_inputs = {"input_ids", "attention_mask", "token_type_ids"}
+        if not any(item.name == "input_ids" for item in inputs):
+            raise SemanticLaneUnavailable("ONNX model does not expose input_ids")
+        if self.output_index >= len(graph.output):
+            raise SemanticLaneUnavailable(
+                f"ONNX output index {self.output_index} is out of range"
+            )
+        self._validate_input_sizes(
+            [
+                [
+                    dim.dim_value if dim.HasField("dim_value") else None
+                    for dim in item.type.tensor_type.shape.dim
+                ]
+                for item in inputs
+                if item.name in token_inputs
+            ]
+        )
+
+    @staticmethod
+    def _runtime_libraries():
         try:
             import numpy as np
             import onnxruntime as ort
@@ -286,9 +370,26 @@ class OnnxSemanticProvider:
                 "optional semantic dependencies are unavailable; install numpy, "
                 "onnxruntime, and tokenizers"
             ) from exc
+        return np, ort, Tokenizer
+
+    def _load(self) -> None:
+        if self._session is not None:
+            return
+        self.model_identity
+        self.tokenizer_identity
+        np, ort, Tokenizer = self._runtime_libraries()
+        snapshot = None
+        session = None
         try:
+            snapshot = tempfile.TemporaryDirectory(prefix="wiki-onnx-")
+            staged_model = Path(snapshot.name) / "model" / self.model_path.name
+            self._stage_artifact(self.model_path, staged_model)
+            for original, relative in self._model_sidecars:
+                self._stage_artifact(original, staged_model.parent / relative)
+            staged_tokenizer = Path(snapshot.name) / "tokenizer.json"
+            self._stage_artifact(self.tokenizer_path, staged_tokenizer)
             session = ort.InferenceSession(
-                str(self.model_path), providers=["CPUExecutionProvider"]
+                str(staged_model), providers=["CPUExecutionProvider"]
             )
             shapes = [
                 item.shape
@@ -296,25 +397,8 @@ class OnnxSemanticProvider:
                 if item.name in {"input_ids", "attention_mask", "token_type_ids"}
                 and item.shape
             ]
-            dimensions = []
-            for axis, limit in enumerate((self.batch_size, self.max_sequence_length)):
-                fixed = {
-                    shape[axis]
-                    for shape in shapes
-                    if len(shape) == 2 and type(shape[axis]) is int
-                }
-                if len(fixed) > 1:
-                    raise SemanticLaneUnavailable(
-                        "ONNX token inputs have conflicting fixed shapes"
-                    )
-                size = next(iter(fixed), None)
-                if size is not None and not 1 <= size <= limit:
-                    raise SemanticLaneUnavailable(
-                        f"ONNX fixed dimension {axis} ({size}) exceeds configured input bounds (1..{limit})"
-                    )
-                dimensions.append(size)
-            self._fixed_batch_size, self._fixed_width = dimensions
-            tokenizer = Tokenizer.from_file(str(self.tokenizer_path))
+            self._validate_input_sizes(shapes)
+            tokenizer = Tokenizer.from_file(str(staged_tokenizer))
             tokenizer.enable_truncation(
                 max_length=self._fixed_width or self.max_sequence_length
             )
@@ -330,7 +414,11 @@ class OnnxSemanticProvider:
             self._session = session
             self._tokenizer = tokenizer
             self._numpy = np
+            self._snapshot = snapshot
         except Exception as exc:
+            session = None
+            if snapshot is not None:
+                snapshot.cleanup()
             raise SemanticLaneUnavailable(
                 f"cannot load semantic artifacts: {exc}"
             ) from exc
@@ -459,7 +547,14 @@ class OnnxSemanticProvider:
                 pooled = []
                 for tokens, mask in zip(values, mask_rows, strict=True):
                     if self.pooling == "cls":
-                        pooled.append(tokens[0])
+                        if len(tokens) != len(mask):
+                            raise ValueError("ONNX token output and attention mask widths differ")
+                        first_attended = next(
+                            (index for index, keep in enumerate(mask) if keep), None
+                        )
+                        if first_attended is None:
+                            raise ValueError("CLS pooling requires an attended token")
+                        pooled.append(tokens[first_attended])
                         continue
                     count = max(sum(mask), 1)
                     pooled.append(
@@ -583,14 +678,20 @@ def expected_fingerprints(repo_root: Path, threshold: int) -> tuple[str, str]:
     return indexer.sha256(schema.encode()), corpus
 
 
+def count_semantic_chunks(connection: sqlite3.Connection) -> int:
+    return connection.execute(
+        f"SELECT count(*) FROM chunks c WHERE {indexer.SEMANTIC_TEXT_SQL}"
+    ).fetchone()[0]
+
+
 def semantic_cohort_state(
-    connection: sqlite3.Connection, chunk_count: int
+    connection: sqlite3.Connection, semantic_chunk_count: int
 ) -> tuple[str, int, list[str]]:
     rows = connection.execute(
-        """
+        f"""
         SELECT e.vector, e.vector_fingerprint, e.chunk_hash, c.content_hash,
                e.model_identity, e.tokenizer_identity, e.preprocessing_identity,
-               e.dimensions
+               e.dimensions, {indexer.SEMANTIC_TEXT_SQL} AS embeds_text
         FROM chunk_embeddings e
         LEFT JOIN chunks c ON c.id = e.chunk_id
         """
@@ -606,7 +707,8 @@ def semantic_cohort_state(
             row["tokenizer_identity"],
             row["preprocessing_identity"],
         )
-        cohorts[identity] = cohorts.get(identity, 0) + 1
+        if row["embeds_text"]:
+            cohorts[identity] = cohorts.get(identity, 0) + 1
         payload = bytes(row["vector"])
         if (
             row["content_hash"] != row["chunk_hash"]
@@ -622,19 +724,26 @@ def semantic_cohort_state(
         except (SemanticLaneUnavailable, TypeError, ValueError):
             reasons.append("vector_values")
             continue
-        valid_rows += 1
-    if any(count != chunk_count for count in cohorts.values()):
+        valid_rows += bool(row["embeds_text"])
+    if any(count != semantic_chunk_count for count in cohorts.values()):
         reasons.append("vector_rows")
     reasons = list(dict.fromkeys(reasons))
-    return ("unavailable" if reasons else "ready"), valid_rows, reasons
+    return ("ready" if valid_rows and not reasons else "unavailable"), valid_rows, reasons
 
 
 def lightweight_semantic_cohort_state(
-    connection: sqlite3.Connection, chunk_count: int
+    connection: sqlite3.Connection, semantic_chunk_count: str | None
 ) -> tuple[str, int, list[str]]:
     """Validate cohort metadata and counts without materializing vector BLOBs."""
+    # Legacy databases may still contain rows for blank chunks. Fresh rebuilds
+    # filter those rows and record the semantic count without a body scan here.
+    legacy_filter = (
+        f"WHERE c.id IS NULL OR {indexer.SEMANTIC_TEXT_SQL}"
+        if semantic_chunk_count is None
+        else ""
+    )
     rows = connection.execute(
-        """
+        f"""
         SELECT e.model_identity, e.tokenizer_identity, e.preprocessing_identity,
                count(*) row_count,
                sum(CASE WHEN c.content_hash = e.chunk_hash THEN 1 ELSE 0 END) current_rows,
@@ -643,18 +752,24 @@ def lightweight_semantic_cohort_state(
                    fingerprint_metadata_rows
         FROM chunk_embeddings e
         LEFT JOIN chunks c ON c.id = e.chunk_id
+        {legacy_filter}
         GROUP BY e.model_identity, e.tokenizer_identity, e.preprocessing_identity
         """
     ).fetchall()
     if not rows:
         return "unavailable", 0, []
+    required_chunks = (
+        count_semantic_chunks(connection)
+        if semantic_chunk_count is None
+        else int(semantic_chunk_count)
+    )
     reasons: list[str] = []
     current_rows = 0
     for row in rows:
         row_count = int(row["row_count"])
         cohort_current = int(row["current_rows"] or 0)
         current_rows += cohort_current
-        if row_count != chunk_count or cohort_current != chunk_count:
+        if row_count != required_chunks or cohort_current != required_chunks:
             reasons.append("vector_rows")
         if not row["min_dimensions"] or row["min_dimensions"] != row["max_dimensions"]:
             reasons.append("vector_metadata")
@@ -696,7 +811,9 @@ def lightweight_health(
                 0
             ]
             semantic_lane, semantic_vectors, semantic_reasons = (
-                lightweight_semantic_cohort_state(connection, chunk_count)
+                lightweight_semantic_cohort_state(
+                    connection, values.get("semantic_chunk_count")
+                )
             )
             if values.get(
                 "semantic_cohort_fingerprint"
@@ -836,6 +953,14 @@ def health(repo_root: Path) -> dict[str, object]:
             )
             page_count = len(page_rows)
             chunk_count = len(chunk_rows)
+            semantic_chunk_count = sum(
+                bool(chunk.content.strip(indexer.SEMANTIC_WHITESPACE))
+                for chunk in expected_chunks
+            )
+            if "semantic_chunk_count" in values and (
+                values["semantic_chunk_count"] != str(semantic_chunk_count)
+            ):
+                stale_reasons.append("semantic_chunk_count")
             if page_rows != expected_page_rows:
                 stale_reasons.append("page_rows")
             if document_rows != expected_document_rows:
@@ -873,7 +998,7 @@ def health(repo_root: Path) -> dict[str, object]:
             if tag_rows != sorted(set(expected_tag_rows)):
                 stale_reasons.append("tag_rows")
             semantic_lane, current_embeddings, vector_reasons = semantic_cohort_state(
-                connection, chunk_count
+                connection, semantic_chunk_count
             )
             if values.get(
                 "semantic_cohort_fingerprint"
@@ -1146,19 +1271,20 @@ def persist_embeddings(
     tokenizer_identity: str,
     preprocessing_identity: str = DEFAULT_PREPROCESSING_IDENTITY,
 ) -> dict[str, int]:
-    chunk_count = connection.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    chunk_count = count_semantic_chunks(connection)
     if not chunk_count:
         return {"embedded_chunks": 0, "reused_chunks": 0, "dimensions": 0}
     reusable_ids: set[str] = set()
     reused_dimensions: set[int] = set()
     for row in connection.execute(
-        """
+        f"""
         SELECT c.id, c.content_hash, e.chunk_hash, e.dimensions, e.vector,
                e.vector_fingerprint
         FROM chunks c
         LEFT JOIN chunk_embeddings e
           ON e.chunk_id = c.id AND e.model_identity = ?
          AND e.tokenizer_identity = ? AND e.preprocessing_identity = ?
+        WHERE {indexer.SEMANTIC_TEXT_SQL}
         ORDER BY c.id
         """,
         (model_identity, tokenizer_identity, preprocessing_identity),
@@ -1184,6 +1310,10 @@ def persist_embeddings(
     if len(reused_dimensions) > 1:
         reusable_ids.clear()
         reused_dimensions.clear()
+    if len(reusable_ids) == chunk_count and isinstance(embedder, OnnxSemanticProvider):
+        # The graph bounds are checked as part of its identity. Loading the
+        # imports here covers dependency failures without staging or inference.
+        embedder._runtime_libraries()
     dimensions = next(iter(reused_dimensions), 0)
     now = datetime.now(timezone.utc).isoformat()
     embedded_chunks = 0
@@ -1254,17 +1384,21 @@ def persist_embeddings(
             (model_identity, tokenizer_identity, preprocessing_identity),
         )
         connection.execute(
-            """
+            f"""
             DELETE FROM chunk_embeddings AS e
             WHERE model_identity = ? AND tokenizer_identity = ?
               AND preprocessing_identity = ?
-              AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = e.chunk_id)
+              AND NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = e.chunk_id
+                              AND {indexer.SEMANTIC_TEXT_SQL})
             """,
             (model_identity, tokenizer_identity, preprocessing_identity),
         )
         batch: list[sqlite3.Row] = []
         for chunk in connection.execute(
-            "SELECT id, content, content_hash FROM chunks ORDER BY id"
+            f"""
+            SELECT c.id, c.content, c.content_hash
+            FROM chunks c WHERE {indexer.SEMANTIC_TEXT_SQL} ORDER BY c.id
+            """
         ):
             if str(chunk["id"]) in reusable_ids:
                 continue
@@ -1274,6 +1408,10 @@ def persist_embeddings(
                 batch.clear()
         if batch:
             embedded_chunks += store_batch(batch)
+        connection.execute(
+            "INSERT OR REPLACE INTO index_metadata (key, value) VALUES ('semantic_chunk_count', ?)",
+            (str(chunk_count),),
+        )
         connection.execute(
             """
             INSERT INTO index_metadata(key, value) VALUES (?, ?)
@@ -1316,10 +1454,11 @@ def semantic_rows(
     query = normalize_vector(query_vector)
     dimensions = len(query)
     rows = connection.execute(
-        """
+        f"""
         SELECT e.vector, e.vector_fingerprint, c.id chunk_id, p.id page_id,
                p.path, p.title, c.chunk_index, c.heading_path, c.line_start,
-               c.line_end, c.byte_start, c.byte_end
+               c.line_end, c.byte_start, c.byte_end,
+               {indexer.SEMANTIC_TEXT_SQL} AS embeds_text
         FROM chunk_embeddings e
         JOIN chunks c ON c.id = e.chunk_id AND c.content_hash = e.chunk_hash
         JOIN documents d ON d.id = c.document_id
@@ -1330,14 +1469,15 @@ def semantic_rows(
         """,
         (model_identity, tokenizer_identity, preprocessing_identity, dimensions),
     ).fetchall()
-    chunk_count = connection.execute("SELECT count(*) FROM chunks").fetchone()[0]
-    if not rows:
+    chunk_count = count_semantic_chunks(connection)
+    if not rows or not chunk_count:
         raise SemanticLaneUnavailable(
             "no current vectors match the model, tokenizer, and query dimensions"
         )
-    if len(rows) != chunk_count:
+    covered = sum(bool(row["embeds_text"]) for row in rows)
+    if covered != chunk_count:
         raise SemanticLaneUnavailable(
-            f"semantic vector cohort is incomplete ({len(rows)}/{chunk_count} chunks)"
+            f"semantic vector cohort is incomplete ({covered}/{chunk_count} chunks)"
         )
     results = []
     for row in rows:
@@ -1347,12 +1487,13 @@ def semantic_rows(
                 "semantic vector cohort contains a corrupt vector fingerprint"
             )
         stored = unpack_vector(packed, dimensions)
-        if row["page_id"] in excluded_page_ids:
+        if not row["embeds_text"] or row["page_id"] in excluded_page_ids:
             continue
         score = sum(left * right for left, right in zip(query, stored, strict=True))
         result = dict(row)
         result.pop("vector")
         result.pop("vector_fingerprint")
+        result.pop("embeds_text")
         result["semantic_score"] = score
         results.append(result)
     results.sort(
@@ -1491,22 +1632,9 @@ def command_configure(repo_root: Path, args: argparse.Namespace) -> int:
     if not (updates or args.clear):
         config = read_onnx_config(path)
     else:
-        schema = indexer.schema_path_for(repo_root)
-        if not schema.is_file():
-            raise IndexStateError(f"configuration requires a SQLite-enabled wiki vault: {schema}")
-        with ExitStack() as writer:
-            with config_admission(repo_root):
-                if not schema.is_file():
-                    raise IndexStateError(f"configuration requires a SQLite-enabled wiki vault: {schema}")
-                lock_required = bool(updates) or os.path.lexists(path)
-                if lock_required:
-                    path.parent.mkdir(exist_ok=True)
-                    lock_path = path.with_name("retrieval_config_lock.sqlite")
-                    lock = writer.enter_context(closing(sqlite3.connect(lock_path)))
-                    lock.execute("BEGIN IMMEDIATE")
+        with indexer.sqlite_write_lock(repo_root):
             if args.clear:
-                if lock_required:
-                    path.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
                 config = {}
             else:
                 config = read_onnx_config(path)
@@ -1618,16 +1746,16 @@ def semantic_candidates(
     config: argparse.Namespace,
     excluded_page_ids: frozenset[str],
 ) -> list[dict[str, object]]:
-    provider = provider_from_config(config)
-    return semantic_rows(
-        connection,
-        query_embedding(provider, args.query),
-        provider.model_identity,
-        provider.tokenizer_identity,
-        args.limit,
-        provider.preprocessing_identity,
-        excluded_page_ids=excluded_page_ids,
-    )
+    with closing(provider_from_config(config)) as provider:
+        return semantic_rows(
+            connection,
+            query_embedding(provider, args.query),
+            provider.model_identity,
+            provider.tokenizer_identity,
+            args.limit,
+            provider.preprocessing_identity,
+            excluded_page_ids=excluded_page_ids,
+        )
 
 
 def command_rebuild(repo_root: Path, args: argparse.Namespace) -> int:
@@ -1642,7 +1770,16 @@ def refresh_retrieval(
     provider_factory=None,
 ) -> dict[str, object]:
     """Refresh lexical state and opportunistically complete one semantic cohort."""
-    pages, chunks, path = indexer.rebuild(repo_root, args.chunk_threshold)
+    with indexer.sqlite_write_lock(repo_root):
+        return _refresh_retrieval(repo_root, args, provider_factory)
+
+
+def _refresh_retrieval(
+    repo_root: Path,
+    args: argparse.Namespace,
+    provider_factory,
+) -> dict[str, object]:
+    pages, chunks, path = indexer.rebuild_locked(repo_root, args.chunk_threshold)
     semantic_status = "unavailable"
     semantic_reason = "model and tokenizer artifacts are not configured"
     embedding_result = {"embedded_chunks": 0, "reused_chunks": 0, "dimensions": 0}
@@ -1651,13 +1788,16 @@ def refresh_retrieval(
     try:
         config = resolve_onnx_config(repo_root, args)
         if config.model_path or config.tokenizer_path:
-            provider = (provider_factory or provider_from_config)(config)
-            requested_identity = (
-                provider.model_identity,
-                provider.tokenizer_identity,
-                provider.preprocessing_identity,
-            )
-            with closing(open_writable_index(repo_root)) as connection:
+            with ExitStack() as stack:
+                provider = (provider_factory or provider_from_config)(config)
+                if isinstance(provider, OnnxSemanticProvider):
+                    stack.callback(provider.close)
+                requested_identity = (
+                    provider.model_identity,
+                    provider.tokenizer_identity,
+                    provider.preprocessing_identity,
+                )
+                connection = stack.enter_context(closing(open_writable_index(repo_root)))
                 metadata(connection)
                 embedding_result = persist_embeddings(
                     connection,
@@ -1669,17 +1809,21 @@ def refresh_retrieval(
     except SemanticLaneUnavailable as exc:
         semantic_reason = str(exc)
         current = 0
+        eligible_chunks = chunks
         if requested_identity is not None:
             with closing(open_index(repo_root)) as connection:
+                eligible_chunks = count_semantic_chunks(connection)
                 current = connection.execute(
-                    """
-                    SELECT count(*) FROM chunk_embeddings
+                    f"""
+                    SELECT count(*) FROM chunk_embeddings e
+                    JOIN chunks c ON e.chunk_id = c.id
                     WHERE model_identity = ? AND tokenizer_identity = ?
                       AND preprocessing_identity = ?
+                      AND {indexer.SEMANTIC_TEXT_SQL}
                     """,
                     requested_identity,
                 ).fetchone()[0]
-        semantic_status = "partial" if 0 < current < chunks else "unavailable"
+        semantic_status = "partial" if 0 < current < eligible_chunks else "unavailable"
 
     readiness = lightweight_health(repo_root)
     if semantic_status == "ready" and readiness["semantic_lane"] != "ready":
@@ -1858,34 +2002,41 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
 
 
 def command_embed(repo_root: Path, args: argparse.Namespace) -> int:
-    require_ready(repo_root)
-    provider = semantic_provider(args, repo_root)
-    with closing(open_writable_index(repo_root)) as connection:
-        metadata(connection)
-        result = persist_embeddings(
-            connection,
-            provider,
-            provider.model_identity,
-            provider.tokenizer_identity,
-            provider.preprocessing_identity,
-        )
-    emit(
-        {
-            "operation": "embed",
-            "semantic_lane": "ready",
-            "model_identity": provider.model_identity,
-            "tokenizer_identity": provider.tokenizer_identity,
-            "preprocessing_identity": provider.preprocessing_identity,
-            **result,
-        }
-    )
+    with indexer.sqlite_write_lock(repo_root):
+        require_ready(repo_root)
+        with (
+            closing(semantic_provider(args, repo_root)) as provider,
+            closing(open_writable_index(repo_root)) as connection,
+        ):
+            metadata(connection)
+            model_identity = provider.model_identity
+            tokenizer_identity = provider.tokenizer_identity
+            result = persist_embeddings(
+                connection,
+                provider,
+                model_identity,
+                tokenizer_identity,
+                provider.preprocessing_identity,
+            )
+            emit(
+                {
+                    "operation": "embed",
+                    "semantic_lane": "ready" if result["dimensions"] else "pending",
+                    "model_identity": model_identity,
+                    "tokenizer_identity": tokenizer_identity,
+                    "preprocessing_identity": provider.preprocessing_identity,
+                    **result,
+                }
+            )
     return 0
 
 
 def command_semantic(repo_root: Path, args: argparse.Namespace) -> int:
     validate_limit(args.limit, "semantic limit")
-    with closing(open_current_index(repo_root)) as connection:
-        provider = semantic_provider(args, repo_root)
+    with (
+        closing(open_current_index(repo_root)) as connection,
+        closing(semantic_provider(args, repo_root)) as provider,
+    ):
         results = semantic_rows(
             connection,
             query_embedding(provider, args.query),

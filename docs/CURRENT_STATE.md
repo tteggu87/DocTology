@@ -50,7 +50,7 @@ metadata/offsets without a duplicate regular content column, uses lexical FTS
 only, and reopens canonical raw byte ranges for results. Raw `status` is
 stat-based, `search` is unchecked candidate discovery, and `doctor` is exact.
 The generated CLI defaults to lexical search. Its recommended `search --mode auto`
-runs lexical first and adds semantic candidates when ONNX is configured and
+runs lexical first and attempts semantic retrieval when ONNX is configured and
 stored vectors exist. Otherwise it skips Markdown freshness scans. A stale
 index or unavailable model leaves the lexical candidates usable. The combined
 `results` array lists lexical candidates first, then the best semantic chunk
@@ -64,16 +64,26 @@ query/document prefixes, or other preprocessing settings in the vault's
 gitignored `state/retrieval_config.json`. Explicit flags override non-empty
 environment values, which override saved settings. The loop's existing
 `refresh` reads this config and reuses compatible vectors. A semantic operation
-identifies the model graph, its referenced external weight files and the
-tokenizer by content. The versioned preprocessing identity covers padding
-behavior, so the first refresh after upgrading rebuilds vectors from the prior
-padding scheme. A document's input width is independent of its batch neighbors.
+identifies the model graph, its external inference weights, and the tokenizer
+by content. Inference reads verified temporary copies of these files. Refresh
+checks model input bounds and runtime dependencies even when all vectors can
+be reused. Whitespace-only chunks stay in the lexical index, outside semantic
+coverage and ranking. If a tokenizer returns zero tokens for nonblank content,
+refresh reports the semantic failure and retains lexical search. The first
+refresh replaces vectors from older padding or external-weight identity versions.
+A document's input width is independent of its batch neighbors.
 The provider groups equal-width encodings and fills unused rows for models with a
 fixed batch shape. The next refresh with identical inputs can reuse those vectors.
+For token-level model output, `cls` pooling selects the first token marked in
+the attention mask. The first refresh after this change rebuilds older
+`cls` vectors.
 
-Writing settings requires a SQLite-enabled vault. Switching SQLite off preserves
-the user's JSON settings for the next time SQLite is enabled. See the
-[setup and readiness checks](SKILLS_INTEGRATION.md#generated-vault-search).
+Writing settings requires a SQLite-enabled vault. A persistent
+`state/retrieval.lock` coordinates configuration writes, rebuilds, and mode
+switches. Switching SQLite off preserves Markdown, wiki metadata pages, and
+the user's JSON settings. Re-enabling installs the retrieval helpers and
+schema. See the [setup and readiness checks](SKILLS_INTEGRATION.md#generated-vault-search)
+and [mode-switch procedure](SKILLS_INTEGRATION.md#switch-sqlite-on-or-off-in-an-existing-vault).
 
 Generated wiki lint treats `_meta` navigation links and self-links as non-semantic for orphan detection. Orphans are advisory unless `lint --strict-orphans` is requested.
 

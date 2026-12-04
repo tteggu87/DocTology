@@ -101,13 +101,16 @@ python3 ~/.codex/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py \
 - `state/raw_index.sqlite`: `raw/**/*.md`의 증분 lexical FTS와 원문 byte 위치
 
 기본 검색은 위키 키워드 검색입니다. `--mode auto`는 설정된 ONNX 모델과
-저장된 벡터가 있으면 의미 검색 결과도 반환합니다. `--raw-fallback`은 요청한
+저장된 벡터가 있으면 의미 검색도 시도합니다. `--raw-fallback`은 요청한
 위키 검색 결과가 모두 비었을 때 별도로 준비한 raw 인덱스를 조회합니다.
 검색 결과를 근거로 쓸 때는 해당 Markdown 원문을 다시 엽니다.
 [모델 설정과 raw 인덱스 준비 방법](docs/SKILLS_INTEGRATION.md#generated-vault-search)
 
-LLM Wiki에서 SQLite를 꺼도 Markdown 원본, wikilink와 게이트는 그대로
-유지됩니다. Repo Docs의 파생 인덱스 역시 언제든 삭제·재생성할 수 있으며
+기존 LLM Wiki에서 현재 부트스트랩의 `--force --sqlite off`를 실행하면 SQLite
+도우미와 파생 인덱스가 제거되며, Markdown과 위키 로그, 저장된 ONNX 설정은
+보존됩니다. [기존 위키의 SQLite 전환](docs/SKILLS_INTEGRATION.md#switch-sqlite-on-or-off-in-an-existing-vault)
+
+Repo Docs의 파생 인덱스 역시 언제든 삭제·재생성할 수 있으며
 문서의 진실 여부를 결정하지 않습니다. 인덱싱은 로컬 코드로 결정론적으로
 수행되어 별도 LLM 토큰을 소비하지 않습니다.
 

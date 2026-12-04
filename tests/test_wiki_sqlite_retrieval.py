@@ -172,6 +172,9 @@ class WikiSqliteRetrievalTests(unittest.TestCase):
             def embed(self, texts):
                 return [[1, 0] if "Overlap" in text else [0, 1] for text in texts]
 
+            def close(self):
+                pass
+
         provider = Provider()
         connection = sqlite3.connect(self.root / "state/wiki_index.sqlite")
         self.addCleanup(connection.close)

@@ -355,6 +355,13 @@ def prepare_rebuild(database: Path) -> sqlite3.Connection:
 def rebuild(
     repo_root: Path, database: Path, threshold: int, *, exact: bool = False
 ) -> dict[str, Any]:
+    with chunker.sqlite_write_lock(repo_root, allow_standalone_raw=True):
+        return _rebuild(repo_root, database, threshold, exact=exact)
+
+
+def _rebuild(
+    repo_root: Path, database: Path, threshold: int, *, exact: bool
+) -> dict[str, Any]:
     if threshold <= 0:
         raise RawRetrievalError("chunk bytes must be positive")
     connection = prepare_rebuild(database)
@@ -908,7 +915,9 @@ def main(argv: list[str] | None = None) -> int:
             payload = doctor(repo_root, database)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 1 if payload.get("state") == "stale" else 0
-    except (RawRetrievalError, OSError, UnicodeError, sqlite3.Error, ValueError) as exc:
+    except (
+        RawRetrievalError, chunker.RebuildError, OSError, UnicodeError, sqlite3.Error, ValueError
+    ) as exc:
         print(json.dumps({"state": "failed", "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
 

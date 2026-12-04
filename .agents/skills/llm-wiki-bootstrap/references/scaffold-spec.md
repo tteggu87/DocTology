@@ -10,10 +10,17 @@ SQLite retrieval is the only first-run option:
 - The generated retrieval contract keeps wiki search primary and exposes raw
   search as a separate fallback/verification lane; it never blends scores.
 - `--sqlite off`: create a Markdown wiki without the SQLite helpers or indexes.
-  When switching an existing vault off with `--force`, preserve its saved
-  `state/retrieval_config.json` for a later switch back on.
 - omitted in an interactive terminal: ask once, defaulting to yes.
 - omitted outside a terminal: default to on without prompting.
+
+For an existing vault, finish active commands from older helper versions,
+then run the current bootstrap with `--force --sqlite on` or
+`--force --sqlite off`. Enabling installs the four helpers and the SQL schema.
+Disabling removes the bundle and both derived databases. Existing Markdown,
+templates, and `state/retrieval_config.json` are preserved. The bootstrap
+ignores `state/retrieval.lock` in Git and retains it for the next transition.
+After enabling, rebuild the wiki index before searching, and build the raw
+index separately if needed.
 
 ## Generated Tree
 
@@ -50,6 +57,7 @@ With SQLite enabled, also generate:
 scripts/
   raw_retrieval.py
   reindex_sqlite_operational.py
+  vault_config_lock.py
   wiki_retrieval.py
 templates/llm-wiki-three-layer/
   sqlite_operational.schema.sql
@@ -78,7 +86,9 @@ templates/llm-wiki-three-layer/
 
 ## Safety Rules
 
-- Do not overwrite non-empty targets unless the user explicitly approves and uses `--force`.
+- Use `--force` for directory targets that already contain files, with the
+  user's approval. Existing scaffold text, user Markdown, and settings are
+  preserved.
 - Do not add ontology or analytical infrastructure by default.
 - Do not assume embeddings or vector search are required.
 - Do not treat SQLite as canonical semantic truth.
@@ -88,7 +98,7 @@ templates/llm-wiki-three-layer/
 
 1. Open the folder as an Obsidian vault.
 2. Add the first source to `raw/inbox/`.
-3. Ask Codex to use the repo-local `AGENTS.md`.
+3. Ask the maintenance agent to follow the repo-local `AGENTS.md`.
 4. Register the source, then invoke `llm-wiki-loop` for certified synthesis.
 5. With SQLite enabled, run `python3 scripts/wiki_retrieval.py refresh` from
    the vault root. Use `python3 scripts/raw_retrieval.py rebuild` to index the
