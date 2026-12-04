@@ -16,3 +16,4 @@ Use this directory for bounded, reproducible performance, compatibility, securit
 - [Windows cross-drive folder selection](2026-09-07-windows-folder-picker.md)
 
 - [Pi manual preparation help](2026-09-07-pi-setup.md)
+- [2026-12-04 Generated vault ONNX search and skill distribution](2026-12-04-skills-onnx-hardening.md)

@@ -178,12 +178,15 @@ changing that canonical contract after planning intentionally stales the batch.
 
 Resolve or create source identity without modifying `raw/`.
 
-Search the wiki first for existing coverage and affected pages. If wiki lexical
-results are empty, `wiki_retrieval.py search --raw-fallback` may consult the
-separate raw lane. Use direct `raw_retrieval.py search` when planning coverage,
-checking thin wiki pages, or verifying exact source facts. Keep the two result
-lanes separate; never fuse their scores. If SQLite or the raw index is off,
-continue with canonical Markdown discovery instead of blocking the wiki loop.
+Search the wiki first for existing coverage and affected pages. In a SQLite-enabled
+vault, run `python scripts/wiki_retrieval.py --repo-root . search "<query>" --mode auto --raw-fallback`.
+Auto mode returns lexical candidates and can add configured semantic candidates.
+Raw fallback in auto mode runs only when both wiki lanes are empty. For existing
+vaults whose `search --help` lacks `auto`, use `--mode both` and consult raw
+separately if both wiki lanes return empty. Keep lexical, semantic,
+and raw ranks separate. Use `raw_retrieval.py search` directly to check thin
+pages, plan coverage, or verify source facts. If SQLite or the raw index is off,
+continue with canonical Markdown discovery.
 
 Use the repository's source-registration command when needed, remembering that
 registration is not semantic synthesis. Create or refresh the source page,

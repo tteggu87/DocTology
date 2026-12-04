@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-09-07
+last_updated: 2026-12-04
 superseded_by: N/A
 ---
 
@@ -11,7 +11,12 @@ superseded_by: N/A
   watcher/queue and conversation-save adapters, and `wiki_loop_adapter.py`.
 - `dashboard/`: repository-owned static UI assets and its usage guide.
 - `tests/dashboard/`: Studio JavaScript evaluations.
-- `.agents/skills/llm-wiki-bootstrap/`: vault scaffolding and optional derived retrieval.
+- `.agents/skills/llm-wiki-bootstrap/` generates the wiki-only vault. Its
+  [indexer](../../.agents/skills/llm-wiki-bootstrap/scripts/reindex_sqlite_operational.py)
+  selects the vault schema and rebuilds the derived index. Its
+  [retrieval CLI](../../.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py)
+  owns saved ONNX settings and wiki search. Bootstrap copies these helpers into
+  SQLite-enabled vaults.
 - `.agents/skills/llm-wiki-loop/`: reusable agent-operated procedure, coverage,
   batch, receipt, seal, and certification gates. It has no Studio application
   copy after the approved migration.

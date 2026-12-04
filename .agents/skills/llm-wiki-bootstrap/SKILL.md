@@ -34,7 +34,7 @@ Do not use this skill when the user only wants to ingest one source into an exis
 1. Confirm the target directory and whether it is new or already contains files.
 2. If the directory is non-empty, avoid destructive overwrite unless the user explicitly wants replacement.
 3. Ask whether to enable the optional local SQLite retrieval index. Recommend yes for large or growing vaults; choose no for the smallest pure-Markdown scaffold.
-4. Run `scripts/bootstrap_llm_wiki.py <target-dir> --sqlite on|off` from this skill. Interactive runs ask when the flag is omitted; non-interactive runs default to `on`.
+4. Run `python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" <target-dir> --sqlite on|off`. Interactive runs ask when the flag is omitted; non-interactive runs default to `on`.
 5. Inspect the generated tree and verify that these exist:
    - `AGENTS.md`
    - `README.md`
@@ -60,15 +60,17 @@ Do not use this skill when the user only wants to ingest one source into an exis
 
 ## Default Command
 
+Resolve `SKILL_DIR` to the directory containing this loaded `SKILL.md`. Substitute its absolute path for `<SKILL_DIR>` in the commands below. The bootstrap accepts an explicit target directory from any working directory.
+
 ```bash
-python3 ~/.codex/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py /absolute/path/to/new-project
+python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" /absolute/path/to/new-project
 ```
 
 To make automation explicit:
 
 ```bash
-python3 ~/.codex/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py /absolute/path/to/new-project --sqlite on
-python3 ~/.codex/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py /absolute/path/to/new-project --sqlite off
+python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" /absolute/path/to/new-project --sqlite on
+python3 "<SKILL_DIR>/scripts/bootstrap_llm_wiki.py" /absolute/path/to/new-project --sqlite off
 ```
 
 Add `--force` only when the user explicitly wants overwrites.
@@ -94,13 +96,19 @@ If the user wants to evolve the generated wiki into a longer-lived operating mod
 2. enable or rebuild SQLite when retrieval scale requires it
 3. add other analytical or ontology systems only as separate, evidence-backed products
 
-Use these repo-local materials for that transition:
+For the archived ontology profiles, consult the [three-layer taxonomy](references/three-layer-taxonomy.md) and [historical file contract](references/three-layer-file-contract.md). The [scaffold specification](references/scaffold-spec.md) describes the current wiki-only layout.
 
-- `references/three-layer-taxonomy.md`
-- `references/three-layer-file-contract.md`
-- `templates/llm-wiki-three-layer/`
+## Optional ONNX search in a SQLite-enabled vault
 
-The active bootstrap does not generate canonical ontology JSONL, DuckDB, helper-model configuration, or proposal/review registries.
+From the vault root, install `onnxruntime`, `tokenizers`, and `numpy` in the retrieval Python environment. Point the CLI at a matching local model and tokenizer:
+
+```bash
+python scripts/wiki_retrieval.py configure --model-path models/model.onnx --tokenizer-path models/tokenizer.json
+python scripts/wiki_retrieval.py refresh
+python scripts/wiki_retrieval.py search "<query>" --mode auto --raw-fallback
+```
+
+Saved artifact paths in `state/retrieval_config.json` may be relative to the vault. Use `configure --show` to inspect vault settings or `configure --clear` to remove them. Supply `--query-prefix` and `--document-prefix` when the model requires them.
 
 ## Generated Contract Expectations
 
@@ -114,7 +122,7 @@ The active bootstrap does not generate canonical ontology JSONL, DuckDB, helper-
 - The generated contract must route certified raw ingest to `llm-wiki-loop`; if it is unavailable, the agent must not claim full coverage or `ready` completion.
 - The scaffold must describe Markdown as canonical and SQLite as optional derived state when enabled.
 - With SQLite enabled, the scaffold must teach wiki-first lookup, explicit raw
-  fallback only after an empty wiki lexical result, and direct raw search for
+  fallback only after all requested wiki lanes return empty, and direct raw search for
   thin-page verification or ingest coverage without blended ranking.
 - With SQLite enabled, the scaffold must describe raw `tree`, `ancestors`, and
   `subtree` as optional navigation, require canonical Markdown reopening before

@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-09-07
+last_updated: 2026-12-04
 superseded_by: N/A
 ---
 
@@ -49,10 +49,22 @@ separate incremental `state/raw_index.sqlite` over `raw/**/*.md`, stores chunk
 metadata/offsets without a duplicate regular content column, uses lexical FTS
 only, and reopens canonical raw byte ranges for results. Raw `status` is
 stat-based, `search` is unchecked candidate discovery, and `doctor` is exact.
-Wiki search remains the unchanged default path. Explicit `search
---raw-fallback` consults the raw index only after an empty wiki lexical result,
-keeps candidates in a separate lane, and reports `unavailable` without failing
-the wiki query when optional raw state is absent.
+The generated CLI defaults to lexical search. Its recommended `search --mode auto`
+runs lexical first and adds semantic candidates when ONNX is configured and
+stored vectors exist. Otherwise it skips Markdown freshness scans. A stale
+index or unavailable model leaves the lexical candidates usable. The combined
+`results` array lists lexical candidates first, then the best semantic chunk
+from each additional page. Each lane keeps its own rank and score.
+`--raw-fallback` consults the separate raw index only when all requested wiki
+lanes are empty.
+
+Use `wiki_retrieval.py configure` to save model and tokenizer paths, optional
+query/document prefixes, or other preprocessing settings in the vault's
+gitignored `state/retrieval_config.json`. Explicit flags override non-empty
+environment values, which override saved settings. The loop's existing
+`refresh` reads this config and reuses compatible vectors. The provider hashes
+local artifacts in 1 MiB blocks and caches digests by file stat identity within
+the process.
 
 Generated wiki lint treats `_meta` navigation links and self-links as non-semantic for orphan detection. Orphans are advisory unless `lint --strict-orphans` is requested.
 

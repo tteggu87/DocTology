@@ -30,12 +30,34 @@ class DistributionTests(unittest.TestCase):
     def test_install_is_complete_and_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "skills"
+            bootstrap = target / "llm-wiki-bootstrap"
+            removed = (
+                bootstrap / "scripts" / "refresh_duckdb_analytics.py",
+                bootstrap / "scripts" / "verify_three_layer_drift.py",
+                bootstrap / "results.tsv",
+            )
+            for stale in removed:
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_text("previous installation", encoding="utf-8")
             first = self.run_manager("install", "--target", str(target))
             second = self.run_manager("install", "--target", str(target))
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertEqual({path.name for path in target.iterdir()}, SKILLS)
             self.assertEqual(second.stdout.count("CURRENT "), 3)
+            for stale in removed:
+                self.assertFalse(stale.exists(), stale)
+            bootstrap_text = (bootstrap / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn('"<SKILL_DIR>/scripts/bootstrap_llm_wiki.py"', bootstrap_text)
+            self.assertNotIn("~/.codex/skills/llm-wiki-bootstrap", bootstrap_text)
+
+            repo_docs = "repo-docs-intelligence-bootstrap"
+            for name in ("workflow-guide.md", "retrieval-and-templates.md"):
+                relative = Path(repo_docs) / "references" / name
+                self.assertEqual(
+                    (target / relative).read_bytes(),
+                    (ROOT / ".agents" / "skills" / relative).read_bytes(),
+                )
             loop = target / "llm-wiki-loop"
             self.assertTrue((loop / "scripts" / "wiki_loop.py").is_file())
             skill_text = (loop / "SKILL.md").read_text(encoding="utf-8")

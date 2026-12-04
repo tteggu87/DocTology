@@ -1,6 +1,6 @@
 # Three-Layer File Contract
 
-This reference defines the preferred file-layer layout for a wiki-first, file-canonical LLM Wiki that supports an ontology-ready bootstrap plus rebuildable SQLite and DuckDB layers.
+This historical contract describes the archived ontology profiles with SQLite and DuckDB. For the current wiki-only layout and installed helpers, see the [scaffold specification](scaffold-spec.md).
 
 ## Directory layout
 

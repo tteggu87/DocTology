@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-09-01
+last_updated: 2026-12-04
 superseded_by: N/A
 ---
 
@@ -21,6 +21,26 @@ outside `wiki/`, performs one optional retrieval refresh, and certifies the same
 unchanged corpus snapshot.
 
 Install all three with `python3 scripts/manage_skills.py install`. Copying only a `SKILL.md` is unsupported because bootstrap and Repo Docs depend on sibling scripts, assets, references, or eval fixtures.
+
+Resolve `<SKILL_DIR>` from the bootstrap skill's own `SKILL.md` when invoking
+its scaffold. A new SQLite-enabled vault gets local retrieval scripts and a
+schema. To enable semantic lookup, run the following from the vault root with
+the model's matching tokenizer:
+
+```bash
+python scripts/wiki_retrieval.py configure --model-path models/model.onnx --tokenizer-path models/tokenizer.json
+python scripts/wiki_retrieval.py refresh
+python scripts/wiki_retrieval.py search "your query" --mode auto --raw-fallback
+```
+
+The loop's final refresh reads the same vault configuration. With older generated
+helpers, check `search --help` for supported modes. Skill installation updates
+the skill directory, while the vault retains its own helper versions.
+
+Repo Docs keeps its core workflow in the skill entrypoint. Consult the
+[workflow guide](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md)
+for detailed checks and the [retrieval and template reference](../.agents/skills/repo-docs-intelligence-bootstrap/references/retrieval-and-templates.md)
+for commands and packaged files.
 
 The wiki skills use Obsidian wikilinks inside generated vaults. Repo Docs memory uses portable relative Markdown links.
 

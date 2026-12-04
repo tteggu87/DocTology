@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 import subprocess
 import sys
@@ -116,15 +117,17 @@ class WikiSqliteIndexTests(unittest.TestCase):
                         / "sqlite_operational.schema.sql"
                     ).is_file()
                 )
-                self.assertIn(
-                    "state/*.sqlite", (root / ".gitignore").read_text(encoding="utf-8")
-                )
+                ignored = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+                self.assertIn("state/*.sqlite", ignored)
+                self.assertIn("state/retrieval_config.json", ignored)
                 for document in (agents, readme):
                     self.assertIn("Markdown", document)
                     self.assertIn("64 KiB", document)
                     self.assertIn("ONNX", document)
                     self.assertIn("RRF", document)
                     self.assertIn("--mode both", document)
+                    self.assertIn("--mode auto --raw-fallback", document)
+                    self.assertIn("configure --model-path", document)
                     self.assertIn("same-size", document.lower())
                     self.assertIn("doctor", document.lower())
                     self.assertIn("refresh", document.lower())
@@ -134,6 +137,77 @@ class WikiSqliteIndexTests(unittest.TestCase):
                     self.assertIn("raw-fallback", document)
                     self.assertIn("separate", document.lower())
                 self.assertIn("no `warehouse/jsonl/`", agents)
+
+    def test_retrieval_helpers_resolve_the_selected_vault_and_its_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            first, second = folder / "first", folder / "second"
+            for vault in (first, second):
+                self.scaffold(vault)
+                (vault / "wiki" / "concepts" / "marker.md").write_text(
+                    f"# {vault.name} marker\n", encoding="utf-8"
+                )
+            scripts = first / "scripts"
+            installed = folder / "installed-skills"
+            subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "manage_skills.py"),
+                    "install", "--target", str(installed),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            installed_scripts = installed / "llm-wiki-bootstrap" / "scripts"
+            for name in ("reindex_sqlite_operational.py", "wiki_retrieval.py"):
+                self.assertEqual(
+                    (scripts / name).read_bytes(), (installed_scripts / name).read_bytes()
+                )
+
+            def run(script_dir, *args, cwd=folder):
+                result = subprocess.run(
+                    [sys.executable, str(script_dir / "wiki_retrieval.py"), *args],
+                    cwd=cwd, check=True, capture_output=True, text=True,
+                )
+                return json.loads(result.stdout)
+
+            (scripts / "bootstrap_llm_wiki.py").touch()
+            own = run(scripts, "rebuild", cwd=second)
+            self.assertEqual(
+                Path(own["index"]), (first / "state" / "wiki_index.sqlite").resolve()
+            )
+
+            template = Path("templates/llm-wiki-three-layer/sqlite_operational.schema.sql")
+            schema = second / template
+            with schema.open("a", encoding="utf-8") as handle:
+                handle.write("\n-- Unique to the explicitly selected vault.\n")
+            subprocess.run(
+                [
+                    sys.executable, str(scripts / "reindex_sqlite_operational.py"),
+                    "--repo-root", str(second),
+                ],
+                cwd=folder, check=True, capture_output=True,
+            )
+            for script_dir in (scripts, second / "scripts", BOOTSTRAP_PATH.parent, installed_scripts):
+                with self.subTest(script_dir=script_dir):
+                    target = ("--repo-root", str(second))
+                    for command in ("status", "doctor"):
+                        self.assertEqual(
+                            run(script_dir, *target, command)["state"], "ready"
+                        )
+                    rows = run(script_dir, *target, "search", "marker")["results"]
+                    self.assertEqual([row["title"] for row in rows], ["second marker"])
+            for script_dir in (BOOTSTRAP_PATH.parent, installed_scripts):
+                result = run(script_dir, "status", cwd=second / "wiki" / "concepts")
+                self.assertEqual(
+                    Path(result["index"]), (second / "state" / "wiki_index.sqlite").resolve()
+                )
+            missing = subprocess.run(
+                [sys.executable, str(installed_scripts / "wiki_retrieval.py"), "rebuild"],
+                cwd=folder, capture_output=True, text=True,
+            )
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn(str((folder / template).resolve()), missing.stderr)
+            self.assertFalse((installed / "llm-wiki-bootstrap" / "state").exists())
 
     def test_generated_and_loop_guidance_keep_structure_navigation_optional(
         self,

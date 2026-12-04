@@ -11,18 +11,21 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import struct
 import sys
+import tempfile
 from collections import Counter, deque
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Protocol, Sequence
 
 import reindex_sqlite_operational as indexer
 
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = indexer.ROOT
 DEFAULT_RESULT_LIMIT = 10
 DEFAULT_NEIGHBOR_LIMIT = 5
 DEFAULT_GRAPH_CAP = 50
@@ -73,6 +76,23 @@ class Embedder(Protocol):
     def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
 
 
+def _artifact_stat_key(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+@lru_cache(maxsize=32)
+def _artifact_digest(path: str, stat_key: tuple[int, int, int, int]) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        if _artifact_stat_key(os.fstat(handle.fileno())) != stat_key:
+            raise SemanticLaneUnavailable(f"artifact changed before hashing: {path}")
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+        if _artifact_stat_key(os.fstat(handle.fileno())) != stat_key:
+            raise SemanticLaneUnavailable(f"artifact changed while hashing: {path}")
+    return digest.hexdigest()
+
+
 class OnnxSemanticProvider:
     """Lazy optional ONNX/tokenizer provider; imports happen only on embed()."""
 
@@ -84,6 +104,9 @@ class OnnxSemanticProvider:
         batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
         output_index: int = DEFAULT_OUTPUT_INDEX,
         pooling: str = DEFAULT_POOLING,
+        query_prefix: str = "",
+        document_prefix: str = "",
+        pad_token_id: int | None = None,
     ) -> None:
         if not 1 <= max_sequence_length <= MAX_SEQUENCE_LENGTH:
             raise SemanticLaneUnavailable(
@@ -97,23 +120,42 @@ class OnnxSemanticProvider:
             raise SemanticLaneUnavailable("ONNX output index must be non-negative")
         if pooling not in ("attention_mask_mean", "cls"):
             raise SemanticLaneUnavailable("pooling must be attention_mask_mean or cls")
+        if not isinstance(query_prefix, str) or not isinstance(document_prefix, str):
+            raise SemanticLaneUnavailable("query and document prefixes must be strings")
+        if pad_token_id is not None and (
+            type(pad_token_id) is not int or pad_token_id < 0
+        ):
+            raise SemanticLaneUnavailable(
+                "padding token ID must be a non-negative integer"
+            )
         self.model_path = model_path
         self.tokenizer_path = tokenizer_path
         self.max_sequence_length = max_sequence_length
         self.batch_size = batch_size
         self.output_index = output_index
         self.pooling = pooling
+        self.query_prefix = query_prefix
+        self.document_prefix = document_prefix
+        self.pad_token_id = pad_token_id
         self._session = None
         self._tokenizer = None
         self._numpy = None
 
     @staticmethod
     def _file_identity(kind: str, path: Path) -> str:
-        if not path.is_file():
-            raise SemanticLaneUnavailable(f"{kind} file is missing: {path}")
         try:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError as exc:
+            resolved = path.resolve(strict=True)
+            info = resolved.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise SemanticLaneUnavailable(f"{kind} path is not a file: {path}")
+            if not os.access(resolved, os.R_OK):
+                raise SemanticLaneUnavailable(f"cannot read {kind} file {path}")
+            digest = _artifact_digest(str(resolved), _artifact_stat_key(info))
+        except FileNotFoundError as exc:
+            raise SemanticLaneUnavailable(f"{kind} file is missing: {path}") from exc
+        except SemanticLaneUnavailable:
+            raise
+        except (OSError, RuntimeError) as exc:
             raise SemanticLaneUnavailable(
                 f"cannot read {kind} file {path}: {exc}"
             ) from exc
@@ -129,10 +171,17 @@ class OnnxSemanticProvider:
 
     @property
     def preprocessing_identity(self) -> str:
-        return (
+        identity = (
             f"preprocess:max_sequence_length={self.max_sequence_length};"
             f"output_index={self.output_index};pooling={self.pooling}"
         )
+        if self.query_prefix or self.document_prefix or self.pad_token_id is not None:
+            options = json.dumps(
+                [self.query_prefix, self.document_prefix, self.pad_token_id],
+                separators=(",", ":"),
+            )
+            identity += ";prefix_pad=" + hashlib.sha256(options.encode()).hexdigest()
+        return identity
 
     def _load(self) -> None:
         if self._session is not None:
@@ -149,11 +198,13 @@ class OnnxSemanticProvider:
                 "onnxruntime, and tokenizers"
             ) from exc
         try:
-            self._session = ort.InferenceSession(
+            session = ort.InferenceSession(
                 str(self.model_path), providers=["CPUExecutionProvider"]
             )
-            self._tokenizer = Tokenizer.from_file(str(self.tokenizer_path))
-            self._tokenizer.enable_truncation(max_length=self.max_sequence_length)
+            tokenizer = Tokenizer.from_file(str(self.tokenizer_path))
+            tokenizer.enable_truncation(max_length=self.max_sequence_length)
+            self._session = session
+            self._tokenizer = tokenizer
             self._numpy = np
         except Exception as exc:
             raise SemanticLaneUnavailable(
@@ -171,6 +222,28 @@ class OnnxSemanticProvider:
             )
         return results
 
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        if self.document_prefix:
+            texts = [self.document_prefix + text for text in texts]
+        return self.embed(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.embed([self.query_prefix + text])[0]
+
+    def _resolve_pad_token_id(self) -> int:
+        if self.pad_token_id is not None:
+            return self.pad_token_id
+        padding = getattr(self._tokenizer, "padding", None)
+        if isinstance(padding, dict) and type(padding.get("pad_id")) is int:
+            return padding["pad_id"]
+        token_to_id = getattr(self._tokenizer, "token_to_id", None)
+        if token_to_id is not None:
+            for token in ("<pad>", "[PAD]", "<|endoftext|>"):
+                token_id = token_to_id(token)
+                if type(token_id) is int:
+                    return token_id
+        return 0
+
     def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         assert self._session is not None and self._tokenizer is not None
         assert self._numpy is not None
@@ -187,13 +260,20 @@ class OnnxSemanticProvider:
             if width == 0:
                 raise SemanticLaneUnavailable("tokenizer produced no input tokens")
             input_rows, mask_rows, type_rows = [], [], []
+            pad_id = self._resolve_pad_token_id()
             for encoding, ids in zip(encodings, clipped_ids, strict=True):
                 attention = encoding.attention_mask or []
                 token_types = encoding.type_ids or []
                 mask = list(attention[: len(ids)]) or [1] * len(ids)
                 types = list(token_types[: len(ids)]) or [0] * len(ids)
+                if self.pad_token_id is not None:
+                    # Serialized tokenizers may already have padded their encodings.
+                    ids = [
+                        token if keep else pad_id
+                        for token, keep in zip(ids, mask, strict=True)
+                    ]
                 padding = width - len(ids)
-                input_rows.append(ids + [0] * padding)
+                input_rows.append(ids + [pad_id] * padding)
                 mask_rows.append(mask + [0] * padding)
                 type_rows.append(types + [0] * padding)
             available = {
@@ -347,7 +427,7 @@ def metadata(
 
 
 def expected_fingerprints(repo_root: Path, threshold: int) -> tuple[str, str]:
-    schema = indexer.SCHEMA_PATH.read_text(encoding="utf-8")
+    schema = indexer.schema_path_for(repo_root).read_text(encoding="utf-8")
     pages = indexer.page_records(repo_root)
     corpus = indexer.corpus_fingerprint(
         [indexer.page_metadata(page) for page in pages], threshold
@@ -449,7 +529,7 @@ def lightweight_health(
             threshold = int(values["chunk_threshold_bytes"])
             if threshold <= 0:
                 raise ValueError("chunk threshold must be positive")
-            schema = indexer.SCHEMA_PATH.read_text(encoding="utf-8")
+            schema = indexer.schema_path_for(repo_root).read_text(encoding="utf-8")
             stale_reasons = []
             if values.get("schema_version") != indexer.SCHEMA_VERSION:
                 stale_reasons.append("schema_version")
@@ -672,11 +752,13 @@ def health(repo_root: Path) -> dict[str, object]:
     }
 
 
-def discovery_metadata(connection: sqlite3.Connection) -> dict[str, str]:
+def discovery_metadata(
+    connection: sqlite3.Connection, repo_root: Path = ROOT
+) -> dict[str, str]:
     """Accept a structurally compatible derived index without scanning Markdown."""
     values = metadata(connection)
     try:
-        schema = indexer.SCHEMA_PATH.read_text(encoding="utf-8")
+        schema = indexer.schema_path_for(repo_root).read_text(encoding="utf-8")
     except OSError as exc:
         raise IndexStateError(f"cannot read SQLite schema contract: {exc}") from exc
     if values.get("schema_version") != indexer.SCHEMA_VERSION:
@@ -695,7 +777,7 @@ def open_discovery_index(repo_root: Path) -> sqlite3.Connection:
     connection: sqlite3.Connection | None = None
     try:
         connection = open_index(repo_root)
-        discovery_metadata(connection)
+        discovery_metadata(connection, repo_root)
         return connection
     except (IndexStateError, sqlite3.Error):
         if connection is not None:
@@ -957,10 +1039,11 @@ def persist_embeddings(
     dimensions = next(iter(reused_dimensions), 0)
     now = datetime.now(timezone.utc).isoformat()
     embedded_chunks = 0
+    embed_documents = getattr(embedder, "embed_documents", embedder.embed)
 
     def store_batch(batch: list[sqlite3.Row]) -> int:
         nonlocal dimensions
-        vectors = list(embedder.embed([row["content"] for row in batch]))
+        vectors = list(embed_documents([row["content"] for row in batch]))
         if len(vectors) != len(batch):
             raise SemanticLaneUnavailable(
                 f"embedder returned {len(vectors)} vectors for {len(batch)} chunks"
@@ -1121,37 +1204,158 @@ def semantic_rows(
     results.sort(
         key=lambda item: (-item["semantic_score"], item["path"], item["chunk_index"])
     )
-    if not results:
+    best_by_page = {}
+    for result in results:
+        best_by_page.setdefault(result["page_id"], result)
+    return list(best_by_page.values())[:limit]
+
+
+# These settings are shared by explicit semantic commands, auto search and refresh.
+ONNX_SETTINGS = {
+    "model_path": ("WIKI_ONNX_MODEL", None),
+    "tokenizer_path": ("WIKI_TOKENIZER", None),
+    "max_sequence_length": ("WIKI_ONNX_MAX_SEQUENCE_LENGTH", DEFAULT_MAX_SEQUENCE_LENGTH),
+    "batch_size": ("WIKI_ONNX_BATCH_SIZE", DEFAULT_EMBED_BATCH_SIZE),
+    "output_index": ("WIKI_ONNX_OUTPUT_INDEX", DEFAULT_OUTPUT_INDEX),
+    "pooling": ("WIKI_ONNX_POOLING", DEFAULT_POOLING),
+    "query_prefix": ("WIKI_ONNX_QUERY_PREFIX", ""),
+    "document_prefix": ("WIKI_ONNX_DOCUMENT_PREFIX", ""),
+    "pad_token_id": ("WIKI_ONNX_PAD_TOKEN_ID", None),
+}
+ONNX_INTEGER_BOUNDS = {
+    "max_sequence_length": (1, MAX_SEQUENCE_LENGTH),
+    "batch_size": (1, MAX_EMBED_BATCH_SIZE),
+    "output_index": (0, None),
+    "pad_token_id": (0, None),
+}
+
+
+def read_onnx_config(path: Path) -> dict[str, object]:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            config = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
         raise SemanticLaneUnavailable(
-            "all matching stored vectors failed fingerprint validation"
-        )
-    return results[:limit]
+            f"cannot read retrieval config {path}: {exc}"
+        ) from exc
+    if not isinstance(config, dict):
+        raise SemanticLaneUnavailable(f"retrieval config must be a JSON object: {path}")
+    unknown = config.keys() - ONNX_SETTINGS.keys()
+    if unknown:
+        fields = ", ".join(sorted(unknown))
+        raise SemanticLaneUnavailable(f"unknown retrieval config keys: {fields}")
+    return config
 
 
-def semantic_provider(args: argparse.Namespace) -> OnnxSemanticProvider:
-    model = args.model_path or os.environ.get("WIKI_ONNX_MODEL")
-    tokenizer = args.tokenizer_path or os.environ.get("WIKI_TOKENIZER")
-    if not model or not tokenizer:
+def normalize_onnx_setting(
+    name: str, value: object, path_base: Path
+) -> str | int | Path | None:
+    if value is None and ONNX_SETTINGS[name][1] is None:
+        return None
+    if name in ONNX_INTEGER_BOUNDS:
+        if type(value) is not int and not isinstance(value, str):
+            raise SemanticLaneUnavailable(f"{name} must be an integer")
+        try:
+            value = int(value)
+        except ValueError as exc:
+            raise SemanticLaneUnavailable(f"{name} must be an integer") from exc
+        minimum, maximum = ONNX_INTEGER_BOUNDS[name]
+        if value < minimum or (maximum is not None and value > maximum):
+            raise SemanticLaneUnavailable(f"{name} is out of range: {value}")
+    elif name in ("model_path", "tokenizer_path"):
+        if not isinstance(value, (str, Path)) or not str(value):
+            raise SemanticLaneUnavailable(f"{name} must be a non-empty path")
+        try:
+            value = (path_base / Path(value).expanduser()).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SemanticLaneUnavailable(f"invalid {name}: {exc}") from exc
+    elif not isinstance(value, str):
+        raise SemanticLaneUnavailable(f"{name} must be a string")
+    elif name == "pooling" and value not in ("attention_mask_mean", "cls"):
+        raise SemanticLaneUnavailable("pooling must be attention_mask_mean or cls")
+    return value
+
+
+def resolve_onnx_config(repo_root: Path, args: argparse.Namespace) -> argparse.Namespace:
+    stored = read_onnx_config(repo_root / "state" / "retrieval_config.json")
+    resolved = {}
+    for name, (env_key, default) in ONNX_SETTINGS.items():
+        value = getattr(args, name, None)
+        base = Path()
+        if value is None:
+            value = os.environ.get(env_key) or None
+        if value is None:
+            value = stored.get(name, default)
+            base = repo_root
+        resolved[name] = normalize_onnx_setting(name, value, base)
+    return argparse.Namespace(**resolved)
+
+
+def provider_from_config(config: argparse.Namespace) -> OnnxSemanticProvider:
+    if not config.model_path or not config.tokenizer_path:
         raise SemanticLaneUnavailable(
             "configure --model-path and --tokenizer-path (or WIKI_ONNX_MODEL and WIKI_TOKENIZER)"
         )
-    try:
-        max_sequence_length = int(
-            os.environ.get("WIKI_ONNX_MAX_SEQUENCE_LENGTH", args.max_sequence_length)
-        )
-        batch_size = int(os.environ.get("WIKI_ONNX_BATCH_SIZE", args.batch_size))
-        output_index = int(os.environ.get("WIKI_ONNX_OUTPUT_INDEX", args.output_index))
-        pooling = os.environ.get("WIKI_ONNX_POOLING", args.pooling)
-    except (TypeError, ValueError) as exc:
-        raise SemanticLaneUnavailable(f"invalid ONNX bounds: {exc}") from exc
-    return OnnxSemanticProvider(
-        Path(model).resolve(),
-        Path(tokenizer).resolve(),
-        max_sequence_length=max_sequence_length,
-        batch_size=batch_size,
-        output_index=output_index,
-        pooling=pooling,
+    return OnnxSemanticProvider(**vars(config))
+
+
+def semantic_provider(
+    args: argparse.Namespace, repo_root: Path | None = None
+) -> OnnxSemanticProvider:
+    if repo_root is None:
+        repo_root = Path(getattr(args, "repo_root", None) or ROOT)
+    return provider_from_config(resolve_onnx_config(repo_root, args))
+
+
+def write_onnx_config(path: Path, config: dict[str, object]) -> None:
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=".retrieval_config-", suffix=".tmp"
     )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(config, stream, indent=2, sort_keys=True, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def command_configure(repo_root: Path, args: argparse.Namespace) -> int:
+    path = repo_root / "state" / "retrieval_config.json"
+    updates = {
+        name: getattr(args, name)
+        for name in ONNX_SETTINGS
+        if getattr(args, name, None) is not None
+    }
+    if updates and (args.show or args.clear):
+        raise IndexStateError(
+            "--show and --clear cannot be combined with configuration changes"
+        )
+
+    if args.clear and not os.path.lexists(path):
+        config = {}
+    elif not (updates or args.clear):
+        config = read_onnx_config(path)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Serialize read/modify/replace across processes on both Windows and POSIX.
+        # SQLite releases the lock if a writer exits, and stores no settings here.
+        lock_path = path.with_name("retrieval_config_lock.sqlite")
+        with closing(sqlite3.connect(lock_path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            if args.clear:
+                path.unlink(missing_ok=True)
+                config = {}
+            else:
+                config = read_onnx_config(path)
+                config.update(updates)
+                for name, value in config.items():
+                    normalize_onnx_setting(name, value, repo_root)
+                write_onnx_config(path, config)
+    emit({"operation": "configure", "config": config})
+    return 0
 
 
 def prepare_lane_rows(
@@ -1238,19 +1442,29 @@ def attach_lane_neighbors(
             row["neighbors"] = neighbors
 
 
-def semantic_candidates(
-    connection: sqlite3.Connection, args: argparse.Namespace
-) -> list[dict[str, object]]:
-    provider = semantic_provider(args)
-    query_vectors = list(provider.embed([args.query]))
-    if len(query_vectors) != 1:
+def query_embedding(provider: Embedder, text: str) -> Sequence[float]:
+    embed_query = getattr(provider, "embed_query", None)
+    if embed_query is not None:
+        return embed_query(text)
+    vectors = list(provider.embed([text]))
+    if len(vectors) != 1:
         raise SemanticLaneUnavailable("embedder did not return one query vector")
+    return vectors[0]
+
+
+def semantic_candidates(
+    connection: sqlite3.Connection,
+    args: argparse.Namespace,
+    config: argparse.Namespace,
+    limit: int,
+) -> list[dict[str, object]]:
+    provider = provider_from_config(config)
     return semantic_rows(
         connection,
-        query_vectors[0],
+        query_embedding(provider, args.query),
         provider.model_identity,
         provider.tokenizer_identity,
-        args.limit,
+        limit,
         provider.preprocessing_identity,
     )
 
@@ -1268,16 +1482,15 @@ def refresh_retrieval(
 ) -> dict[str, object]:
     """Refresh lexical state and opportunistically complete one semantic cohort."""
     pages, chunks, path = indexer.rebuild(repo_root, args.chunk_threshold)
-    model = args.model_path or os.environ.get("WIKI_ONNX_MODEL")
-    tokenizer = args.tokenizer_path or os.environ.get("WIKI_TOKENIZER")
     semantic_status = "unavailable"
     semantic_reason = "model and tokenizer artifacts are not configured"
     embedding_result = {"embedded_chunks": 0, "reused_chunks": 0, "dimensions": 0}
     requested_identity: tuple[str, str, str] | None = None
 
-    if model or tokenizer:
-        try:
-            provider = (provider_factory or semantic_provider)(args)
+    try:
+        config = resolve_onnx_config(repo_root, args)
+        if config.model_path or config.tokenizer_path:
+            provider = (provider_factory or provider_from_config)(config)
             requested_identity = (
                 provider.model_identity,
                 provider.tokenizer_identity,
@@ -1292,20 +1505,20 @@ def refresh_retrieval(
                 )
             semantic_status = "ready"
             semantic_reason = None
-        except SemanticLaneUnavailable as exc:
-            semantic_reason = str(exc)
-            current = 0
-            if requested_identity is not None:
-                with closing(open_index(repo_root)) as connection:
-                    current = connection.execute(
-                        """
-                        SELECT count(*) FROM chunk_embeddings
-                        WHERE model_identity = ? AND tokenizer_identity = ?
-                          AND preprocessing_identity = ?
-                        """,
-                        requested_identity,
-                    ).fetchone()[0]
-            semantic_status = "partial" if 0 < current < chunks else "unavailable"
+    except SemanticLaneUnavailable as exc:
+        semantic_reason = str(exc)
+        current = 0
+        if requested_identity is not None:
+            with closing(open_index(repo_root)) as connection:
+                current = connection.execute(
+                    """
+                    SELECT count(*) FROM chunk_embeddings
+                    WHERE model_identity = ? AND tokenizer_identity = ?
+                      AND preprocessing_identity = ?
+                    """,
+                    requested_identity,
+                ).fetchone()[0]
+        semantic_status = "partial" if 0 < current < chunks else "unavailable"
 
     readiness = lightweight_health(repo_root)
     if semantic_status == "ready" and readiness["semantic_lane"] != "ready":
@@ -1387,40 +1600,47 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
     cap = validate_cap(args.graph_cap)
     if args.hops not in (0, 1, 2):
         raise IndexStateError("search hops must be 0, 1, or 2")
+    use_lexical = args.mode in ("lexical", "both", "auto")
+    raw_fallback = getattr(args, "raw_fallback", False)
+    if raw_fallback and not use_lexical:
+        raise IndexStateError("raw fallback requires lexical, both, or auto mode")
     lexical: list[dict[str, object]] = []
     semantic: list[dict[str, object]] = []
     semantic_status = "not_requested"
     semantic_reason = None
-    lexical_freshness = (
-        "unchecked" if args.mode in ("lexical", "both") else "not_requested"
-    )
+    lexical_freshness = "unchecked" if use_lexical else "not_requested"
     semantic_freshness = "not_requested"
     with closing(open_discovery_index(repo_root)) as connection:
-        if args.mode in ("lexical", "both"):
+        if use_lexical:
             lexical = lexical_rows(connection, args.query, args.limit)
-        if args.mode in ("semantic", "both"):
-            readiness = lightweight_health(repo_root, connection)
-            if readiness["state"] != "ready":
-                semantic_freshness = "stale"
-                reasons = ", ".join(readiness["stale_reasons"])
-                semantic_reason = (
-                    "semantic retrieval requires a current derived index "
-                    f"({reasons}); run rebuild"
+        if args.mode != "lexical":
+            try:
+                config = resolve_onnx_config(repo_root, args)
+                use_semantic = args.mode != "auto" or (
+                    config.model_path
+                    and config.tokenizer_path
+                    and connection.execute("SELECT 1 FROM chunk_embeddings LIMIT 1").fetchone()
+                    is not None
                 )
-                if args.mode == "semantic":
-                    raise IndexStateError(semantic_reason)
-                semantic_status = "unavailable"
-            else:
-                semantic_freshness = "stat"
-                try:
-                    semantic = semantic_candidates(connection, args)
+                if use_semantic:
+                    readiness = lightweight_health(repo_root, connection)
+                    if readiness["state"] != "ready":
+                        semantic_freshness = "stale"
+                        reasons = ", ".join(readiness["stale_reasons"])
+                        raise IndexStateError(
+                            f"semantic retrieval requires a current derived index ({reasons}); run rebuild"
+                        )
+                    semantic_freshness = "stat"
+                    limit = min(MAX_GRAPH_CAP, args.limit + len(lexical))
+                    semantic = semantic_candidates(connection, args, config, limit)
                     semantic_status = "ready"
-                except SemanticLaneUnavailable as exc:
-                    if args.mode == "semantic":
-                        raise
-                    semantic_status = "unavailable"
-                    semantic_reason = str(exc)
+            except (SemanticLaneUnavailable, IndexStateError, OSError, sqlite3.Error) as exc:
+                if args.mode == "semantic":
+                    raise
+                semantic_status = "unavailable"
+                semantic_reason = str(exc)
         lexical, semantic = prepare_lane_rows(lexical, semantic)
+        semantic = semantic[: args.limit]
         attach_lane_neighbors(
             connection,
             (lexical, semantic),
@@ -1430,9 +1650,7 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
         )
     lanes = {
         "lexical": {
-            "status": "candidate"
-            if args.mode in ("lexical", "both")
-            else "not_requested",
+            "status": "candidate" if use_lexical else "not_requested",
             "score_kind": "exact_then_bm25",
             "freshness": lexical_freshness,
             "candidate_role": "verify_against_canonical_markdown",
@@ -1448,10 +1666,8 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
     }
     if semantic_reason:
         lanes["semantic"]["reason"] = semantic_reason
-    if getattr(args, "raw_fallback", False):
-        if args.mode not in ("lexical", "both"):
-            raise IndexStateError("raw fallback requires lexical or both mode")
-        if lexical:
+    if raw_fallback:
+        if lexical or semantic:
             lanes["raw"] = {
                 "status": "not_needed",
                 "score_kind": "bm25",
@@ -1472,10 +1688,10 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
                 "unchecked" if lexical_freshness == "unchecked" else semantic_freshness
             ),
             "canonical": False,
-            "deduplication": "one_best_lexical_chunk_per_page_then_semantic",
+            "deduplication": "one_best_chunk_per_page_lexical_then_semantic",
             "semantic_lane": semantic_status,
             "lanes": lanes,
-            "results": lexical if args.mode == "lexical" else [],
+            "results": [*lexical, *semantic],
         }
     )
     return 0
@@ -1483,7 +1699,7 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
 
 def command_embed(repo_root: Path, args: argparse.Namespace) -> int:
     require_ready(repo_root)
-    provider = semantic_provider(args)
+    provider = semantic_provider(args, repo_root)
     with closing(open_writable_index(repo_root)) as connection:
         metadata(connection)
         result = persist_embeddings(
@@ -1509,13 +1725,10 @@ def command_embed(repo_root: Path, args: argparse.Namespace) -> int:
 def command_semantic(repo_root: Path, args: argparse.Namespace) -> int:
     validate_limit(args.limit, "semantic limit")
     with closing(open_current_index(repo_root)) as connection:
-        provider = semantic_provider(args)
-        query_vectors = list(provider.embed([args.query]))
-        if len(query_vectors) != 1:
-            raise SemanticLaneUnavailable("embedder did not return one query vector")
+        provider = semantic_provider(args, repo_root)
         results = semantic_rows(
             connection,
-            query_vectors[0],
+            query_embedding(provider, args.query),
             provider.model_identity,
             provider.tokenizer_identity,
             args.limit,
@@ -1608,10 +1821,31 @@ def command_doctor(repo_root: Path, _args: argparse.Namespace) -> int:
     return 0 if payload["state"] == "ready" else 1
 
 
+def add_onnx_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--model-path")
+    parser.add_argument("--tokenizer-path")
+    parser.add_argument("--max-sequence-length", type=int)
+    parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--output-index", type=int)
+    parser.add_argument("--pooling", choices=("attention_mask_mean", "cls"))
+    parser.add_argument("--query-prefix")
+    parser.add_argument("--document-prefix")
+    parser.add_argument("--pad-token-id", type=int)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=str(ROOT), help="Wiki repository root.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    configure = subparsers.add_parser(
+        "configure", help="Save vault-local settings for optional ONNX retrieval."
+    )
+    add_onnx_arguments(configure)
+    actions = configure.add_mutually_exclusive_group()
+    actions.add_argument("--show", action="store_true", help="Show stored settings.")
+    actions.add_argument("--clear", action="store_true", help="Remove stored settings.")
+    configure.set_defaults(handler=command_configure)
 
     rebuild = subparsers.add_parser(
         "rebuild", help="Rebuild the derived index from Markdown."
@@ -1628,16 +1862,7 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument(
         "--chunk-threshold", type=int, default=indexer.DEFAULT_CHUNK_THRESHOLD
     )
-    refresh.add_argument("--model-path")
-    refresh.add_argument("--tokenizer-path")
-    refresh.add_argument(
-        "--max-sequence-length", type=int, default=DEFAULT_MAX_SEQUENCE_LENGTH
-    )
-    refresh.add_argument("--batch-size", type=int, default=DEFAULT_EMBED_BATCH_SIZE)
-    refresh.add_argument("--output-index", type=int, default=DEFAULT_OUTPUT_INDEX)
-    refresh.add_argument(
-        "--pooling", choices=("attention_mask_mean", "cls"), default=DEFAULT_POOLING
-    )
+    add_onnx_arguments(refresh)
     refresh.set_defaults(handler=command_refresh)
 
     subparsers.add_parser(
@@ -1649,7 +1874,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     search.add_argument("query")
     search.add_argument(
-        "--mode", choices=("lexical", "semantic", "both"), default="lexical"
+        "--mode", choices=("lexical", "semantic", "both", "auto"), default="lexical"
     )
     search.add_argument("--limit", type=int, default=DEFAULT_RESULT_LIMIT)
     search.add_argument(
@@ -1663,33 +1888,15 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument(
         "--raw-fallback",
         action="store_true",
-        help="Query the separate raw lexical index only when wiki lexical search is empty.",
+        help="Query the separate raw lexical index only when all requested wiki lanes are empty.",
     )
-    search.add_argument("--model-path")
-    search.add_argument("--tokenizer-path")
-    search.add_argument(
-        "--max-sequence-length", type=int, default=DEFAULT_MAX_SEQUENCE_LENGTH
-    )
-    search.add_argument("--batch-size", type=int, default=DEFAULT_EMBED_BATCH_SIZE)
-    search.add_argument("--output-index", type=int, default=DEFAULT_OUTPUT_INDEX)
-    search.add_argument(
-        "--pooling", choices=("attention_mask_mean", "cls"), default=DEFAULT_POOLING
-    )
+    add_onnx_arguments(search)
     search.set_defaults(handler=command_search)
 
     embed = subparsers.add_parser(
         "embed", help="Build optional ONNX embeddings for current Markdown chunks."
     )
-    embed.add_argument("--model-path")
-    embed.add_argument("--tokenizer-path")
-    embed.add_argument(
-        "--max-sequence-length", type=int, default=DEFAULT_MAX_SEQUENCE_LENGTH
-    )
-    embed.add_argument("--batch-size", type=int, default=DEFAULT_EMBED_BATCH_SIZE)
-    embed.add_argument("--output-index", type=int, default=DEFAULT_OUTPUT_INDEX)
-    embed.add_argument(
-        "--pooling", choices=("attention_mask_mean", "cls"), default=DEFAULT_POOLING
-    )
+    add_onnx_arguments(embed)
     embed.set_defaults(handler=command_embed)
 
     semantic = subparsers.add_parser(
@@ -1697,16 +1904,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     semantic.add_argument("query")
     semantic.add_argument("--limit", type=int, default=DEFAULT_RESULT_LIMIT)
-    semantic.add_argument("--model-path")
-    semantic.add_argument("--tokenizer-path")
-    semantic.add_argument(
-        "--max-sequence-length", type=int, default=DEFAULT_MAX_SEQUENCE_LENGTH
-    )
-    semantic.add_argument("--batch-size", type=int, default=DEFAULT_EMBED_BATCH_SIZE)
-    semantic.add_argument("--output-index", type=int, default=DEFAULT_OUTPUT_INDEX)
-    semantic.add_argument(
-        "--pooling", choices=("attention_mask_mean", "cls"), default=DEFAULT_POOLING
-    )
+    add_onnx_arguments(semantic)
     semantic.set_defaults(handler=command_semantic)
 
     neighbors = subparsers.add_parser(

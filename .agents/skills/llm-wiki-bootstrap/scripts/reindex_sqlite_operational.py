@@ -17,10 +17,35 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[4]
-SCHEMA_PATH = (
-    ROOT / "templates" / "llm-wiki-three-layer" / "sqlite_operational.schema.sql"
-)
+
+def schema_path_for(repo_root: Path) -> Path:
+    return (
+        repo_root / "templates" / "llm-wiki-three-layer" / "sqlite_operational.schema.sql"
+    )
+
+
+def _default_repo_root() -> Path:
+    scripts = Path(__file__).resolve().parent
+    if schema_path_for(scripts.parent).is_file() or not (scripts / "bootstrap_llm_wiki.py").is_file():
+        return scripts.parent  # A generated helper belongs to its own vault.
+
+    cwd = Path.cwd()
+    for candidate in (cwd, *cwd.parents):
+        if schema_path_for(candidate).is_file():
+            return candidate
+    # Preserve the source checkout default, without treating an install as a vault.
+    skill_root = scripts.parent
+    for candidate in skill_root.parents:
+        if (
+            candidate / ".agents" / "skills" / skill_root.name == skill_root
+            and (candidate / "scripts" / "manage_skills.py").is_file()
+        ):
+            return candidate
+    return cwd
+
+
+ROOT = _default_repo_root()
+SCHEMA_PATH = schema_path_for(ROOT)
 DEFAULT_CHUNK_THRESHOLD = 64 * 1024
 SCHEMA_VERSION = "wiki-heading-index-v8"
 STRUCTURE_SCHEMA_VERSION = "markdown-structure-v1"
@@ -861,7 +886,7 @@ def attest_semantic_vectors(connection: sqlite3.Connection) -> str:
 def rebuild(repo_root: Path, threshold: int) -> tuple[int, int, Path]:
     if threshold <= 0:
         raise ValueError("chunk threshold must be positive")
-    schema = SCHEMA_PATH.read_text(encoding="utf-8")
+    schema = schema_path_for(repo_root).read_text(encoding="utf-8")
     stat_fingerprint = source_stat_fingerprint(repo_root)
     pages = page_metadata_records(repo_root)
     corpus_fingerprint_value = corpus_fingerprint(pages, threshold)

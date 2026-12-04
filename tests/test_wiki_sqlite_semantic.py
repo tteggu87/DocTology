@@ -6,12 +6,15 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 from unittest import mock
 
@@ -36,6 +39,10 @@ def load_module(name: str, path: Path):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+SMOKE_MODEL = os.environ.get("WIKI_ONNX_MODEL")
+SMOKE_TOKENIZER = os.environ.get("WIKI_TOKENIZER")
 
 
 class FakeEmbedder:
@@ -134,6 +141,12 @@ class WikiSqliteSemanticTests(unittest.TestCase):
         cls.bootstrap = load_module("bootstrap_for_semantic_test", BOOTSTRAP_PATH)
 
     def setUp(self) -> None:
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in list(os.environ):
+            if key.startswith("WIKI_ONNX_") or key == "WIKI_TOKENIZER":
+                del os.environ[key]
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary_directory.cleanup)
         self.root = Path(self.temporary_directory.name) / "vault"
@@ -166,6 +179,13 @@ class WikiSqliteSemanticTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expected_returncode, result.stderr)
         return result
+
+    def invoke(self, *arguments: str) -> dict:
+        args = self.retrieval.build_parser().parse_args(list(arguments))
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output):
+            self.assertEqual(args.handler(self.root, args), 0)
+        return json.loads(output.getvalue())
 
     def persist_fake_embeddings(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.root / "state" / "wiki_index.sqlite")
@@ -694,7 +714,7 @@ class WikiSqliteSemanticTests(unittest.TestCase):
         tokenizer.write_text("{}", encoding="utf-8")
         provider = self.retrieval.OnnxSemanticProvider(model, tokenizer)
 
-        with mock.patch.object(Path, "read_bytes", side_effect=OSError("read denied")):
+        with mock.patch.object(Path, "open", side_effect=OSError("read denied")):
             with self.assertRaises(self.retrieval.SemanticLaneUnavailable):
                 _ = provider.model_identity
 
@@ -720,6 +740,99 @@ class WikiSqliteSemanticTests(unittest.TestCase):
         self.assertEqual(len(vectors), 5)
         self.assertEqual(tokenizer.batch_sizes, [2, 2, 1])
         self.assertEqual(session.input_shapes, [(2, 5), (2, 5), (1, 5)])
+
+    def test_artifact_identity_streams_and_invalidates_stat_cache(self) -> None:
+        model = self.root / "model.onnx"
+        payload = b"m" * (2 * 1024 * 1024 + 11)
+        model.write_bytes(payload)
+        provider = self.retrieval.OnnxSemanticProvider(model, Path("tokenizer"))
+        original_open = Path.open
+        reads = []
+
+        def open_artifact(path, *args, **kwargs):
+            stream = original_open(path, *args, **kwargs)
+            wrapper = mock.MagicMock(wraps=stream)
+            wrapper.__enter__.return_value = wrapper
+            wrapper.__exit__.side_effect = stream.__exit__
+
+            def read(size):
+                reads.append(size)
+                return stream.read(size)
+
+            wrapper.read.side_effect = read
+            return wrapper
+
+        with (
+            mock.patch.object(
+                Path, "read_bytes", side_effect=AssertionError("whole-file read")
+            ),
+            mock.patch.object(Path, "open", autospec=True, side_effect=open_artifact),
+        ):
+            digest = provider.model_identity
+            self.assertTrue(digest.endswith(hashlib.sha256(payload).hexdigest()))
+            self.assertGreaterEqual(len(reads), 3)
+            self.assertEqual(set(reads), {1024 * 1024})
+            reads.clear()
+            self.assertEqual(provider.model_identity, digest)
+            self.assertEqual(reads, [])
+
+        model.write_bytes(b"replacement")
+        self.assertTrue(
+            provider.model_identity.endswith(hashlib.sha256(b"replacement").hexdigest())
+        )
+
+    def test_padding_ids_follow_tokenizer_and_explicit_override(self) -> None:
+        for explicit, configured, token_ids, expected in (
+            (0, {"pad_id": 4}, {"<pad>": 9}, 0),
+            (None, {"pad_id": 4}, {"<pad>": 9}, 4),
+            (None, None, {"<pad>": 9, "[PAD]": 10}, 9),
+            (None, {}, {"[PAD]": 10}, 10),
+            (None, {}, {"<|endoftext|>": 11}, 11),
+            (None, {}, {}, 0),
+        ):
+            with self.subTest(
+                explicit=explicit, configured=configured, token_ids=token_ids
+            ):
+                provider = self.retrieval.OnnxSemanticProvider(
+                    Path("model"), Path("tokenizer"), pad_token_id=explicit
+                )
+                tokenizer = RecordingTokenizer(5)
+                tokenizer.padding = configured
+                tokenizer.token_to_id = token_ids.get
+                session = RecordingSession()
+                provider._session, provider._tokenizer, provider._numpy = (
+                    session,
+                    tokenizer,
+                    FakeNumpy,
+                )
+                with mock.patch.object(session, "run", wraps=session.run) as run:
+                    provider.embed(["a", "abc"])
+                feed = run.call_args.args[1]
+                self.assertEqual(feed["input_ids"].rows[0], [0, expected, expected])
+                self.assertEqual(feed["attention_mask"].rows[0], [1, 0, 0])
+
+    def test_prefix_and_pad_identity_preserves_existing_cohort_by_default(self) -> None:
+        def identity(**kwargs):
+            provider = self.retrieval.OnnxSemanticProvider(
+                Path("model"), Path("tokenizer"), max_sequence_length=32, **kwargs
+            )
+            return provider.preprocessing_identity
+
+        base = identity()
+        self.assertEqual(
+            base,
+            "preprocess:max_sequence_length=32;output_index=0;pooling=attention_mask_mean",
+        )
+        self.assertEqual(
+            base, identity(query_prefix="", document_prefix="", pad_token_id=None)
+        )
+        variants = [
+            identity(query_prefix="q: "),
+            identity(document_prefix="q: "),
+            identity(pad_token_id=0),
+        ]
+        self.assertEqual(len(set([base, *variants])), 4)
+        self.assertEqual(variants[0], identity(query_prefix="q: "))
 
     def test_preprocessing_identity_covers_sequence_output_and_pooling(self) -> None:
         base = self.retrieval.OnnxSemanticProvider(
@@ -911,6 +1024,318 @@ class WikiSqliteSemanticTests(unittest.TestCase):
         self.assertEqual(both["freshness"], "unchecked")
         self.assertEqual(both["lanes"]["lexical"]["freshness"], "unchecked")
         self.assertEqual(both["lanes"]["semantic"]["freshness"], "stat")
+
+    def test_semantic_rows_select_best_chunk_per_page_before_limit(self) -> None:
+        (self.root / "wiki/concepts/alpha.md").write_text(
+            "# Alpha\n## One\nBeta first.\n## Two\nBeta second.\n", encoding="utf-8"
+        )
+        self.run_cli("rebuild", "--chunk-threshold", "23")
+        connection = sqlite3.connect(self.root / "state/wiki_index.sqlite")
+        self.addCleanup(connection.close)
+        connection.row_factory = sqlite3.Row
+        self.retrieval.persist_embeddings(
+            connection, FakeEmbedder(), "model", "tokenizer"
+        )
+        rows = self.retrieval.semantic_rows(
+            connection, [0.0, 1.0], "model", "tokenizer", 2
+        )
+        self.assertGreater(
+            connection.execute("SELECT count(*) FROM chunks").fetchone()[0], 2
+        )
+        self.assertEqual([row["title"] for row in rows], ["Alpha", "Beta"])
+        self.assertEqual(rows[0]["chunk_index"], 1)
+
+    def test_vault_configuration_round_trip_precedence_and_clear(self) -> None:
+        path = self.root / "state/retrieval_config.json"
+        self.run_cli(
+            "configure",
+            "--model-path",
+            "models/model.onnx",
+            "--tokenizer-path",
+            "tok.json",
+            "--max-sequence-length",
+            "81",
+            "--batch-size",
+            "3",
+            "--query-prefix",
+            "q: ",
+        )
+        self.run_cli("configure", "--document-prefix", "d: ")
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["document_prefix"], "d: ")
+        self.assertEqual(saved["query_prefix"], "q: ")
+        self.assertEqual(
+            json.loads(self.run_cli("configure", "--show").stdout)["config"], saved
+        )
+
+        args = self.retrieval.build_parser().parse_args(
+            ["search", "query", "--batch-size", "7"]
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "WIKI_ONNX_BATCH_SIZE": "8",
+                "WIKI_ONNX_OUTPUT_INDEX": "2",
+                "WIKI_ONNX_MAX_SEQUENCE_LENGTH": "",
+            },
+        ):
+            provider = self.retrieval.semantic_provider(args, repo_root=self.root)
+        self.assertEqual(
+            provider.model_path, (self.root / "models/model.onnx").resolve()
+        )
+        self.assertEqual(provider.tokenizer_path, (self.root / "tok.json").resolve())
+        self.assertEqual(provider.batch_size, 7)
+        self.assertEqual(provider.output_index, 2)
+        self.assertEqual(provider.max_sequence_length, 81)
+        self.assertEqual(provider.pooling, self.retrieval.DEFAULT_POOLING)
+        self.assertEqual(provider.query_prefix, "q: ")
+        self.assertEqual(provider.document_prefix, "d: ")
+        self.run_cli("configure", "--clear")
+        self.assertFalse(path.exists())
+        self.assertEqual(
+            json.loads(self.run_cli("configure", "--show").stdout)["config"], {}
+        )
+
+    def test_concurrent_configure_merges_updates_after_lock_release(self) -> None:
+        first_ready, second_started = Event(), Event()
+        real_connect = sqlite3.connect
+        real_write = self.retrieval.write_onnx_config
+
+        def write(path, config):
+            if config.get("model_path") and "tokenizer_path" not in config:
+                first_ready.set()
+                self.assertTrue(second_started.wait(5), "second writer never started")
+            real_write(path, config)
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            if first_ready.is_set():
+                connection.set_trace_callback(
+                    lambda sql: (
+                        second_started.set() if sql == "BEGIN IMMEDIATE" else None
+                    )
+                )
+            return connection
+
+        def update(flag, value):
+            args = self.retrieval.build_parser().parse_args(["configure", flag, value])
+            return self.retrieval.command_configure(self.root, args)
+
+        with (
+            mock.patch.object(self.retrieval, "write_onnx_config", side_effect=write),
+            mock.patch.object(self.retrieval.sqlite3, "connect", side_effect=connect),
+            mock.patch.object(self.retrieval, "emit"),
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            first = workers.submit(update, "--model-path", "one.onnx")
+            self.assertTrue(first_ready.wait(5))
+            second = workers.submit(update, "--tokenizer-path", "two.json")
+            second.add_done_callback(lambda _: second_started.set())
+            self.assertEqual(first.result(timeout=10), 0)
+            self.assertEqual(second.result(timeout=10), 0)
+        self.assertEqual(
+            self.invoke("configure", "--show")["config"],
+            {"model_path": "one.onnx", "tokenizer_path": "two.json"},
+        )
+
+    def test_auto_skips_stat_scan_without_configuration_or_vectors(self) -> None:
+        with (
+            mock.patch.object(
+                self.retrieval.indexer,
+                "source_stat_fingerprint",
+                side_effect=AssertionError("Markdown stat scan"),
+            ),
+            mock.patch.object(
+                self.retrieval,
+                "semantic_candidates",
+                side_effect=AssertionError("semantic search"),
+            ),
+        ):
+            for flags in (
+                (),
+                ("--model-path", "missing.onnx", "--tokenizer-path", "missing.json"),
+            ):
+                result = self.invoke("search", "Alpha", "--mode", "auto", *flags)
+                self.assertEqual(result["freshness"], "unchecked")
+                self.assertEqual([row["title"] for row in result["results"]], ["Alpha"])
+            self.persist_fake_embeddings().close()
+            self.assertEqual(
+                self.invoke("search", "Alpha", "--mode", "auto")["freshness"],
+                "unchecked",
+            )
+
+    def test_auto_degrades_on_stale_artifacts_or_invalid_configuration(self) -> None:
+        self.persist_fake_embeddings().close()
+        self.run_cli(
+            "configure",
+            "--model-path",
+            "missing.onnx",
+            "--tokenizer-path",
+            "missing.json",
+        )
+        path = self.root / "state/retrieval_config.json"
+        for config in (path.read_text(), "{invalid"):
+            path.write_text(config)
+            result = self.invoke("search", "Alpha", "--mode", "auto")
+            self.assertEqual(result["semantic_lane"], "unavailable")
+            self.assertTrue(result["lanes"]["semantic"]["reason"])
+            self.assertEqual([row["title"] for row in result["results"]], ["Alpha"])
+            self.assertEqual(
+                self.invoke("search", "Alpha")["results"][0]["title"], "Alpha"
+            )
+        refresh = self.invoke("refresh")
+        self.assertEqual(refresh["lexical_status"], "ready")
+        self.assertEqual(refresh["semantic_status"], "unavailable")
+
+    def test_auto_and_both_keep_lexical_hits_when_markdown_disappears_during_stat(
+        self,
+    ) -> None:
+        self.persist_fake_embeddings().close()
+        self.run_cli(
+            "configure", "--model-path", "model.onnx", "--tokenizer-path", "tok.json"
+        )
+        with mock.patch.object(
+            self.retrieval.indexer,
+            "source_stat_fingerprint",
+            side_effect=FileNotFoundError("page moved during stat scan"),
+        ):
+            for mode in ("auto", "both"):
+                result = self.invoke("search", "Alpha", "--mode", mode)
+                self.assertEqual([row["title"] for row in result["results"]], ["Alpha"])
+                self.assertEqual(result["semantic_lane"], "unavailable")
+                self.assertIn("page moved", result["lanes"]["semantic"]["reason"])
+            with self.assertRaisesRegex(
+                (
+                    OSError,
+                    self.retrieval.IndexStateError,
+                    self.retrieval.SemanticLaneUnavailable,
+                ),
+                "page moved",
+            ):
+                self.invoke("search", "Alpha", "--mode", "semantic")
+
+    def test_auto_keeps_lexical_hits_on_vector_probe_database_error(self) -> None:
+        self.persist_fake_embeddings().close()
+        self.run_cli(
+            "configure", "--model-path", "model.onnx", "--tokenizer-path", "tok.json"
+        )
+        open_index = self.retrieval.open_discovery_index
+        denied = []
+
+        def authorize(operation, table, _column, _database, _view):
+            if operation == sqlite3.SQLITE_READ and table == "chunk_embeddings":
+                denied.append(table)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def restricted_index(repo_root):
+            connection = open_index(repo_root)
+            connection.set_authorizer(authorize)
+            return connection
+
+        with mock.patch.object(
+            self.retrieval, "open_discovery_index", side_effect=restricted_index
+        ):
+            result = self.invoke("search", "Alpha", "--mode", "auto")
+        self.assertTrue(denied)
+        self.assertEqual([row["title"] for row in result["results"]], ["Alpha"])
+        self.assertEqual(result["semantic_lane"], "unavailable")
+        self.assertTrue(result["lanes"]["semantic"]["reason"])
+
+    def test_refresh_and_search_use_configured_document_and_query_prefixes(
+        self,
+    ) -> None:
+        (self.root / "model.onnx").write_bytes(b"model")
+        (self.root / "tokenizer.json").write_text("{}")
+        self.run_cli(
+            "configure",
+            "--model-path",
+            "model.onnx",
+            "--tokenizer-path",
+            "tokenizer.json",
+            "--query-prefix",
+            "query: ",
+            "--document-prefix",
+            "passage: ",
+        )
+        embedder = RecordingFakeEmbedder()
+        with mock.patch.object(
+            self.retrieval.OnnxSemanticProvider, "embed", side_effect=embedder.embed
+        ):
+            refresh = self.invoke("refresh")
+            self.assertEqual(refresh["semantic_status"], "ready")
+            self.assertEqual(refresh["embedded_chunks"], 2)
+            self.assertTrue(
+                all(text.startswith("passage: ") for text in embedder.calls[0])
+            )
+
+            for mode in ("both", "auto"):
+                with self.subTest(mode=mode):
+                    result = self.invoke(
+                        "search", "Alpha", "--mode", mode, "--limit", "1"
+                    )
+                    self.assertEqual(
+                        [r["title"] for r in result["results"]], ["Alpha", "Beta"]
+                    )
+                    self.assertEqual(
+                        result["results"],
+                        result["lanes"]["lexical"]["anchors"]
+                        + result["lanes"]["semantic"]["anchors"],
+                    )
+                    self.assertEqual(
+                        [r["lane_rank"] for r in result["results"]], [1, 1]
+                    )
+                    self.assertEqual(embedder.calls[-1], ["query: Alpha"])
+                    with mock.patch.object(
+                        self.retrieval,
+                        "raw_fallback_lane",
+                        side_effect=AssertionError("raw fallback"),
+                    ):
+                        miss = self.invoke(
+                            "search", "unknown", "--mode", mode, "--raw-fallback"
+                        )
+                    self.assertEqual(miss["lanes"]["lexical"]["anchors"], [])
+                    self.assertEqual(miss["lanes"]["raw"]["status"], "not_needed")
+                    self.assertTrue(miss["lanes"]["semantic"]["anchors"])
+
+            search = self.invoke("search", "Beta", "--mode", "semantic")
+            self.assertEqual(search["results"], search["lanes"]["semantic"]["anchors"])
+            self.assertEqual(search["results"][0]["title"], "Beta")
+            self.assertEqual(
+                self.invoke("semantic", "Alpha")["results"][0]["title"], "Alpha"
+            )
+            self.assertEqual(embedder.calls[-1], ["query: Alpha"])
+
+    @unittest.skipUnless(
+        SMOKE_MODEL
+        and SMOKE_TOKENIZER
+        and all(
+            importlib.util.find_spec(name)
+            for name in ("onnxruntime", "tokenizers", "numpy")
+        ),
+        "set WIKI_ONNX_MODEL and WIKI_TOKENIZER and install optional ONNX dependencies",
+    )
+    def test_real_onnx_refresh_and_auto_search(self) -> None:
+        self.run_cli(
+            "configure",
+            "--model-path",
+            str(Path(SMOKE_MODEL).expanduser().resolve()),
+            "--tokenizer-path",
+            str(Path(SMOKE_TOKENIZER).expanduser().resolve()),
+            "--query-prefix",
+            "query: ",
+            "--document-prefix",
+            "passage: ",
+        )
+        ready = json.loads(self.run_cli("refresh").stdout)
+        self.assertEqual(ready["semantic_status"], "ready", ready)
+        self.assertGreater(ready["dimensions"], 0)
+        result = json.loads(
+            self.run_cli("search", "novelterm", "--mode", "auto").stdout
+        )
+        self.assertEqual(result["semantic_lane"], "ready")
+        self.assertEqual({row["title"] for row in result["results"]}, {"Alpha", "Beta"})
+        self.assertTrue(all(row["lane"] == "semantic" for row in result["results"]))
 
     def test_refresh_reuses_vectors_and_embeds_only_changed_chunks(self) -> None:
         provider = RefreshFakeProvider()
