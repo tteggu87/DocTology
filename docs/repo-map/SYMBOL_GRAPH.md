@@ -45,8 +45,9 @@ superseded_by: N/A
   expose checksum-checked optional structure context without implicit rebuilds.
 - `raw_retrieval.doctor`: hashes raw documents and reconstructs chunk/FTS rows
   for exact derived-state verification.
-- `wiki_retrieval.raw_fallback_lane`: lazily loads optional raw retrieval after
-  an empty wiki lexical result and returns a separate candidate/unavailable lane.
+- `wiki_retrieval.command_search` invokes `raw_fallback_lane` when raw fallback
+  is requested and all requested wiki lanes are empty. Raw candidates appear
+  separately in `lanes.raw.anchors`.
 - `reindex_sqlite_operational.rebuild`: streams generated-wiki page bodies,
   retains only page metadata, and checks exact source content before atomic
   publication.

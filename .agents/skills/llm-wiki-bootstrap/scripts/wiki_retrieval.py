@@ -16,13 +16,13 @@ import struct
 import sys
 import tempfile
 from collections import Counter, deque
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Protocol, Sequence
 
 import reindex_sqlite_operational as indexer
+from vault_config_lock import config_admission
 
 
 ROOT = indexer.ROOT
@@ -76,14 +76,13 @@ class Embedder(Protocol):
     def embed(self, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
 
 
-def _artifact_stat_key(info: os.stat_result) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+def _artifact_stat_key(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-@lru_cache(maxsize=32)
-def _artifact_digest(path: str, stat_key: tuple[int, int, int, int]) -> str:
+def _artifact_digest(path: Path, stat_key: tuple[int, ...]) -> str:
     digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
+    with path.open("rb") as handle:
         if _artifact_stat_key(os.fstat(handle.fileno())) != stat_key:
             raise SemanticLaneUnavailable(f"artifact changed before hashing: {path}")
         for block in iter(lambda: handle.read(1024 * 1024), b""):
@@ -93,8 +92,31 @@ def _artifact_digest(path: str, stat_key: tuple[int, int, int, int]) -> str:
     return digest.hexdigest()
 
 
+def _external_tensor_locations(message, tensor_type):
+    """Visit every populated protobuf message, including sparse tensors and subgraphs."""
+    if isinstance(message, tensor_type):
+        if message.data_location == tensor_type.EXTERNAL:
+            locations = [
+                item.value for item in message.external_data if item.key == "location"
+            ]
+            if len(locations) != 1 or not locations[0]:
+                raise SemanticLaneUnavailable(
+                    "external ONNX tensor requires one location"
+                )
+            yield locations[0]
+        return
+    for field, value in message.ListFields():
+        if field.message_type is None:
+            continue
+        if hasattr(value, "ListFields"):
+            yield from _external_tensor_locations(value, tensor_type)
+        else:
+            for child in value:
+                yield from _external_tensor_locations(child, tensor_type)
+
+
 class OnnxSemanticProvider:
-    """Lazy optional ONNX/tokenizer provider; imports happen only on embed()."""
+    """One retrieval operation's artifact snapshot and lazily loaded CPU session."""
 
     def __init__(
         self,
@@ -140,40 +162,107 @@ class OnnxSemanticProvider:
         self._session = None
         self._tokenizer = None
         self._numpy = None
+        self._fixed_batch_size: int | None = None
+        self._fixed_width: int | None = None
 
-    @staticmethod
-    def _file_identity(kind: str, path: Path) -> str:
+        self._model_identity: str | None = None
+        self._tokenizer_identity: str | None = None
+        self._artifacts: dict[Path, tuple[tuple[int, ...], str]] = {}
+
+    def _hash_artifact(self, kind: str, path: Path) -> str:
         try:
-            resolved = path.resolve(strict=True)
-            info = resolved.stat()
+            info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 raise SemanticLaneUnavailable(f"{kind} path is not a file: {path}")
-            if not os.access(resolved, os.R_OK):
-                raise SemanticLaneUnavailable(f"cannot read {kind} file {path}")
-            digest = _artifact_digest(str(resolved), _artifact_stat_key(info))
+            key = _artifact_stat_key(info)
+            digest = _artifact_digest(path, key)
         except FileNotFoundError as exc:
             raise SemanticLaneUnavailable(f"{kind} file is missing: {path}") from exc
-        except SemanticLaneUnavailable:
-            raise
-        except (OSError, RuntimeError) as exc:
+        except OSError as exc:
             raise SemanticLaneUnavailable(
                 f"cannot read {kind} file {path}: {exc}"
             ) from exc
-        return f"{kind}:{path.name}:{digest}"
+        self._artifacts[path] = key, digest
+        return digest
+
+    def verify_artifacts(self, *, before_use: bool = False) -> None:
+        """Fail a changing operation before accepting inference or publishing vectors."""
+        for path, (key, digest) in self._artifacts.items():
+            try:
+                changed = _artifact_stat_key(path.stat()) != key
+                # Windows ctime may mean creation time, even for an in-place write.
+                if not changed and before_use and os.name == "nt":
+                    changed = _artifact_digest(path, key) != digest
+            except OSError as exc:
+                raise SemanticLaneUnavailable(
+                    f"cannot recheck semantic artifact {path}: {exc}"
+                ) from exc
+            if changed:
+                raise SemanticLaneUnavailable(
+                    f"semantic artifact changed during retrieval: {path}; retry"
+                )
 
     @property
     def model_identity(self) -> str:
-        return self._file_identity("onnx", self.model_path)
+        if self._model_identity is None:
+            graph_digest = self._hash_artifact("onnx", self.model_path)
+            try:
+                import onnx
+            except Exception as exc:
+                raise SemanticLaneUnavailable(
+                    "install the onnx package to identify model weights for semantic retrieval"
+                ) from exc
+            try:
+                with self.model_path.open("rb") as stream:
+                    model = onnx.load_model(stream, load_external_data=False)
+                locations = sorted(
+                    set(_external_tensor_locations(model, onnx.TensorProto))
+                )
+                # Release inline tensors before loading the runtime session.
+                del model
+                base = self.model_path.parent.resolve()
+                sidecars = []
+                for location in locations:
+                    relative = Path(location)
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise SemanticLaneUnavailable(
+                            f"invalid external ONNX location: {location}"
+                        )
+                    path = base / relative
+                    if not path.resolve().is_relative_to(base):
+                        raise SemanticLaneUnavailable(
+                            f"external ONNX location leaves model directory: {location}"
+                        )
+                    sidecars.append(
+                        (location, self._hash_artifact("external ONNX tensor", path))
+                    )
+            except SemanticLaneUnavailable:
+                raise
+            except Exception as exc:
+                raise SemanticLaneUnavailable(
+                    f"cannot inspect ONNX model {self.model_path}: {exc}"
+                ) from exc
+            identity = f"onnx:{self.model_path.name}:{graph_digest}"
+            if sidecars:
+                manifest = json.dumps(sidecars, separators=(",", ":")).encode()
+                identity += ":external:" + hashlib.sha256(manifest).hexdigest()
+            self._model_identity = identity
+        self.verify_artifacts()
+        return self._model_identity
 
     @property
     def tokenizer_identity(self) -> str:
-        return self._file_identity("tokenizer", self.tokenizer_path)
+        if self._tokenizer_identity is None:
+            digest = self._hash_artifact("tokenizer", self.tokenizer_path)
+            self._tokenizer_identity = f"tokenizer:{self.tokenizer_path.name}:{digest}"
+        self.verify_artifacts()
+        return self._tokenizer_identity
 
     @property
     def preprocessing_identity(self) -> str:
         identity = (
             f"preprocess:max_sequence_length={self.max_sequence_length};"
-            f"output_index={self.output_index};pooling={self.pooling}"
+            f"output_index={self.output_index};pooling={self.pooling};padding=v2"
         )
         if self.query_prefix or self.document_prefix or self.pad_token_id is not None:
             options = json.dumps(
@@ -201,8 +290,43 @@ class OnnxSemanticProvider:
             session = ort.InferenceSession(
                 str(self.model_path), providers=["CPUExecutionProvider"]
             )
+            shapes = [
+                item.shape
+                for item in session.get_inputs()
+                if item.name in {"input_ids", "attention_mask", "token_type_ids"}
+                and item.shape
+            ]
+            dimensions = []
+            for axis, limit in enumerate((self.batch_size, self.max_sequence_length)):
+                fixed = {
+                    shape[axis]
+                    for shape in shapes
+                    if len(shape) == 2 and type(shape[axis]) is int
+                }
+                if len(fixed) > 1:
+                    raise SemanticLaneUnavailable(
+                        "ONNX token inputs have conflicting fixed shapes"
+                    )
+                size = next(iter(fixed), None)
+                if size is not None and not 1 <= size <= limit:
+                    raise SemanticLaneUnavailable(
+                        f"ONNX fixed dimension {axis} ({size}) exceeds configured input bounds (1..{limit})"
+                    )
+                dimensions.append(size)
+            self._fixed_batch_size, self._fixed_width = dimensions
             tokenizer = Tokenizer.from_file(str(self.tokenizer_path))
-            tokenizer.enable_truncation(max_length=self.max_sequence_length)
+            tokenizer.enable_truncation(
+                max_length=self._fixed_width or self.max_sequence_length
+            )
+            if self._fixed_width and tokenizer.padding:
+                # Preserve tokenizer padding direction and type IDs, using the graph's width.
+                tokenizer.enable_padding(
+                    **(
+                        tokenizer.padding
+                        | {"length": self._fixed_width, "pad_to_multiple_of": None}
+                    )
+                )
+            self.verify_artifacts(before_use=True)
             self._session = session
             self._tokenizer = tokenizer
             self._numpy = np
@@ -216,10 +340,10 @@ class OnnxSemanticProvider:
         assert self._session is not None and self._tokenizer is not None
         assert self._numpy is not None
         results: list[list[float]] = []
-        for start in range(0, len(texts), self.batch_size):
-            results.extend(
-                self._embed_batch(list(texts[start : start + self.batch_size]))
-            )
+        batch_size = self._fixed_batch_size or self.batch_size
+        for start in range(0, len(texts), batch_size):
+            results.extend(self._embed_batch(list(texts[start : start + batch_size])))
+        self.verify_artifacts()
         return results
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
@@ -247,18 +371,42 @@ class OnnxSemanticProvider:
     def _embed_batch(self, texts: list[str]) -> list[list[float]]:
         assert self._session is not None and self._tokenizer is not None
         assert self._numpy is not None
-        np = self._numpy
         try:
-            encodings = self._tokenizer.encode_batch(texts)
+            # A serialized "pad to longest" strategy changes encoding with its
+            # neighbors. Singleton tokenization preserves its fixed length,
+            # padding direction, and pad-to-multiple policy for each document.
+            if getattr(self._tokenizer, "padding", None):
+                encodings = [self._tokenizer.encode_batch([text])[0] for text in texts]
+            else:
+                encodings = self._tokenizer.encode_batch(texts)
+            if len(encodings) != len(texts):
+                raise ValueError("tokenizer did not return one encoding per text")
+            groups = {}
+            for index, encoding in enumerate(encodings):
+                length = min(len(encoding.ids), self.max_sequence_length)
+                if length == 0:
+                    raise ValueError("tokenizer produced no input tokens")
+                width = self._fixed_width or length
+                groups.setdefault(width, []).append((index, encoding))
         except Exception as exc:
             raise SemanticLaneUnavailable(f"tokenizer failed: {exc}") from exc
+
+        ordered = {}
+        for width, group in groups.items():
+            # Equal-width batching gives each row the same input on incremental
+            # and clean builds, even when an exported graph ignores its mask.
+            items = [encoding for _, encoding in group]
+            if self._fixed_batch_size:
+                items.extend([items[-1]] * (self._fixed_batch_size - len(items)))
+            vectors = self._infer_batch(items, width)
+            for (index, _), vector in zip(group, vectors[: len(group)], strict=True):
+                ordered[index] = vector
+        return [ordered[index] for index in range(len(texts))]
+
+    def _infer_batch(self, encodings: list, width: int) -> list[list[float]]:
+        np = self._numpy
         try:
-            clipped_ids = [
-                list(item.ids[: self.max_sequence_length]) for item in encodings
-            ]
-            width = max((len(ids) for ids in clipped_ids), default=0)
-            if width == 0:
-                raise SemanticLaneUnavailable("tokenizer produced no input tokens")
+            clipped_ids = [list(item.ids[:width]) for item in encodings]
             input_rows, mask_rows, type_rows = [], [], []
             pad_id = self._resolve_pad_token_id()
             for encoding, ids in zip(encodings, clipped_ids, strict=True):
@@ -327,7 +475,7 @@ class OnnxSemanticProvider:
                 values = pooled
             if output.ndim != 2 and not (output.ndim == 3 and values):
                 raise ValueError(f"unexpected ONNX output shape: {output.shape}")
-            if len(values) != len(texts):
+            if len(values) != len(encodings):
                 raise ValueError(f"unexpected ONNX output shape: {output.shape}")
             return [[float(value) for value in row] for row in values]
         except Exception as exc:
@@ -1146,6 +1294,8 @@ def persist_embeddings(
                 indexer.attest_semantic_vectors(connection),
             ),
         )
+        if isinstance(embedder, OnnxSemanticProvider):
+            embedder.verify_artifacts(before_use=True)
     return {
         "embedded_chunks": embedded_chunks,
         "reused_chunks": len(reusable_ids),
@@ -1160,6 +1310,8 @@ def semantic_rows(
     tokenizer_identity: str,
     limit: int,
     preprocessing_identity: str = DEFAULT_PREPROCESSING_IDENTITY,
+    *,
+    excluded_page_ids: frozenset[str] = frozenset(),
 ) -> list[dict[str, object]]:
     query = normalize_vector(query_vector)
     dimensions = len(query)
@@ -1195,6 +1347,8 @@ def semantic_rows(
                 "semantic vector cohort contains a corrupt vector fingerprint"
             )
         stored = unpack_vector(packed, dimensions)
+        if row["page_id"] in excluded_page_ids:
+            continue
         score = sum(left * right for left, right in zip(query, stored, strict=True))
         result = dict(row)
         result.pop("vector")
@@ -1334,19 +1488,25 @@ def command_configure(repo_root: Path, args: argparse.Namespace) -> int:
             "--show and --clear cannot be combined with configuration changes"
         )
 
-    if args.clear and not os.path.lexists(path):
-        config = {}
-    elif not (updates or args.clear):
+    if not (updates or args.clear):
         config = read_onnx_config(path)
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Serialize read/modify/replace across processes on both Windows and POSIX.
-        # SQLite releases the lock if a writer exits, and stores no settings here.
-        lock_path = path.with_name("retrieval_config_lock.sqlite")
-        with closing(sqlite3.connect(lock_path)) as lock:
-            lock.execute("BEGIN IMMEDIATE")
+        schema = indexer.schema_path_for(repo_root)
+        if not schema.is_file():
+            raise IndexStateError(f"configuration requires a SQLite-enabled wiki vault: {schema}")
+        with ExitStack() as writer:
+            with config_admission(repo_root):
+                if not schema.is_file():
+                    raise IndexStateError(f"configuration requires a SQLite-enabled wiki vault: {schema}")
+                lock_required = bool(updates) or os.path.lexists(path)
+                if lock_required:
+                    path.parent.mkdir(exist_ok=True)
+                    lock_path = path.with_name("retrieval_config_lock.sqlite")
+                    lock = writer.enter_context(closing(sqlite3.connect(lock_path)))
+                    lock.execute("BEGIN IMMEDIATE")
             if args.clear:
-                path.unlink(missing_ok=True)
+                if lock_required:
+                    path.unlink(missing_ok=True)
                 config = {}
             else:
                 config = read_onnx_config(path)
@@ -1456,7 +1616,7 @@ def semantic_candidates(
     connection: sqlite3.Connection,
     args: argparse.Namespace,
     config: argparse.Namespace,
-    limit: int,
+    excluded_page_ids: frozenset[str],
 ) -> list[dict[str, object]]:
     provider = provider_from_config(config)
     return semantic_rows(
@@ -1464,8 +1624,9 @@ def semantic_candidates(
         query_embedding(provider, args.query),
         provider.model_identity,
         provider.tokenizer_identity,
-        limit,
+        args.limit,
         provider.preprocessing_identity,
+        excluded_page_ids=excluded_page_ids,
     )
 
 
@@ -1631,8 +1792,8 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
                             f"semantic retrieval requires a current derived index ({reasons}); run rebuild"
                         )
                     semantic_freshness = "stat"
-                    limit = min(MAX_GRAPH_CAP, args.limit + len(lexical))
-                    semantic = semantic_candidates(connection, args, config, limit)
+                    lexical_pages = frozenset(str(row["page_id"]) for row in lexical)
+                    semantic = semantic_candidates(connection, args, config, lexical_pages)
                     semantic_status = "ready"
             except (SemanticLaneUnavailable, IndexStateError, OSError, sqlite3.Error) as exc:
                 if args.mode == "semantic":
@@ -1640,7 +1801,6 @@ def command_search(repo_root: Path, args: argparse.Namespace) -> int:
                 semantic_status = "unavailable"
                 semantic_reason = str(exc)
         lexical, semantic = prepare_lane_rows(lexical, semantic)
-        semantic = semantic[: args.limit]
         attach_lane_neighbors(
             connection,
             (lexical, semantic),

@@ -54,7 +54,8 @@ runs lexical first and adds semantic candidates when ONNX is configured and
 stored vectors exist. Otherwise it skips Markdown freshness scans. A stale
 index or unavailable model leaves the lexical candidates usable. The combined
 `results` array lists lexical candidates first, then the best semantic chunk
-from each additional page. Each lane keeps its own rank and score.
+from each additional page. The semantic lane excludes lexical pages before
+applying its own result limit. Each lane keeps its own rank and score.
 `--raw-fallback` consults the separate raw index only when all requested wiki
 lanes are empty.
 
@@ -62,9 +63,17 @@ Use `wiki_retrieval.py configure` to save model and tokenizer paths, optional
 query/document prefixes, or other preprocessing settings in the vault's
 gitignored `state/retrieval_config.json`. Explicit flags override non-empty
 environment values, which override saved settings. The loop's existing
-`refresh` reads this config and reuses compatible vectors. The provider hashes
-local artifacts in 1 MiB blocks and caches digests by file stat identity within
-the process.
+`refresh` reads this config and reuses compatible vectors. A semantic operation
+identifies the model graph, its referenced external weight files and the
+tokenizer by content. The versioned preprocessing identity covers padding
+behavior, so the first refresh after upgrading rebuilds vectors from the prior
+padding scheme. A document's input width is independent of its batch neighbors.
+The provider groups equal-width encodings and fills unused rows for models with a
+fixed batch shape. The next refresh with identical inputs can reuse those vectors.
+
+Writing settings requires a SQLite-enabled vault. Switching SQLite off preserves
+the user's JSON settings for the next time SQLite is enabled. See the
+[setup and readiness checks](SKILLS_INTEGRATION.md#generated-vault-search).
 
 Generated wiki lint treats `_meta` navigation links and self-links as non-semantic for orphan detection. Orphans are advisory unless `lint --strict-orphans` is requested.
 

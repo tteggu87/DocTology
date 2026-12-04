@@ -153,6 +153,66 @@ class WikiSqliteRetrievalTests(unittest.TestCase):
         self.assertEqual(wiki_hit["lanes"]["raw"]["status"], "not_needed")
         self.assertEqual(wiki_hit["lanes"]["raw"]["anchors"], [])
 
+    def test_semantic_lane_at_max_limit_keeps_pages_beyond_lexical_overlap(self) -> None:
+        concepts = self.root / "wiki" / "concepts"
+        remaining = {path.name for path in concepts.glob("*.md")}
+        for i in range(100):
+            (concepts / f"match-{i}.md").write_text("# Overlap\n", encoding="utf-8")
+        self.run_cli("rebuild")
+        with mock.patch.object(sys, "path", [str(self.root / "scripts"), *sys.path]):
+            retrieval = load_module(
+                "wiki_retrieval_overlap", self.root / "scripts/wiki_retrieval.py"
+            )
+
+        class Provider:
+            model_identity = "overlap"
+            tokenizer_identity = "tokenizer"
+            preprocessing_identity = retrieval.DEFAULT_PREPROCESSING_IDENTITY
+
+            def embed(self, texts):
+                return [[1, 0] if "Overlap" in text else [0, 1] for text in texts]
+
+        provider = Provider()
+        connection = sqlite3.connect(self.root / "state/wiki_index.sqlite")
+        self.addCleanup(connection.close)
+        connection.row_factory = sqlite3.Row
+        retrieval.persist_embeddings(
+            connection, provider, provider.model_identity, provider.tokenizer_identity
+        )
+
+        for mode in ("both", "auto"):
+            args = retrieval.build_parser().parse_args(
+                [
+                    "search", "Overlap", "--mode", mode, "--limit", "100", "--hops", "0",
+                    "--model-path", "model.onnx", "--tokenizer-path", "tokenizer.json",
+                ]
+            )
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(retrieval, "provider_from_config", return_value=provider),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                retrieval.command_search(self.root, args)
+                lanes = json.loads(output.getvalue())["lanes"]
+                lexical = lanes["lexical"]["anchors"]
+                self.assertEqual(len(lexical), 100)
+                self.assertEqual(
+                    {Path(row["path"]).name for row in lanes["semantic"]["anchors"]},
+                    remaining,
+                )
+
+        # A lexically represented page still belongs to the verified vector cohort.
+        connection.execute(
+            "UPDATE chunk_embeddings SET vector_fingerprint = '' WHERE chunk_id = ?",
+            (lexical[0]["chunk_id"],),
+        )
+        with self.assertRaisesRegex(retrieval.SemanticLaneUnavailable, "fingerprint"):
+            retrieval.semantic_rows(
+                connection, [1, 0], provider.model_identity, provider.tokenizer_identity,
+                limit=100,
+                excluded_page_ids=frozenset(row["page_id"] for row in lexical),
+            )
+
     def test_missing_raw_index_does_not_fail_explicit_wiki_fallback(self) -> None:
         payload = self.payload(
             "search", "not-present-anywhere", "--hops", "0", "--raw-fallback"

@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -263,6 +264,130 @@ class WikiSqliteIndexTests(unittest.TestCase):
             )
             readme = (root / "README.md").read_text(encoding="utf-8")
             self.assertIn("without the optional SQLite", readme)
+
+    def test_sqlite_off_bootstrap_works_without_sqlite_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "vault"
+            subprocess.run(
+                [sys.executable, "-c",
+                 "import runpy, sys; sys.modules['sqlite3'] = None; "
+                 "script = sys.argv.pop(1); runpy.run_path(script, run_name='__main__')",
+                 str(BOOTSTRAP_PATH), str(root), "--sqlite", "off"],
+                check=True, capture_output=True,
+            )
+            self.assertTrue((root / "AGENTS.md").is_file())
+            self.assertFalse((root / "scripts" / "vault_config_lock.py").exists())
+
+    def test_configure_rejects_non_vault_before_creating_state(self) -> None:
+        script = BOOTSTRAP_PATH.with_name("wiki_retrieval.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            ordinary = folder / "ordinary"
+            ordinary.mkdir()
+            (ordinary / "AGENTS.md").write_text("# Project instructions", encoding="utf-8")
+            missing = folder / "typo"
+            for root in (ordinary, missing):
+                result = subprocess.run(
+                    [sys.executable, str(script), "--repo-root", str(root),
+                     "configure", "--model-path", "model.onnx"],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("SQLite-enabled wiki vault", result.stderr)
+                self.assertFalse((root / "state").exists())
+            self.assertFalse(missing.exists())
+
+    def test_force_off_waits_for_writer_and_rejects_a_late_configure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            vault = folder / "vault"
+            self.scaffold(vault)
+            source = BOOTSTRAP_PATH.parent
+            generated = vault / "scripts"
+
+            # Each subprocess drives the real CLI. Mark the exact lock boundary
+            # before starting the next one so process scheduling cannot reverse it.
+            def launch(body, script_dir, args, event):
+                marker = folder / event
+                setup = (
+                    "import sys, sqlite3\nfrom pathlib import Path\n"
+                    f"sys.path.insert(0, {str(script_dir)!r})\n"
+                    f"marker = Path({str(marker)!r})\n"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", setup + body, *args], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+
+                def cleanup():
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.communicate()
+
+                self.addCleanup(cleanup)
+                deadline = time.monotonic() + 10
+                while not marker.exists():
+                    if proc.poll() is not None:
+                        self.fail(f"{event} exited early: {proc.communicate()}")
+                    if time.monotonic() >= deadline:
+                        self.fail(f"{event} did not reach its lock boundary")
+                    time.sleep(0.01)
+                return proc
+
+            writer = launch(
+                "import wiki_retrieval as cli\n"
+                "write = cli.write_onnx_config\n"
+                "def paused(path, config):\n"
+                "    marker.touch()\n"
+                "    sys.stdin.readline()\n"
+                "    write(path, config)\n"
+                "cli.write_onnx_config = paused\n"
+                "raise SystemExit(cli.main())\n",
+                generated, ["configure", "--query-prefix", "retained: "], "writing",
+            )
+            transition = launch(
+                "import bootstrap_llm_wiki as cli\n"
+                "connect = sqlite3.connect\n"
+                "def traced(*args, **kwargs):\n"
+                "    db = connect(*args, **kwargs)\n"
+                "    db.set_trace_callback(lambda sql: marker.touch() if sql == 'BEGIN EXCLUSIVE' else None)\n"
+                "    return db\n"
+                "sqlite3.connect = traced\n"
+                "raise SystemExit(cli.main())\n",
+                source, [str(vault), "--force", "--sqlite", "off"], "retiring",
+            )
+            late = launch(
+                "import wiki_retrieval as cli\n"
+                "admit = cli.config_admission\n"
+                "def traced(root):\n"
+                "    marker.touch()\n"
+                "    return admit(root)\n"
+                "cli.config_admission = traced\n"
+                "raise SystemExit(cli.main())\n",
+                source, ["--repo-root", str(vault), "configure", "--query-prefix", "lost"], "late",
+            )
+            writer_out = writer.communicate(input="finish\n", timeout=10)
+            self.assertEqual(writer.returncode, 0, writer_out)
+            transitioned = transition.communicate(timeout=10)
+            self.assertEqual(transition.returncode, 0, transitioned)
+            _, late_err = late.communicate(timeout=10)
+            self.assertNotEqual(late.returncode, 0)
+            self.assertIn("SQLite-enabled wiki vault", late_err)
+            self.assertFalse((vault / "state/retrieval_config_lock.sqlite").exists())
+            self.assertFalse((generated / "vault_config_lock.py").exists())
+
+            expected = {"query_prefix": "retained: "}
+            config = vault / "state/retrieval_config.json"
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8")), expected)
+            subprocess.run(
+                [sys.executable, str(BOOTSTRAP_PATH), str(vault), "--force", "--sqlite", "on"],
+                capture_output=True, check=True,
+            )
+            shown = subprocess.check_output(
+                [sys.executable, str(generated / "wiki_retrieval.py"), "configure", "--show"],
+                text=True,
+            )
+            self.assertEqual(json.loads(shown)["config"], expected)
 
     def test_small_page_stays_one_chunk_and_records_metadata_fts_links_sources_tags(
         self,

@@ -100,15 +100,18 @@ For the archived ontology profiles, consult the [three-layer taxonomy](reference
 
 ## Optional ONNX search in a SQLite-enabled vault
 
-From the vault root, install `onnxruntime`, `tokenizers`, and `numpy` in the retrieval Python environment. Point the CLI at a matching local model and tokenizer:
+Use the same Python 3 environment for the loop and retrieval. Supply a local ONNX model and its matching tokenizer. Keep external weight files in the locations referenced by the model. The commands below assume the vault root as the working directory and a `models/` folder containing the artifacts.
 
 ```bash
-python scripts/wiki_retrieval.py configure --model-path models/model.onnx --tokenizer-path models/tokenizer.json
-python scripts/wiki_retrieval.py refresh
-python scripts/wiki_retrieval.py search "<query>" --mode auto --raw-fallback
+python3 -m pip install onnx onnxruntime tokenizers numpy
+python3 scripts/wiki_retrieval.py configure --model-path models/model.onnx --tokenizer-path models/tokenizer.json
+python3 scripts/wiki_retrieval.py refresh
+python3 scripts/wiki_retrieval.py search "<query>" --mode auto
 ```
 
-Saved artifact paths in `state/retrieval_config.json` may be relative to the vault. Use `configure --show` to inspect vault settings or `configure --clear` to remove them. Supply `--query-prefix` and `--document-prefix` when the model requires them.
+Use `--query-prefix` and `--document-prefix` at configuration time if the model requires them. Check for `semantic_status: ready` in the refresh output and `semantic_lane: ready` in the search output. To enable raw fallback, add Markdown under `raw/`, run `python3 scripts/raw_retrieval.py rebuild`, then add `--raw-fallback` to the search.
+
+Paths saved in `state/retrieval_config.json` may be absolute or relative to the vault. Use `configure --show` to inspect them or `configure --clear` to clear them. Re-scaffolding with SQLite off preserves the saved settings for a future SQLite-enabled run.
 
 ## Generated Contract Expectations
 

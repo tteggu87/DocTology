@@ -9,7 +9,9 @@ SQLite retrieval is the only first-run option:
 - `--sqlite on`: include the Markdown-derived SQLite schema, rebuild tool, and retrieval CLI.
 - The generated retrieval contract keeps wiki search primary and exposes raw
   search as a separate fallback/verification lane; it never blends scores.
-- `--sqlite off`: create the pure Markdown wiki without SQLite retrieval files.
+- `--sqlite off`: create a Markdown wiki without the SQLite helpers or indexes.
+  When switching an existing vault off with `--force`, preserve its saved
+  `state/retrieval_config.json` for a later switch back on.
 - omitted in an interactive terminal: ask once, defaulting to yes.
 - omitted outside a terminal: default to on without prompting.
 
@@ -88,5 +90,7 @@ templates/llm-wiki-three-layer/
 2. Add the first source to `raw/inbox/`.
 3. Ask Codex to use the repo-local `AGENTS.md`.
 4. Register the source, then invoke `llm-wiki-loop` for certified synthesis.
-5. If SQLite is enabled, run `python scripts/wiki_retrieval.py --repo-root . rebuild`.
+5. With SQLite enabled, run `python3 scripts/wiki_retrieval.py refresh` from
+   the vault root. Use `python3 scripts/raw_retrieval.py rebuild` to index the
+   source for raw search.
 6. Add any future ontology system only through a separate, explicit product decision.
