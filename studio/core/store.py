@@ -161,6 +161,12 @@ class StudioStore:
             ],
         }
 
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+            cursor = self._conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            return cursor.rowcount > 0
+
     def append_turn_atomic(
         self,
         *,
@@ -268,6 +274,29 @@ class StudioStore:
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
+
+    def ingest_sources_for_target(self, target_path: str, *, limit: int = 24) -> list[str]:
+        """Find source documents mapped to this page, including older runs."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT json_extract(unit.value, '$.sourcePath') AS source_path
+                FROM graph_runs AS run, json_each(run.state_json, '$.unit_mappings') AS unit
+                WHERE run.graph_id = 'wiki_ingest'
+                  AND json_extract(unit.value, '$.targetPath') = :target
+                  AND source_path GLOB 'raw/*'
+                UNION
+                SELECT source.value AS source_path
+                FROM graph_runs AS run, json_each(run.state_json, '$.source_paths') AS source
+                WHERE run.graph_id = 'wiki_ingest' AND source.value GLOB 'raw/*'
+                  AND NOT EXISTS (SELECT 1 FROM json_each(run.state_json, '$.unit_mappings'))
+                  AND (EXISTS (SELECT 1 FROM json_each(run.state_json, '$.written_targets') WHERE value = :target)
+                    OR EXISTS (SELECT 1 FROM json_each(run.state_json, '$.draft_manifest') WHERE key = :target))
+                ORDER BY source_path LIMIT :limit
+                """,
+                {"target": target_path, "limit": limit},
+            ).fetchall()
+        return [row["source_path"] for row in rows]
 
     def list_graph_runs(self, *, graph_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
