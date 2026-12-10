@@ -177,8 +177,18 @@ body {
   font-size: var(--reading); padding: 0; line-height: 1.5;
 }
 .composer-actions { justify-content: flex-end; margin-top: 9px; }
-.model-control { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); margin-right: auto; font-size: var(--meta); }
-.workbench #model-input { width: 9ch; padding: 4px 6px; border: 0; border-bottom: 1px solid var(--wire); border-radius: 0; background: transparent; }
+.composer-actions, #ingest-actions { flex-wrap: wrap; }
+.model-control {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px;
+  margin-right: auto; max-width: 100%; color: var(--muted); font-size: var(--meta);
+}
+.model-control select, .workbench #model-input {
+  min-height: 30px; max-width: 100%; padding: 3px 5px; font: inherit; color: var(--ink);
+  background: var(--paper); border: 1px solid var(--wire); border-radius: 4px;
+}
+.model-control #model-select { max-width: min(22ch, 100%); }
+.workbench #model-input { width: 14ch; background: var(--white); }
+.model-control select:disabled, .llm-settings select:disabled { color: var(--muted); background: var(--gallery); opacity: 1; }
 .workbench :is(.btn-primary,.btn-success,.btn-secondary,.btn-danger) { padding: 7px 13px; font-weight: 600; }
 .workbench .btn-primary { background: var(--ink); color: var(--white); }
 .workbench .btn-primary:hover { background: var(--slate); }
@@ -340,6 +350,37 @@ body {
 .studio-dialog button:hover { background: var(--rule); }
 .studio-dialog :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .studio-dialog label { display: block; margin: 14px 0 6px; }
+.llm-settings {
+  width: min(94vw, 550px); max-height: 92dvh; padding: 0; box-shadow: 0 16px 64px #1b202633;
+}
+.llm-settings header {
+  justify-content: flex-start; gap: 10px; background: var(--ink); color: var(--white); padding: 16px 24px;
+}
+.llm-settings header svg { width: 22px; height: 26px; }
+.llm-settings form { padding: 4px 24px 20px; }
+.llm-settings fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.llm-settings label { color: var(--slate); font-weight: 600; font-size: var(--meta); }
+.llm-settings :is(select, input:not([type="checkbox"])) {
+  display: block; width: 100%; min-width: 0; height: 36px; padding: 5px 9px;
+  border: 1px solid var(--wire); border-radius: 4px; background: var(--white); color: var(--ink); font: inherit;
+  transition: border-color var(--ease);
+}
+.llm-settings :is(input,select):focus { border-color: var(--slate); }
+.llm-settings p { margin: 0; color: var(--muted); font-size: var(--meta); overflow-wrap: anywhere; }
+.key-details, .model-discovery { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; }
+.key-details { margin-top: 6px; }
+.key-details label { display: flex; align-items: center; gap: 5px; margin: 0; font-weight: 400; }
+.key-details input { margin: 0; accent-color: var(--ink); }
+.model-discovery { justify-content: flex-start; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--rule); }
+.model-defaults { display: grid; grid-template-columns: minmax(0, 2fr) minmax(7.5em, 1fr); gap: 12px; }
+#llm-custom-model { margin-top: 6px; }
+#llm-model-capabilities:not(:empty) { margin-top: 10px; padding-left: 9px; border-left: 2px solid var(--wire); font-variant-numeric: tabular-nums; }
+.llm-settings footer { padding-top: 14px; border-top: 1px solid var(--rule); }
+#llm-save-btn { background: var(--ink); border-color: var(--ink); color: var(--white); }
+#llm-save-btn:hover { background: var(--slate); }
+.llm-settings button:disabled { cursor: wait; opacity: .65; }
+#llm-models-status[data-tone="error"], #llm-save-status { color: var(--rust); }
+#llm-save-status:not(:empty) { margin-top: 10px; }
 #copy-fallback-text { width: 100%; resize: vertical; font: inherit; }
 .ingest-progress { margin-top: 12px; border-left: 2px solid var(--pine); padding: 5px 10px; color: var(--slate); background: var(--paper); }
 #review-drafts { margin-top: 12px; }
@@ -383,6 +424,9 @@ body {
   .brand { justify-self: start; }
   .workspace-identity { justify-content: flex-end; border: 0; }
   .topbar-right { grid-column: span 2; width: 100%; gap: 10px; }
+  .topbar-right { flex-wrap: wrap; }
+  .llm-settings header { padding-inline: 16px; }
+  .llm-settings form { padding-inline: 16px; }
   .topbar-right #retrieval-badge { margin-right: auto; }
   .topbar-right .btn-sm { font-size: var(--meta); }
   .chat-messages { padding-inline: 16px; }

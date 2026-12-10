@@ -46,6 +46,7 @@
     </div>
     <div class="topbar-right">
       <button id="retrieval-badge" type="button" aria-haspopup="dialog" aria-controls="status-dialog" title="검색 및 모델 상태 보기">검색 확인 중</button>
+      <button id="llm-settings-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
       <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
       <span id="health-pill" class="health-pill" role="status">연결 확인 중</span>
     </div>
@@ -128,7 +129,13 @@
         <form id="chat-form" class="chat-composer">
           <textarea id="chat-input" rows="2" aria-label="질문" placeholder="문서를 바탕으로 질문하세요"></textarea>
           <div class="composer-actions">
-            <label id="model-control" class="model-control" for="model-input">모델 <input id="model-input" type="text" placeholder="기본 모델" autocomplete="off" /></label>
+            <div id="model-control" class="model-control">
+              <label for="model-select">모델</label>
+              <select id="model-select" aria-label="지원 모델 선택"><option value="">직접 입력</option></select>
+              <input id="model-input" type="text" aria-label="모델 ID 직접 입력" placeholder="기본 모델" autocomplete="off" spellcheck="false" />
+              <label for="reasoning-effort-select">추론</label>
+              <select id="reasoning-effort-select" aria-label="추론 레벨" disabled><option value="">기본</option></select>
+            </div>
             <button id="stop-chat-btn" class="btn-secondary hidden" type="button">중지</button>
             <button id="send-chat-btn" class="btn-primary" type="submit">전송 <span aria-hidden="true">↑</span></button>
           </div>
@@ -257,7 +264,55 @@
   <dialog id="status-dialog" class="studio-dialog" aria-labelledby="status-title">
     <header><h2 id="status-title">검색 및 모델 상태</h2><form method="dialog"><button aria-label="상태 창 닫기">닫기</button></form></header>
     <div id="status-details"></div>
-    <footer><button id="refresh-status-btn" type="button">상태 다시 확인</button></footer>
+    <footer><button id="status-llm-settings-btn" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button><button id="refresh-status-btn" type="button">상태 다시 확인</button></footer>
+  </dialog>
+  <dialog id="llm-settings-dialog" class="studio-dialog llm-settings" aria-labelledby="llm-settings-title">
+    <header>
+      <svg viewBox="0 0 64 72" aria-hidden="true"><use href="#studio-mark"/></svg>
+      <h2 id="llm-settings-title">LLM API 설정</h2>
+    </header>
+    <form id="llm-settings-form">
+      <fieldset id="llm-settings-fields">
+        <label for="llm-preset-select">빠른 프리셋</label>
+        <select id="llm-preset-select">
+          <option value="">직접 입력</option>
+          <option value="http://127.0.0.1:10100/v1">OpenCodex (ocx 구독 API · 로컬)</option>
+          <option value="http://127.0.0.1:11434/v1">Ollama (로컬)</option>
+          <option value="http://127.0.0.1:1234/v1">LM Studio (로컬)</option>
+          <option value="https://api.openai.com/v1">OpenAI 공식</option>
+        </select>
+        <label for="llm-base-url">API 엔드포인트</label>
+        <input id="llm-base-url" type="url" required autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:10100/v1" />
+        <label for="llm-api-key">API 키</label>
+        <input id="llm-api-key" type="password" autocomplete="off" aria-describedby="llm-key-status" />
+        <div class="key-details">
+          <p id="llm-key-status"></p>
+          <label><input id="llm-clear-key" type="checkbox" /> 저장된 키 삭제</label>
+          <label id="llm-reuse-label" hidden><input id="llm-reuse-key" type="checkbox" /> 새 엔드포인트에 저장된 키 사용</label>
+        </div>
+        <section class="model-discovery" aria-label="모델 인식">
+          <button id="llm-fetch-models-btn" type="button">연결 확인 및 모델 불러오기</button>
+          <p id="llm-models-status" role="status"></p>
+        </section>
+        <div class="model-defaults">
+          <div>
+            <label for="llm-default-model">기본 모델</label>
+            <select id="llm-default-model"><option value="">직접 입력</option></select>
+            <input id="llm-custom-model" type="text" aria-label="기본 모델 ID 직접 입력" placeholder="모델 ID 직접 입력" autocomplete="off" spellcheck="false" />
+          </div>
+          <div>
+            <label for="llm-default-effort">기본 추론 레벨</label>
+            <select id="llm-default-effort" disabled><option value="">기본</option></select>
+          </div>
+        </div>
+        <p id="llm-model-capabilities"></p>
+      </fieldset>
+      <p id="llm-save-status" role="status"></p>
+      <footer>
+        <button id="llm-settings-cancel" type="button">취소</button>
+        <button id="llm-save-btn" type="submit">저장 및 적용</button>
+      </footer>
+    </form>
   </dialog>
   <dialog id="copy-fallback-dialog" class="studio-dialog" aria-labelledby="copy-title">
     <header><h2 id="copy-title">텍스트 복사</h2><form method="dialog"><button>닫기</button></form></header>

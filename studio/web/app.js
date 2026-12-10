@@ -23,6 +23,9 @@ const state = {
   graphFocusOnly: true,
   retrievalStatus: null,
   health: null,
+  llmConfig: null,
+  llmModels: [],
+  reasoningEffort: "",
   latestLint: null,
   activeConversationId: null,
   activeRun: null,
@@ -850,6 +853,7 @@ async function sendChatMessage(query) {
         query,
         conversationId: state.activeConversationId || undefined,
         model: $("model-input").value.trim(),
+        reasoningEffort: state.reasoningEffort,
         expectedRoot: state.workspaceRoot,
       }),
       signal: controller.signal,
@@ -1178,6 +1182,7 @@ async function startIngest() {
       sourcePaths: checked,
       requireReview: $("require-review-checkbox").checked,
       model: $("model-input").value.trim(),
+      reasoningEffort: state.reasoningEffort,
     }, strip);
     renderIngestState(run);
     await Promise.all([refreshRuns(), refreshFiles(), refreshRawBoard()]);
@@ -1200,6 +1205,7 @@ async function resumeIngest(decision) {
       decision,
       feedback: $("review-feedback").value.trim(),
       model: $("model-input").value.trim() || undefined,
+      reasoningEffort: state.reasoningEffort,
     });
     if (res.body && res.body.run_id) {
       $("review-feedback").value = "";
@@ -1386,7 +1392,240 @@ async function refreshDiagnostics() {
   }
 }
 
+/* ---------- LLM settings and model discovery ---------- */
+
+let settingsDraft = null;
+let catalogRevision = 0;
+let composerEdited = false;
+let catalogStatus = "모델 목록을 확인하는 중…";
+
+function setModelOptions(select, models, id) {
+  select.replaceChildren(new Option("직접 입력", ""), ...models.map(model => new Option(model.id, model.id)));
+  select.value = models.some(model => model.id === id) ? id : "";
+}
+
+function setEffortOptions(select, model, preferred) {
+  const unsupported = model?.supportsReasoningEffort === false;
+  const levels = unsupported ? [] : (model?.reasoningEfforts || []);
+  select.replaceChildren(new Option(unsupported ? "미지원" : "기본", ""),
+    ...levels.map(level => new Option(level, level)));
+  // Keep the saved preference available while its model's catalog is offline.
+  if (!model && preferred) select.add(new Option(preferred, preferred));
+  select.disabled = !levels.length;
+  select.value = Array.from(select.options).some(option => option.value === preferred) ? preferred : "";
+  return select.value;
+}
+
+function renderComposerModel(preferred, editing = false) {
+  const input = $("model-input");
+  const id = input.value.trim();
+  const select = $("model-select");
+  const model = state.llmModels.find(item => item.id === id);
+  select.value = model ? id : "";
+  input.hidden = Boolean(model) && !editing;
+  state.reasoningEffort = setEffortOptions($("reasoning-effort-select"), model, preferred);
+}
+
+function updateComposerCatalog(preferred) {
+  setModelOptions($("model-select"), state.llmModels, $("model-input").value.trim());
+  renderComposerModel(preferred, document.activeElement === $("model-input"));
+}
+
+function modelCount(models) {
+  if (!models.length) return "인식된 모델이 없습니다. 모델 ID를 직접 입력하세요.";
+  const reasoningCount = models.filter(model => model.supportsReasoningEffort !== false && model.reasoningEfforts?.length).length;
+  return `${models.length}개 모델 인식됨 · 추론 레벨 지원 ${reasoningCount}개`;
+}
+
+async function refreshModelCatalog() {
+  const revision = ++catalogRevision;
+  try {
+    const data = await apiGet("/api/v2/llm/models");
+    if (revision !== catalogRevision) return;
+    state.llmModels = data.models || [];
+    catalogStatus = modelCount(state.llmModels);
+    updateComposerCatalog(state.reasoningEffort);
+  } catch (err) {
+    if (revision !== catalogRevision) return;
+    catalogStatus = "모델 목록을 불러오지 못했습니다 · " + err.message;
+  }
+  if (settingsDraft?.usesSavedCatalog) {
+    settingsDraft.models = state.llmModels;
+    renderDraftCatalog(catalogStatus);
+  }
+}
+
+async function loadLlmSettings() {
+  try {
+    state.llmConfig = await apiGet("/api/v2/llm/config");
+    if (!composerEdited) {
+      $("model-input").value = state.llmConfig.defaultModel || "";
+      updateComposerCatalog(state.llmConfig.defaultReasoningEffort || "");
+    }
+  } catch {
+    // Manual model entry remains available when the config service is offline.
+  } finally {
+    $("llm-settings-btn").disabled = false;
+    $("status-llm-settings-btn").disabled = false;
+  }
+  void refreshModelCatalog();
+}
+
+function renderDraftModel(preferred) {
+  const id = $("llm-custom-model").value.trim();
+  const model = settingsDraft.models.find(item => item.id === id);
+  setEffortOptions($("llm-default-effort"), model, preferred);
+  const facts = [];
+  if (model?.ownedBy) facts.push("제공자 " + model.ownedBy);
+  if (model?.contextLength) facts.push("컨텍스트 " + model.contextLength.toLocaleString("ko-KR") + " 토큰");
+  if (model?.supportsReasoningEffort === false) facts.push("추론 레벨 미지원");
+  else if (model?.reasoningEfforts?.length) facts.push("추론 레벨 " + model.reasoningEfforts.join(", "));
+  $("llm-model-capabilities").textContent = facts.join(" · ");
+}
+
+function renderDraftCatalog(status, preferred = $("llm-default-effort").value) {
+  const select = $("llm-default-model");
+  setModelOptions(select, settingsDraft.models, $("llm-custom-model").value.trim());
+  $("llm-custom-model").hidden = Boolean(select.value);
+  $("llm-models-status").textContent = status;
+  delete $("llm-models-status").dataset.tone;
+  renderDraftModel(preferred);
+}
+
+function endpointOrigin(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
+function renderKeyStatus() {
+  const config = state.llmConfig;
+  const clearing = $("llm-clear-key").checked;
+  const target = endpointOrigin($("llm-base-url").value);
+  const canReuse = config?.hasApiKey && target && target !== endpointOrigin(config.baseUrl)
+    && !clearing && !$("llm-api-key").value;
+  $("llm-reuse-label").hidden = !canReuse;
+  if (!canReuse) $("llm-reuse-key").checked = false;
+  $("llm-api-key").disabled = clearing;
+  $("llm-key-status").textContent = clearing ? "저장 시 키가 삭제됩니다."
+    : $("llm-api-key").value ? "저장 시 새 키를 적용합니다."
+    : canReuse && !$("llm-reuse-key").checked ? "새 엔드포인트 연결을 키 없이 확인합니다."
+    : config?.hasApiKey ? `저장된 키 유지됨 (${config.apiKeyPreview || "••••"})`
+    : "키 없음 (로컬 프록시는 비워둬도 됨)";
+}
+
+function syncPreset() {
+  const preset = $("llm-preset-select");
+  const url = $("llm-base-url").value.trim().replace(/\/+$/, "");
+  preset.value = Array.from(preset.options).some(option => option.value === url) ? url : "";
+}
+
+async function openLlmSettings() {
+  if (!state.llmConfig) {
+    try {
+      state.llmConfig = await apiGet("/api/v2/llm/config");
+    } catch (err) {
+      if ($("status-dialog").open) $("status-dialog").close();
+      showToast("저장된 API 설정을 읽을 수 없습니다 · " + err.message, "error");
+      return;
+    }
+  }
+  if ($("llm-settings-dialog").open) return;
+  if ($("status-dialog").open) $("status-dialog").close();
+  const config = state.llmConfig;
+  $("llm-settings-form").reset();
+  settingsDraft = { models: state.llmModels, usesSavedCatalog: true, revision: 0 };
+  $("llm-base-url").value = config?.baseUrl || "";
+  syncPreset();
+  $("llm-clear-key").disabled = !config?.hasApiKey;
+  renderKeyStatus();
+  $("llm-custom-model").value = config?.defaultModel || "";
+  renderDraftCatalog(catalogStatus, config?.defaultReasoningEffort || "");
+  $("llm-save-status").textContent = "";
+  $("llm-fetch-models-btn").disabled = false;
+  $("llm-settings-dialog").showModal();
+}
+
+function invalidateDraftCatalog() {
+  settingsDraft.revision++;
+  settingsDraft.usesSavedCatalog = false;
+  settingsDraft.models = [];
+  $("llm-fetch-models-btn").disabled = false;
+  renderDraftCatalog("연결 정보를 바꿨습니다. 모델을 다시 불러오세요.", "");
+}
+
+function draftConnection() {
+  const clearApiKey = $("llm-clear-key").checked || (!$("llm-reuse-label").hidden && !$("llm-reuse-key").checked);
+  return { baseUrl: $("llm-base-url").value.trim(), apiKey: clearApiKey ? "" : $("llm-api-key").value.trim(), clearApiKey };
+}
+
+async function probeModels() {
+  if (!$("llm-base-url").reportValidity()) return;
+  const draft = settingsDraft;
+  const revision = ++draft.revision;
+  draft.usesSavedCatalog = false;
+  $("llm-fetch-models-btn").disabled = true;
+  $("llm-models-status").textContent = "모델 목록을 확인하는 중…";
+  delete $("llm-models-status").dataset.tone;
+  try {
+    const result = await apiPost("/api/v2/llm/models", draftConnection());
+    if (settingsDraft !== draft || draft.revision !== revision) return;
+    if (!result.ok || !result.body.ok) throw new Error(result.body.error || `HTTP ${result.status}`);
+    draft.models = result.body.models || [];
+    renderDraftCatalog(modelCount(draft.models));
+  } catch (err) {
+    if (settingsDraft !== draft || draft.revision !== revision) return;
+    draft.models = [];
+    renderDraftCatalog("연결 확인 실패 · " + err.message);
+    $("llm-models-status").dataset.tone = "error";
+  } finally {
+    if (settingsDraft === draft && draft.revision === revision) $("llm-fetch-models-btn").disabled = false;
+  }
+}
+
+async function saveLlmSettings(event) {
+  event.preventDefault();
+  if ($("llm-save-btn").disabled) return;
+  if (!$("llm-reuse-label").hidden && !$("llm-reuse-key").checked) {
+    $("llm-save-status").textContent = "새 키를 입력하거나 저장된 키를 삭제할지 새 엔드포인트에 사용할지 선택하세요.";
+    $("llm-api-key").focus();
+    return;
+  }
+  const draft = settingsDraft;
+  const payload = { ...draftConnection(), defaultModel: $("llm-custom-model").value.trim(),
+    defaultReasoningEffort: $("llm-default-effort").value, persist: true };
+  $("llm-settings-fields").disabled = true;
+  $("llm-settings-cancel").disabled = true;
+  $("llm-save-btn").disabled = true;
+  $("llm-save-status").textContent = "저장 중…";
+  try {
+    const result = await apiPost("/api/v2/llm/config", payload);
+    if (!result.ok) throw new Error(result.body.error || `HTTP ${result.status}`);
+    ++catalogRevision;
+    state.llmConfig = result.body;
+    state.llmModels = draft.models;
+    catalogStatus = modelCount(draft.models);
+    $("model-input").value = result.body.defaultModel || "";
+    updateComposerCatalog(result.body.defaultReasoningEffort || "");
+    $("llm-settings-dialog").close();
+    showToast("LLM API 설정을 저장했습니다.");
+    if (!draft.models.length) void refreshModelCatalog();
+    void refreshDiagnostics();
+  } catch (err) {
+    $("llm-save-status").textContent = "저장 실패 · " + err.message;
+  } finally {
+    $("llm-settings-fields").disabled = false;
+    $("llm-settings-cancel").disabled = false;
+    $("llm-save-btn").disabled = false;
+  }
+}
+
 async function bootstrap() {
+  $("llm-settings-btn").disabled = true;
+  $("status-llm-settings-btn").disabled = true;
+  void loadLlmSettings();
   try {
     const [health, session, graphsData] = await Promise.all([
       apiGet("/api/v2/health"),
@@ -1464,12 +1703,71 @@ $("retrieval-badge").addEventListener("click", () => {
   refreshDiagnostics();
 });
 $("refresh-status-btn").addEventListener("click", refreshDiagnostics);
+$("llm-settings-btn").addEventListener("click", openLlmSettings);
+$("status-llm-settings-btn").addEventListener("click", openLlmSettings);
+$("llm-settings-form").addEventListener("submit", saveLlmSettings);
+$("llm-settings-cancel").addEventListener("click", () => $("llm-settings-dialog").close());
+$("llm-settings-dialog").addEventListener("close", () => {
+  if ($("llm-settings-dialog").open) return;
+  settingsDraft = null;
+  $("llm-api-key").value = "";
+});
+$("llm-preset-select").addEventListener("change", event => {
+  if (event.target.value) {
+    $("llm-base-url").value = event.target.value;
+    $("llm-base-url").dispatchEvent(new Event("input"));
+  } else {
+    $("llm-base-url").focus();
+    $("llm-base-url").select();
+  }
+});
+$("llm-base-url").addEventListener("input", () => {
+  syncPreset();
+  $("llm-reuse-key").checked = false;
+  renderKeyStatus();
+  invalidateDraftCatalog();
+});
+$("llm-reuse-key").addEventListener("change", () => {
+  renderKeyStatus();
+  invalidateDraftCatalog();
+});
+$("llm-clear-key").addEventListener("change", () => {
+  if ($("llm-clear-key").checked) $("llm-api-key").value = "";
+  renderKeyStatus();
+  invalidateDraftCatalog();
+});
+$("llm-api-key").addEventListener("input", () => {
+  renderKeyStatus();
+  invalidateDraftCatalog();
+});
+$("llm-fetch-models-btn").addEventListener("click", probeModels);
+$("llm-default-model").addEventListener("change", event => {
+  const input = $("llm-custom-model");
+  input.value = event.target.value;
+  input.hidden = Boolean(input.value);
+  renderDraftModel("");
+  if (!input.hidden) input.focus();
+});
+$("llm-custom-model").addEventListener("input", () => renderDraftModel(""));
+$("model-select").addEventListener("change", event => {
+  composerEdited = true;
+  $("model-input").value = event.target.value;
+  renderComposerModel("");
+  if (!$("model-input").hidden) $("model-input").focus();
+});
+$("model-input").addEventListener("input", () => {
+  composerEdited = true;
+  renderComposerModel("", true);
+});
+$("reasoning-effort-select").addEventListener("change", event => {
+  state.reasoningEffort = event.target.value;
+});
 
 document.addEventListener("keydown", event => {
   const opened = document.querySelector("dialog[open]");
   if (event.key === "Escape" && opened) {
     event.preventDefault();
-    opened.close("cancel");
+    if (opened.id !== "llm-settings-dialog" || !$("llm-save-btn").disabled) opened.close("cancel");
   } else if (!opened && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
     $("file-filter").focus();
