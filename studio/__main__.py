@@ -9,7 +9,7 @@ import sys
 import webbrowser
 
 from studio.api.server import StudioServerApp, create_server
-from studio.core.llm import OpenAICompatibleClient
+from studio.core.llm import OpenAICompatibleClient, load_llm_config
 from studio.graphs.lint_graph import WikiLintGraph
 
 
@@ -31,14 +31,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
     parser.add_argument(
         "--base-url",
-        default=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         help="OpenAI-compatible API base URL",
     )
     parser.add_argument(
         "--model",
-        default=os.environ.get("STUDIO_MODEL", "gpt-4o-mini"),
         help="Default model name",
     )
+    parser.add_argument("--reasoning-effort", help="Default reasoning effort for model requests")
     parser.add_argument("--open", action="store_true", help="Open Studio v2 in the default web browser")
     parser.add_argument("--lint", action="store_true", help="Run WikiLintGraph once in headless mode and exit")
     parser.add_argument("--json", action="store_true", help="Output JSON when running with --lint")
@@ -64,9 +63,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  [{issue['severity'].upper()}] {issue['path']}: {issue['detail']}")
         return 1 if record["counts"]["error"] > 0 else 0
 
-    api_key = os.environ.get("OPENAI_API_KEY", "")
-    llm = OpenAICompatibleClient(base_url=args.base_url, api_key=api_key, default_model=args.model)
-    app = StudioServerApp(workspace_root=workspace_root, mode=resolved_mode, llm=llm)
+    saved = load_llm_config(workspace_root) or {}
+    base_url = saved.get("baseUrl", os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"))
+    model = saved.get("defaultModel", os.environ.get("STUDIO_MODEL", "gpt-4o-mini"))
+    effort = saved.get("defaultReasoningEffort", os.environ.get("STUDIO_REASONING_EFFORT", ""))
+    llm = OpenAICompatibleClient(
+        base_url=base_url if args.base_url is None else args.base_url,
+        api_key=saved.get("apiKey", os.environ.get("OPENAI_API_KEY", "")),
+        default_model=model if args.model is None else args.model,
+        default_reasoning_effort=effort if args.reasoning_effort is None else args.reasoning_effort,
+    )
+    overridden = any(value is not None for value in (args.base_url, args.model, args.reasoning_effort))
+    app = StudioServerApp(workspace_root=workspace_root, mode=resolved_mode, llm=llm,
+                          llm_source="saved" if saved and not overridden else "runtime")
     server = create_server(app, port=args.port)
     actual_port = server.server_port
     url = f"http://127.0.0.1:{actual_port}"

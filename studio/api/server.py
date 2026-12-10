@@ -20,7 +20,7 @@ import uuid
 
 from studio.core.checkpoint import create_checkpointer
 from studio.core.gates import file_digest, validate_source_path
-from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient
+from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.core.store import StudioStore
@@ -54,20 +54,17 @@ _RESERVED_FILENAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1,
 
 def _llm_health(client: LLMClient) -> dict[str, Any]:
     provider, model, base_url, configured = "unconfigured", "", "", False
+    effort, has_key = "", False
     if isinstance(client, OpenAICompatibleClient):
-        provider, model = "openai-compatible", client.default_model
-        parsed = urlparse(client.base_url)
-        # Credentials can appear in userinfo, query parameters and custom endpoint paths.
-        authority = parsed.netloc.rsplit("@", 1)[-1]
-        path = parsed.path if parsed.path in {"", "/v1", "/api/v1", "/v1/chat/completions"} else ""
-        base_url = f"{parsed.scheme}://{authority}{path}"
-        configured = bool(model.strip() and (parsed.hostname != "api.openai.com" or client._api_key.strip()))
-        if client._api_key:
-            model = model.replace(client._api_key, "[redacted]")
-            base_url = base_url.replace(client._api_key, "[redacted]")
+        config = client.public_config(health=True)
+        provider, model = "openai-compatible", config["defaultModel"]
+        base_url = config["baseUrl"]
+        configured = config["configured"]
+        effort, has_key = config["defaultReasoningEffort"], config["hasApiKey"]
     elif isinstance(client, CallableLLMClient):
         provider, model, configured = "callable", client._model, callable(client._handler)
-    return {"provider": provider, "defaultModel": model, "baseUrl": base_url, "configured": configured}
+    return {"provider": provider, "defaultModel": model, "baseUrl": base_url, "configured": configured,
+            "defaultReasoningEffort": effort, "hasApiKey": has_key}
 
 
 def _document_relations(app: "StudioServerApp", path: str) -> dict[str, list[dict[str, str]]]:
@@ -462,6 +459,7 @@ class StudioServerApp:
         workspace_root: Path,
         mode: str = "wiki",
         llm: LLMClient,
+        llm_source: str = "runtime",
         store: StudioStore | None = None,
         skills: SkillLoader | None = None,
         token: str | None = None,
@@ -470,6 +468,8 @@ class StudioServerApp:
         self.mode = mode
         self.retrieval = UnifiedRetrieval(self.workspace_root, mode=mode)
         self.llm = llm
+        self._llm_lock = threading.Lock()
+        self._llm_source = llm_source
         self.skills = skills or SkillLoader(self.workspace_root)
         self.store = store or StudioStore(
             None if mode == "project" else self.workspace_root / "state" / "studio.db",
@@ -489,6 +489,51 @@ class StudioServerApp:
         )
         self._conv_locks: dict[str, threading.Lock] = {}
         self._conv_locks_guard = threading.Lock()
+
+    def llm_config(self) -> dict[str, Any]:
+        with self._llm_lock:
+            if isinstance(self.llm, OpenAICompatibleClient):
+                return {**self.llm.public_config(), "source": self._llm_source}
+            return {**_llm_health(self.llm), "apiKeyPreview": "", "source": "stub"}
+
+    def _resolve_llm_settings(self, body: dict[str, Any]) -> OpenAICompatibleClient:
+        """Build a validated candidate under _llm_lock, without mutating the live client."""
+        config = self.llm.private_config() if isinstance(self.llm, OpenAICompatibleClient) else {}
+        for field in ("baseUrl", "apiKey", "defaultModel", "defaultReasoningEffort"):
+            if field in body:
+                if not isinstance(body[field], str):
+                    raise ValueError(f"{field} must be a string")
+                if field != "apiKey" or body[field]:
+                    config[field] = body[field]
+        for field in ("clearApiKey", "persist"):
+            if field in body and not isinstance(body[field], bool):
+                raise ValueError(f"{field} must be a boolean")
+        return OpenAICompatibleClient(config.get("baseUrl", ""), default_model=config.get("defaultModel", ""),
+                                      api_key="" if body.get("clearApiKey") else config.get("apiKey", ""),
+                                      default_reasoning_effort=config.get("defaultReasoningEffort", ""))
+
+    def configure_llm(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._llm_lock:
+            candidate = self._resolve_llm_settings(body)
+            config = candidate.private_config()
+            persist = body.get("persist", True)
+            if persist:
+                save_llm_config(self.workspace_root, config)
+            if isinstance(self.llm, OpenAICompatibleClient):
+                self.llm.configure(base_url=config["baseUrl"], api_key=config["apiKey"],
+                                   clear_api_key=not config["apiKey"], default_model=config["defaultModel"],
+                                   default_reasoning_effort=config["defaultReasoningEffort"])
+            else:
+                self.llm = candidate
+            self._llm_source = "saved" if persist else "runtime"
+            return {**candidate.public_config(), "source": self._llm_source}
+
+    def model_catalog(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self._llm_lock:
+            candidate = self._resolve_llm_settings(body)
+        config = candidate.private_config()
+        models = discover_models(config["baseUrl"], api_key=config["apiKey"])
+        return {"ok": True, "baseUrl": candidate.public_config()["baseUrl"], "models": models}
 
     def create_ingest_graph(self, *, stream_units: bool = False) -> WikiIngestGraph:
         graph_type = _StreamingIngestGraph if stream_units else WikiIngestGraph
@@ -595,6 +640,10 @@ def _make_handler(app: StudioServerApp):
                 )
             if route == "/api/v2/session":
                 return self._send_json({"token": app.token})
+            if route == "/api/v2/llm/config":
+                return self._send_json(app.llm_config())
+            if route == "/api/v2/llm/models":
+                return self._handle_llm_models({})
             if route == "/api/v2/graphs":
                 return self._send_json({"graphs": app.registry.list_specs(mode=app.mode)})
             if route == "/api/v2/retrieval/status":
@@ -692,6 +741,14 @@ def _make_handler(app: StudioServerApp):
                 return None
             return body
 
+        def _handle_llm_models(self, body: dict[str, Any]) -> None:
+            try:
+                self._send_json(app.model_catalog(body))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, code=400)
+            except RuntimeError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, code=502)
+
         def _handle_ingest_start(self, body: dict[str, Any], *, stream: bool = False) -> None:
             if app.mode != "wiki":
                 return self._send_json({"error": "Ingest is disabled in read-only/project mode"}, code=403)
@@ -702,19 +759,20 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"error": "sourcePaths must be a non-empty list of strings"}, code=400)
             require_review = bool(body.get("requireReview", False))
             model = str(body.get("model") or "")
+            effort = str(body.get("reasoningEffort") or "")
             if stream:
                 try:
                     for path in raw_sources:
                         validate_source_path(app.workspace_root, path)
                 except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
-                return self._stream_ingest(app.create_ingest_graph(stream_units=True), raw_sources, require_review, model)
+                return self._stream_ingest(app.create_ingest_graph(stream_units=True), raw_sources, require_review, model, effort)
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
-            state = graph.start(raw_sources, require_review=require_review, model=model)
+            state = graph.start(raw_sources, require_review=require_review, model=model, reasoning_effort=effort)
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 
-        def _stream_ingest(self, graph: WikiIngestGraph, paths: list[str], review: bool, model: str) -> None:
+        def _stream_ingest(self, graph: WikiIngestGraph, paths: list[str], review: bool, model: str, effort: str) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -724,10 +782,11 @@ def _make_handler(app: StudioServerApp):
             self.close_connection = True
             rid = f"ing_{uuid.uuid4().hex[:12]}"
             state = IngestState(run_id=rid, workspace_root=str(app.workspace_root), mode=app.mode,
-                                source_paths=paths, require_review=review, model=model)
+                                source_paths=paths, require_review=review, model=model, reasoning_effort=effort)
             connected = True
             try:
-                for event, state in graph.start_stream(paths, run_id=rid, require_review=review, model=model):
+                for event, state in graph.start_stream(paths, run_id=rid, require_review=review, model=model,
+                                                       reasoning_effort=effort):
                     if connected:
                         name = "interrupted" if event.event_type == "interrupt" else event.event_type
                         connected = self._send_sse_event(name, event.data)
@@ -760,6 +819,7 @@ def _make_handler(app: StudioServerApp):
                     decision=str(decision) if decision is not None else None,
                     feedback=feedback,
                     model=str(model) if model is not None else None,
+                    reasoning_effort=str(body["reasoningEffort"]) if body.get("reasoningEffort") is not None else None,
                 )
             except KeyError as exc:
                 return self._send_json({"error": str(exc)}, code=404)
@@ -788,6 +848,19 @@ def _make_handler(app: StudioServerApp):
             if not self._trusted_post():
                 return self._send_json({"error": "Forbidden"}, code=403)
             route = urlparse(self.path).path
+            if route in {"/api/v2/llm/config", "/api/v2/llm/models"}:
+                body = self._read_json_body(allow_empty=route.endswith("/models"))
+                if body is None:
+                    return
+                if route.endswith("/models"):
+                    return self._handle_llm_models(body)
+                try:
+                    config = app.configure_llm(body)
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                except OSError:
+                    return self._send_json({"error": "Cannot save workspace LLM settings"}, code=500)
+                return self._send_json(config)
             delete_route = re.fullmatch(r"/api/v2/conversations/([^/]+)/delete", route)
             if delete_route:
                 if self._read_json_body(allow_empty=True) is None:
@@ -869,6 +942,7 @@ def _make_handler(app: StudioServerApp):
                     query=query,
                     conversation_id=conversation_id,
                     model=model,
+                    reasoning_effort=str(body.get("reasoningEffort") or ""),
                     cancel_event=cancel_event,
                 ):
                     final_state = state

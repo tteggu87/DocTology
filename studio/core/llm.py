@@ -1,8 +1,15 @@
 """Provider-agnostic LLM client interface using Python stdlib."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from http.client import HTTPException
 import json
+import os
+from pathlib import Path
+import secrets
+import stat
+import threading
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -21,6 +28,7 @@ class LLMRequest:
     model: str = ""
     temperature: float = 0.0
     max_tokens: int = 2048
+    reasoning_effort: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +67,139 @@ class CallableLLMClient:
             yield content[index : index + chunk_size]
 
 
+def validate_base_url(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    try:
+        parsed = urlparse(url)
+        if (parsed.scheme in {"http", "https"} and parsed.hostname
+                and not any(c.isspace() or ord(c) < 32 for c in url)):
+            _ = parsed.port  # Also validate port syntax and range.
+            return url
+    except ValueError:
+        pass
+    raise ValueError("baseUrl must use http:// or https:// with a valid host")
+
+
+def _provider_endpoint(base_url: str, suffix: str) -> str:
+    parsed = urlparse(base_url)
+    path = parsed.path.rstrip("/").removesuffix("/chat/completions")
+    return parsed._replace(path=path + suffix, fragment="").geturl()
+
+
+def _normalize_model(item: dict[str, Any], model_id: str) -> dict[str, Any]:
+    caps = item.get("capabilities")
+    caps = caps if isinstance(caps, dict) else {}
+    efforts: list[str] = []
+    default = str(item.get("default_reasoning_effort") or "").strip().lower()
+    for source in (item.get("reasoning_efforts"), caps.get("reasoning_effort")):
+        if not isinstance(source, list):
+            continue
+        for option in source:
+            value = option.get("value") if isinstance(option, dict) else option
+            if isinstance(value, str) and (value := value.strip().lower()):
+                if value not in efforts:
+                    efforts.append(value)
+                if isinstance(option, dict) and option.get("default") is True:
+                    default = value
+        if efforts:
+            break
+    if not efforts and (item.get("supports_reasoning_effort") or caps.get("supports_reasoning")
+                        or model_id.lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))):
+        efforts = ["low", "medium", "high"]
+    length = item.get("context_length") or item.get("context_window") or caps.get("context_length")
+    return {"id": model_id, "ownedBy": str(item.get("owned_by") or ""),
+            "supportsReasoningEffort": bool(efforts), "defaultReasoningEffort": default,
+            "reasoningEfforts": efforts, "contextLength": length if type(length) is int else None}
+
+
+def discover_models(base_url: str, *, api_key: str = "", timeout: float = 10.0) -> list[dict[str, Any]]:
+    url = _provider_endpoint(validate_base_url(base_url), "/models")
+    request = Request(url, headers={"Accept": "application/json"})
+    if api_key:
+        request.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.load(response)
+    except HTTPError as exc:
+        exc.close()
+        raise RuntimeError(f"Model discovery failed with HTTP {exc.code}") from None
+    except (OSError, HTTPException, ValueError):
+        raise RuntimeError("Cannot read the model catalog from this endpoint") from None
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list) and isinstance(payload, dict):
+        items = payload.get("models")
+    if not isinstance(items, list):
+        raise RuntimeError("Endpoint returned an invalid model catalog")
+    models = []
+    for item in items:
+        if isinstance(item, dict):
+            model_id = item.get("id") or item.get("name") or item.get("model")
+            if isinstance(model_id, str) and model_id.strip():
+                models.append(_normalize_model(item, model_id.strip()))
+    return models
+
+
+_CONFIG_NAME = "studio_llm_config.json"
+
+
+@contextmanager
+def _config_directory(root: Path, *, create: bool):
+    directory = root / "state"
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink():
+        raise ValueError("Symlinked state directory is forbidden")
+    fd = None
+    if os.name == "posix":
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        path = directory / _CONFIG_NAME if fd is None else Path(_CONFIG_NAME)
+        try:
+            mode = os.stat(path, dir_fd=fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(mode):
+                raise ValueError("LLM config must be a regular file")
+        yield path, fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def load_llm_config(workspace_root: Path) -> dict[str, str] | None:
+    try:
+        with _config_directory(workspace_root, create=False) as (path, parent):
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(path, flags, dir_fd=parent), encoding="utf-8") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise ValueError("LLM config must be a regular file")
+                config = json.load(handle)
+    except FileNotFoundError:
+        return None
+    if not isinstance(config, dict) or not all(isinstance(v, str) for v in config.values()):
+        raise ValueError("Invalid saved LLM configuration")
+    return config
+
+
+def save_llm_config(workspace_root: Path, config: dict[str, str]) -> Path:
+    with _config_directory(workspace_root, create=True) as (target, parent):
+        tmp = target.with_name(f".{_CONFIG_NAME}.{secrets.token_hex(12)}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(config, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target, src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+    return workspace_root / "state" / _CONFIG_NAME
+
+
 class OpenAICompatibleClient:
     """Stdlib HTTP client for OpenAI-compatible endpoints (OpenAI, Ollama, LM Studio, OpenRouter)."""
 
@@ -68,37 +209,79 @@ class OpenAICompatibleClient:
         *,
         api_key: str = "",
         default_model: str = "",
+        default_reasoning_effort: str = "",
         timeout: float = 60.0,
     ) -> None:
-        parsed = urlparse(base_url.strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("base_url must use http:// or https:// with a valid host")
-        self.base_url = base_url.strip().rstrip("/")
-        self._api_key = api_key
-        self.default_model = default_model
+        self._lock = threading.Lock()
+        self._api_key = ""
+        self.configure(base_url=base_url, api_key=api_key,
+                       default_model=default_model, default_reasoning_effort=default_reasoning_effort)
         self.timeout = float(timeout)
 
-    def _endpoint(self) -> str:
-        if self.base_url.endswith("/chat/completions"):
-            return self.base_url
-        return f"{self.base_url}/chat/completions"
+    def configure(self, *, base_url: str | None = None, api_key: str | None = None,
+                  clear_api_key: bool = False, default_model: str | None = None,
+                  default_reasoning_effort: str | None = None) -> None:
+        if api_key and (not api_key.isascii() or any(not c.isprintable() for c in api_key)):
+            raise ValueError("Invalid API key")
+        with self._lock:
+            if base_url is not None:
+                self.base_url = validate_base_url(base_url)
+            if clear_api_key:
+                self._api_key = ""
+            elif api_key:
+                self._api_key = api_key
+            if default_model is not None:
+                self.default_model = default_model.strip()
+            if default_reasoning_effort is not None:
+                self.default_reasoning_effort = default_reasoning_effort.strip().lower()
+
+    def private_config(self) -> dict[str, str]:
+        """Coherent settings for provider requests and the private config file."""
+        with self._lock:
+            return {"baseUrl": self.base_url, "apiKey": self._api_key,
+                    "defaultModel": self.default_model, "defaultReasoningEffort": self.default_reasoning_effort}
+
+    def public_config(self, *, health: bool = False) -> dict[str, Any]:
+        config = self.private_config()
+        key = config.pop("apiKey")
+        parsed = urlparse(config["baseUrl"])
+        path = parsed.path
+        if health and path not in {"", "/v1", "/api/v1", "/v1/chat/completions"}:
+            path = ""  # Custom endpoint paths may contain credentials.
+        config["baseUrl"] = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], path=path,
+                                             query="", fragment="", params="").geturl()
+        if key:
+            config = {k: v.replace(key, "[redacted]") for k, v in config.items()}
+        preview = ""
+        if key:
+            preview = "••••"
+            if len(key) > 8:
+                preview = ("sk-" if key.startswith("sk-") else "") + preview + key[-4:]
+        return {**config, "provider": "openai_compatible", "apiKeyPreview": preview, "hasApiKey": bool(key),
+                "configured": bool(config["defaultModel"] and (parsed.hostname != "api.openai.com" or key))}
 
     def _build_request(self, request: LLMRequest, *, stream: bool) -> Request:
-        model = (request.model or self.default_model).strip()
+        config = self.private_config()
+        model = (request.model or config["defaultModel"]).strip()
         if not model:
             raise ValueError("LLM model must be specified")
         payload = {
             "model": model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
-            "temperature": request.temperature,
             "max_tokens": request.max_tokens,
             "stream": stream,
         }
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        effort = (request.reasoning_effort or config["defaultReasoningEffort"]).strip().lower()
+        if effort:
+            payload["reasoning_effort"] = effort
+        else:
+            payload["temperature"] = request.temperature
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        return Request(self._endpoint(), data=data, headers=headers, method="POST")
+        req = Request(_provider_endpoint(config["baseUrl"], "/chat/completions"), data=data, headers=headers, method="POST")
+        if config["apiKey"]:
+            req.add_unredirected_header("Authorization", f"Bearer {config['apiKey']}")
+        return req
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         http_req = self._build_request(request, stream=False)
@@ -116,7 +299,7 @@ class OpenAICompatibleClient:
         content = str(message.get("content") or "")
         return LLMResponse(
             content=content,
-            model=str(raw.get("model") or request.model or self.default_model),
+            model=str(raw.get("model") or json.loads(http_req.data)["model"]),
             usage=dict(raw.get("usage") or {}),
         )
 
