@@ -338,7 +338,7 @@
       document.body.classList.add("studio-ready");
       if (intro.contains(document.activeElement)) {
         const target = restoreFocus?.isConnected && restoreFocus !== document.body
-          ? restoreFocus : document.querySelector("button.brand, #chat-input");
+          ? restoreFocus : document.querySelector("#chat-input, button.brand");
         target?.focus({ preventScroll: true });
       }
       intro.inert = true;
