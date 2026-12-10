@@ -77,7 +77,7 @@ class _IngestLGState(TypedDict, total=False):
     workspace_root: str
     mode: str
     model: str
-    reasoning_effort: str
+    reasoning_effort: str | None
     require_review: bool
     max_retries: int
     source_paths: list[str]
@@ -187,7 +187,7 @@ class WikiIngestGraph:
             mode=str(lg.get("mode") or "wiki"),
             source_paths=list(lg.get("source_paths") or []),
             model=str(lg.get("model") or ""),
-            reasoning_effort=str(lg.get("reasoning_effort") or ""),
+            reasoning_effort=lg.get("reasoning_effort"),
             require_review=bool(lg.get("require_review", False)),
             status=str(lg.get("status") or "pending"),
             current_node=str(lg.get("current_node") or "preflight_and_plan"),
@@ -226,7 +226,9 @@ class WikiIngestGraph:
         except (KeyError, ValueError, FileNotFoundError):
             return ""
 
-    def _draft_single_unit(self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str = "") -> tuple[UnitMapping, str]:
+    def _draft_single_unit(
+        self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str | None = None,
+    ) -> tuple[UnitMapping, str]:
         """Worker function: reads only its own byte range and writes an isolated draft file."""
         unit_text = read_unit_text(self.workspace_root, unit)
         default_target = f"wiki/sources/{_slugify(Path(unit.source_path).stem)}.md"
@@ -494,7 +496,7 @@ class WikiIngestGraph:
                 {
                     "run_id": lg["run_id"],
                     "model": lg.get("model", ""),
-                    "reasoning_effort": lg.get("reasoning_effort", ""),
+                    "reasoning_effort": lg.get("reasoning_effort"),
                     "unit": u,
                 },
             )
@@ -506,7 +508,7 @@ class WikiIngestGraph:
         model = str(payload.get("model") or "")
         unit = SourceUnit.from_dict(payload["unit"])
         try:
-            mapping, _ = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort", ""))
+            mapping, _ = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort"))
             return {"draft_results": [mapping.to_dict()], "draft_errors": []}
         except Exception as exc:
             return {"draft_results": [], "draft_errors": [f"draft_worker_failed: {exc}"]}
@@ -588,7 +590,7 @@ class WikiIngestGraph:
         decision = lg.get("review_decision")
         feedback = str(lg.get("review_feedback") or "")
         model = str(lg.get("model") or "")
-        reasoning_effort = lg.get("reasoning_effort", "")
+        reasoning_effort = lg.get("reasoning_effort")
 
         needs_interrupt = (bool(lg.get("require_review")) or len(conflicts) > 0) and decision is None
         if needs_interrupt:
@@ -801,7 +803,7 @@ class WikiIngestGraph:
         *,
         require_review: bool = False,
         model: str = "",
-        reasoning_effort: str = "",
+        reasoning_effort: str | None = None,
         run_id: str | None = None,
     ) -> Iterator[tuple[GraphEvent, IngestState]]:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"
@@ -846,7 +848,7 @@ class WikiIngestGraph:
         *,
         require_review: bool = False,
         model: str = "",
-        reasoning_effort: str = "",
+        reasoning_effort: str | None = None,
         run_id: str | None = None,
     ) -> IngestState:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"

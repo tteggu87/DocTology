@@ -295,7 +295,7 @@ class WikiChatGraph:
         state: ChatState,
         excerpts: dict[str, ReadReceipt],
         *,
-        reasoning_effort: str = "",
+        reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[GraphEvent]:
         messages = self._build_messages(state, excerpts)
@@ -357,7 +357,7 @@ class WikiChatGraph:
         query: str,
         conversation_id: str,
         model: str = "",
-        reasoning_effort: str = "",
+        reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[tuple[GraphEvent, ChatState]]:
         run_id = f"run_{uuid.uuid4().hex[:12]}"

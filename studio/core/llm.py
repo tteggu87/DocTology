@@ -28,7 +28,7 @@ class LLMRequest:
     model: str = ""
     temperature: float = 0.0
     max_tokens: int = 2048
-    reasoning_effort: str = ""
+    reasoning_effort: str | None = None  # None inherits the client default; "" disables it.
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,7 +272,8 @@ class OpenAICompatibleClient:
             "stream": stream,
         }
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
-        effort = (request.reasoning_effort or config["defaultReasoningEffort"]).strip().lower()
+        effort = config["defaultReasoningEffort"] if request.reasoning_effort is None else request.reasoning_effort
+        effort = effort.strip().lower()
         if effort:
             payload["reasoning_effort"] = effort
         else:

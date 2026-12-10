@@ -205,6 +205,40 @@ class LLMSettingsTest(unittest.TestCase):
         self.assertNotIn("reasoning_effort", self.remote.requests[-1][2])
         self.assertEqual(self.remote.requests[-1][2]["temperature"], 0.4)
 
+    def test_empty_effort_disables_provider_default_through_chat_ingest_and_resume(self):
+        self.studio(OpenAICompatibleClient(self.provider(), default_model="reasoner", default_reasoning_effort="high"))
+        alternate = {"model": "plain", "reasoningEffort": ""}
+        status, events = self.request("chat/stream", {"query": "summary", **alternate})
+        self.assertEqual((status, events[-1]["status"]), (200, "completed"))
+        payload = self.remote.requests[-1][2]
+        self.assertEqual(payload["model"], "plain")
+        self.assertNotIn("reasoning_effort", payload)
+
+        (self.root / "raw").mkdir()
+        (self.root / "wiki").mkdir()
+        (self.root / "raw/note.md").write_text("# Note\nSource.\n", encoding="utf-8")
+        source = {"sourcePaths": ["raw/note.md"], "requireReview": True}
+        for route, start, resume in (("ingest/start", alternate, {}),
+                                     ("ingest/start/stream", {}, alternate)):
+            with self.subTest(route=route):
+                status, state = self.request(route, {**source, **start})
+                if isinstance(state, list):
+                    state = state[-1]
+                self.assertEqual(state["status"], "interrupted")
+                draft = self.remote.requests[-1][2]
+                self.assertEqual(state["reasoning_effort"], start.get("reasoningEffort"))
+                if start:
+                    self.assertEqual(draft["model"], "plain")
+                    self.assertNotIn("reasoning_effort", draft)
+                else:
+                    self.assertEqual(draft["reasoning_effort"], "high")
+                status, state = self.request("ingest/resume", {"runId": state["run_id"], "decision": "approve", **resume})
+                self.assertEqual((status, state["status"], state["reasoning_effort"]), (200, "certified", ""))
+                repair = self.remote.requests[-1][2]
+                self.assertIn("wiki repair worker", repair["messages"][0]["content"])
+                self.assertEqual(repair["model"], "plain")
+                self.assertNotIn("reasoning_effort", repair)
+
     def test_file_permissions_atomic_failure_and_symlinks(self):
         config = {"apiKey": "secret"}
         path = save_llm_config(self.root, config)
