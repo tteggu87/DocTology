@@ -1193,11 +1193,19 @@ function renderIngestState(runState) {
   // Meta grid
   const meta = $("ingest-meta");
   clearElement(meta);
+  const skippedSources = runState.skipped_sources || [];
+  const quarantinedTargets = runState.quarantined_targets || [];
+  const refreshStatusMap = { refreshed: "갱신 완료", skipped: "스킵", error: "오류" };
+  const refreshLabel = refreshStatusMap[runState.retrieval_refresh?.status] || "-";
+  const sourceLabel = skippedSources.length
+    ? `${(runState.source_paths || []).length} (스킵 ${skippedSources.length})`
+    : String((runState.source_paths || []).length);
   const stats = [
-    ["원본 수", String((runState.source_paths || []).length)],
-    ["계획 단위", String((runState.planned_units || []).length)],
-    ["충돌", String((runState.conflicts || []).length)],
-    ["복구 시도", `${runState.repair_attempts || 0}/${runState.max_retries || 0}`],
+    ["모드", runState.autonomous ? "무인 자율" : "표준"],
+    ["원본", sourceLabel],
+    ["자율 수선", `${runState.repair_attempts || 0}/${runState.max_retries || 0}`],
+    ["격리", String(quarantinedTargets.length)],
+    ["검색 인덱스", refreshLabel],
   ];
   for (const [label, value] of stats) {
     const box = document.createElement("div");
@@ -1213,16 +1221,60 @@ function renderIngestState(runState) {
     meta.appendChild(box);
   }
 
-  // Written targets
+  // Written targets + diff tags + audit report chip
   const targetsWrap = $("ingest-targets");
   clearElement(targetsWrap);
+  const diffByTarget = new Map((runState.diff_summary || []).map((d) => [d.targetPath, d]));
   for (const t of runState.written_targets || []) {
     const chip = document.createElement("button");
     chip.type = "button";
     chip.className = "citation-chip";
     chip.textContent = t;
+    const diff = diffByTarget.get(t);
+    if (diff) {
+      const tag = document.createElement("span");
+      tag.className = "diff-tag";
+      tag.textContent = diff.action === "created"
+        ? `신규 +${diff.addedLines || 0}`
+        : `수정 +${diff.addedLines || 0}/-${diff.removedLines || 0}`;
+      chip.appendChild(tag);
+    }
     chip.addEventListener("click", () => openDocument(t));
     targetsWrap.appendChild(chip);
+  }
+  const reportPath = (runState.meta_updates || []).find((p) => p.includes("ingest_reports/"));
+  if (reportPath) {
+    const reportChip = document.createElement("button");
+    reportChip.type = "button";
+    reportChip.className = "citation-chip report-chip";
+    reportChip.textContent = "사후 감사 리포트";
+    reportChip.addEventListener("click", () => openDocument(reportPath));
+    targetsWrap.appendChild(reportChip);
+  }
+
+  // Skipped incremental sources
+  const skippedWrap = $("ingest-skipped");
+  if (skippedSources.length) {
+    skippedWrap.classList.remove("hidden");
+    skippedWrap.textContent = `증분 스킵 (${skippedSources.length}건): ${skippedSources.join(", ")}`;
+  } else {
+    skippedWrap.classList.add("hidden");
+    skippedWrap.textContent = "";
+  }
+
+  // Quarantined targets
+  const quarantineList = $("ingest-quarantine");
+  clearElement(quarantineList);
+  if (quarantinedTargets.length) {
+    quarantineList.classList.remove("hidden");
+    for (const q of quarantinedTargets) {
+      const li = document.createElement("li");
+      const reason = (q.errors || []).join(" · ") || "게이트 미통과";
+      li.textContent = `격리됨(원복): ${q.targetPath} — ${reason}`;
+      quarantineList.appendChild(li);
+    }
+  } else {
+    quarantineList.classList.add("hidden");
   }
 
   // Coverage receipts table
@@ -1332,8 +1384,9 @@ async function loadDrafts(run) {
 
 const ingestStages = {
   preflight_and_plan: "원문 확인", plan_units: "단위 계획", draft_units: "초안 작성",
-  reconcile_conflicts: "충돌 확인", review_gate: "검토 준비", single_writer_apply: "위키 반영",
-  run_loop_gates: "검증", repair_node: "수정", seal_and_certify: "인증"
+  reconcile_conflicts: "충돌 병합", review_gate: "검토 게이트", single_writer_apply: "위키 반영",
+  run_loop_gates: "품질 게이트 검증", repair_node: "자율 수선", seal_and_certify: "인증 및 메타 동기화",
+  refresh_retrieval: "검색 인덱스 갱신"
 };
 
 async function ingestWithProgress(payload, strip) {
@@ -1360,6 +1413,8 @@ async function ingestWithProgress(payload, strip) {
       strip.textContent = (ingestStages[event.node] || event.node) + (eventType === "node_end" ? " 완료" : " 진행 중…");
     } else if (eventType === "unit_drafted") {
       strip.textContent = `초안 ${++drafted}개 작성 · ${event.targetPath || event.unitId || ""}`;
+    } else if (eventType === "quarantined") {
+      strip.textContent = `복구 불가 타깃 ${(event.targets || []).length}건 격리 후 정상 타깃 계속 진행…`;
     } else if (eventType === "interrupted" || eventType === "interrupt") {
       strip.textContent = "초안 검토 대기 중";
     } else if (eventType === "error") {
@@ -1387,6 +1442,8 @@ async function startIngest() {
   try {
     const run = await ingestWithProgress({
       sourcePaths: checked,
+      autonomous: $("autonomous-ingest-checkbox").checked,
+      incremental: $("incremental-ingest-checkbox").checked,
       requireReview: $("require-review-checkbox").checked,
       model: $("model-input").value.trim(),
       reasoningEffort: state.reasoningEffort,

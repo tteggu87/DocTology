@@ -139,8 +139,16 @@
                 <button id="upload-raw-btn" class="btn-sm" type="button" disabled>자료 업로드</button>
                 <input id="raw-file-upload" type="file" accept=".md,.markdown" class="hidden">
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
-                <label class="checkbox-label">
-                  <input id="require-review-checkbox" type="checkbox" checked />
+                <label class="checkbox-label" title="충돌 자동 병합 및 복구 불가 타깃 부분 격리로 무인 완주">
+                  <input id="autonomous-ingest-checkbox" type="checkbox" checked />
+                  무인 자율
+                </label>
+                <label class="checkbox-label" title="이미 인증된 미변경 원문은 LLM 호출 없이 건너뛰기">
+                  <input id="incremental-ingest-checkbox" type="checkbox" checked />
+                  증분 스킵
+                </label>
+                <label class="checkbox-label" title="위키 반영 전 초안을 수동 검토 후 승인">
+                  <input id="require-review-checkbox" type="checkbox" />
                   반영 전 검토
                 </label>
               </div>
@@ -185,6 +193,8 @@
             </div>
             <div id="ingest-meta" class="meta-grid"></div>
             <div id="ingest-targets" class="target-chips"></div>
+            <div id="ingest-skipped" class="ingest-note hidden"></div>
+            <ul id="ingest-quarantine" class="quarantine-list hidden"></ul>
             <div id="ingest-receipts" class="receipt-table-wrap"></div>
             <ul id="ingest-errors" class="error-list hidden"></ul>
           </div>
