@@ -1,0 +1,355 @@
+"""Pure-Python verification gates and llm-wiki-loop skill binding for Studio v2."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+try:
+    import fcntl as _fcntl
+except ModuleNotFoundError:  # Windows
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ModuleNotFoundError:  # POSIX
+    _msvcrt = None
+
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_H1_RE = re.compile(r"^#\s+\S+", re.MULTILINE)
+
+
+@dataclass(frozen=True, slots=True)
+class GateResult:
+    passed: bool
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    checks: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+            "checks": dict(self.checks),
+        }
+
+
+class LoopSkillBinding:
+    """One-way adapter binding to the bundled .agents/skills/llm-wiki-loop skill."""
+
+    def __init__(self, repo_root: Path | None = None) -> None:
+        self.repo_root = (
+            Path(repo_root).resolve()
+            if repo_root is not None
+            else Path(__file__).resolve().parent.parent.parent
+        )
+        self.skill_root = self.repo_root / ".agents" / "skills" / "llm-wiki-loop"
+        self.entrypoint = self.skill_root / "scripts" / "wiki_loop.py"
+        self._loop: Any = None
+        self._workflow: Any = None
+        self._batch: Any = None
+
+    @property
+    def available(self) -> bool:
+        return self.entrypoint.is_file()
+
+    def _ensure_loaded(self) -> None:
+        if self._loop is not None:
+            return
+        if not self.entrypoint.is_file():
+            raise RuntimeError(f"Bundled llm-wiki-loop entrypoint not found: {self.entrypoint}")
+        spec = importlib.util.spec_from_file_location("studio_v2_loop_backend", self.entrypoint)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load llm-wiki-loop module from {self.entrypoint}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self._loop = module
+        self._workflow = module.workflow
+        self._batch = module.load_sibling("wiki_batch")
+
+    @property
+    def workflow(self) -> Any:
+        self._ensure_loaded()
+        return self._workflow
+
+    @property
+    def batch(self) -> Any:
+        self._ensure_loaded()
+        return self._batch
+
+
+_DEFAULT_BINDING = LoopSkillBinding()
+
+
+def file_digest(path: Path) -> str:
+    """Compute canonical sha256:<hex> digest, delegating to llm-wiki-loop when available."""
+    if _DEFAULT_BINDING.available:
+        return str(_DEFAULT_BINDING.workflow.file_digest(path))
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def canonical_digest(payload: Any) -> str:
+    if _DEFAULT_BINDING.available:
+        return str(_DEFAULT_BINDING.workflow.canonical_digest(payload))
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _check_no_symlinks_under(root: Path, rel_parts: tuple[str, ...]) -> Path:
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Symlinked path component is forbidden: {cur}")
+    return cur
+
+
+def validate_source_path(workspace_root: Path, rel_path: str) -> tuple[Path, str]:
+    root = Path(workspace_root).resolve()
+    raw = Path(rel_path)
+    candidate = raw if raw.is_absolute() else (root / raw)
+    try:
+        rel_parts = candidate.relative_to(root).parts
+    except ValueError:
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"Source path escapes workspace root: {rel_path}")
+        rel_parts = resolved.relative_to(root).parts
+    checked = _check_no_symlinks_under(root, rel_parts)
+    resolved = checked.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"Source path escapes workspace root: {rel_path}")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Source file not found: {rel_path}")
+    return resolved, resolved.relative_to(root).as_posix()
+
+
+def validate_wiki_target_path(workspace_root: Path, rel_path: str) -> tuple[Path, str]:
+    """Validate that a target wiki path stays inside wiki/, has no symlinks, and ends with .md."""
+    root = Path(workspace_root).resolve()
+    normalized = str(rel_path).replace("\\", "/").lstrip("/")
+    if not normalized.startswith("wiki/") or not normalized.endswith(".md"):
+        raise ValueError(f"Wiki target path must be under wiki/ and end with .md: {rel_path!r}")
+    parts = Path(normalized).parts
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Unsafe path traversal in wiki target: {rel_path!r}")
+    checked = _check_no_symlinks_under(root, parts)
+    resolved_parent = checked.parent.resolve()
+    wiki_root = (root / "wiki").resolve()
+    if not (resolved_parent == wiki_root or resolved_parent.is_relative_to(wiki_root)):
+        raise ValueError(f"Wiki target escapes wiki/ directory: {rel_path!r}")
+    return checked, "/".join(parts)
+
+
+class WriterLock:
+    """Short-lived exclusive writer lock held ONLY during apply -> gate -> seal."""
+
+    def __init__(self, workspace_root: Path) -> None:
+        self.workspace_root = Path(workspace_root).resolve()
+        self.lock_dir = self.workspace_root / "state" / "studio_ingest"
+        self.lock_path = self.lock_dir / ".writer.lock"
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        state_dir = self.workspace_root / "state"
+        for check in (state_dir, self.lock_dir, self.lock_path):
+            if check.is_symlink():
+                raise ValueError(f"Writer lock path must not be a symlink: {check}")
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        fd = os.open(str(self.lock_path), flags, 0o600)
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+            elif _msvcrt is not None:
+                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            elif _msvcrt is not None:
+                _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> "WriterLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+def verify_ingest_gates(
+    workspace_root: Path,
+    *,
+    source_hashes: dict[str, str],
+    planned_units: list[dict[str, Any]],
+    unit_mappings: list[dict[str, Any]],
+    written_targets: list[str],
+) -> tuple[GateResult, list[dict[str, Any]], str]:
+    """Deterministic pure-Python verification of source freshness, unit coverage, and wiki structure."""
+    root = Path(workspace_root).resolve()
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # 1. Source freshness check (fail closed on mid-run raw mutations)
+    for src_rel, expected_hash in sorted(source_hashes.items()):
+        try:
+            src_abs, _ = validate_source_path(root, src_rel)
+            live_hash = file_digest(src_abs)
+            if live_hash != expected_hash:
+                errors.append(
+                    f"stale_source: {src_rel} changed during run (expected {expected_hash}, got {live_hash})"
+                )
+        except (OSError, ValueError) as exc:
+            errors.append(f"source_unavailable: {src_rel} ({exc})")
+
+    # 2. Exact unit-set coverage accounting
+    planned_by_id: dict[str, dict[str, Any]] = {}
+    for unit in planned_units:
+        uid = str(unit.get("unitId") or "")
+        if not uid:
+            errors.append("invalid_planned_unit: missing unitId")
+            continue
+        planned_by_id[uid] = unit
+
+    seen_ids: set[str] = set()
+    mappings_by_source: dict[str, list[dict[str, Any]]] = {s: [] for s in source_hashes}
+    projected_targets: set[str] = set()
+
+    for mapping in unit_mappings:
+        uid = str(mapping.get("unitId") or "")
+        if uid not in planned_by_id:
+            errors.append(f"unknown_unit_mapping: {uid!r}")
+            continue
+        if uid in seen_ids:
+            errors.append(f"duplicate_unit_mapping: {uid}")
+            continue
+        seen_ids.add(uid)
+
+        status = str(mapping.get("status") or "")
+        src_rel = str(planned_by_id[uid]["sourcePath"])
+        mappings_by_source.setdefault(src_rel, []).append(mapping)
+
+        if status == "projected":
+            target = str(mapping.get("targetPath") or "")
+            try:
+                target_abs, norm_target = validate_wiki_target_path(root, target)
+                if not target_abs.is_file():
+                    errors.append(f"missing_projected_target: {norm_target} (unit {uid})")
+                else:
+                    projected_targets.add(norm_target)
+            except ValueError as exc:
+                errors.append(f"invalid_projected_target: {uid} ({exc})")
+        elif status == "omitted":
+            reason = str(mapping.get("reason") or "").strip()
+            if not reason:
+                errors.append(f"missing_omit_reason: unit {uid} omitted without reason")
+        else:
+            errors.append(f"invalid_unit_status: unit {uid} has status {status!r} (deferred is not certifiable)")
+
+    missing_units = sorted(set(planned_by_id.keys()) - seen_ids)
+    if missing_units:
+        errors.append(f"unmapped_units: {len(missing_units)} units missing ({', '.join(missing_units[:5])})")
+
+    # 3. Structural & relative Markdown link validation for all written/projected targets
+    targets_to_check = sorted(set(written_targets) | projected_targets)
+    checked_targets: dict[str, str] = {}
+    for target_rel in targets_to_check:
+        try:
+            target_abs, norm_target = validate_wiki_target_path(root, target_rel)
+        except ValueError as exc:
+            errors.append(f"invalid_target_path: {target_rel} ({exc})")
+            continue
+        if not target_abs.is_file():
+            errors.append(f"missing_target_file: {norm_target}")
+            continue
+        try:
+            text = target_abs.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"invalid_utf8: {norm_target}")
+            continue
+        if not text.strip():
+            errors.append(f"empty_wiki_page: {norm_target}")
+            continue
+        if not _H1_RE.search(text):
+            errors.append(f"missing_h1_heading: {norm_target}")
+        checked_targets[norm_target] = file_digest(target_abs)
+
+        # Check relative .md links inside wiki/
+        for match in _MD_LINK_RE.finditer(text):
+            raw_link = match.group(1)
+            if raw_link.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            link_path = raw_link.split("#", 1)[0]
+            if not link_path or not link_path.endswith(".md"):
+                continue
+            resolved_link = (target_abs.parent / link_path).resolve()
+            wiki_root = (root / "wiki").resolve()
+            if not resolved_link.is_relative_to(wiki_root) or not resolved_link.is_file():
+                errors.append(f"broken_markdown_link: {norm_target} -> {raw_link}")
+
+    # 4. Build per-source coverage receipts & corpus fingerprint
+    receipts: list[dict[str, Any]] = []
+    for src_rel, src_hash in sorted(source_hashes.items()):
+        src_planned = [u for u in planned_units if u.get("sourcePath") == src_rel]
+        src_maps = mappings_by_source.get(src_rel, [])
+        projected_count = sum(1 for m in src_maps if m.get("status") == "projected")
+        omitted_count = sum(1 for m in src_maps if m.get("status") == "omitted")
+        deferred_count = len(src_planned) - projected_count - omitted_count
+        if deferred_count != 0:
+            errors.append(f"unbalanced_coverage: {src_rel} deferred={deferred_count}")
+        receipts.append(
+            {
+                "rawPath": src_rel,
+                "rawSha256": src_hash,
+                "coverageMode": "full",
+                "totalUnits": len(src_planned),
+                "projectedUnits": projected_count,
+                "omittedUnits": omitted_count,
+                "deferredUnits": deferred_count,
+                "unitIds": [u["unitId"] for u in src_planned],
+            }
+        )
+
+    corpus_fingerprint = canonical_digest(
+        {
+            "sources": source_hashes,
+            "targets": checked_targets,
+            "receipts": receipts,
+        }
+    )
+
+    result = GateResult(
+        passed=(len(errors) == 0),
+        errors=errors,
+        warnings=warnings,
+        checks={
+            "sourceCount": len(source_hashes),
+            "plannedUnitCount": len(planned_by_id),
+            "mappedUnitCount": len(seen_ids),
+            "checkedTargetCount": len(checked_targets),
+            "loopSkillBound": _DEFAULT_BINDING.available,
+        },
+    )
+    return result, receipts, corpus_fingerprint

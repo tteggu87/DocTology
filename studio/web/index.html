@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DocTology Studio v2</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">DocTology Studio</span>
+      <span class="badge badge-version">v2</span>
+      <span id="mode-badge" class="badge badge-mode">WIKI</span>
+      <span id="workspace-root" class="workspace-path" title="">로딩 중...</span>
+    </div>
+    <div class="topbar-right">
+      <label class="model-label" for="model-input">모델</label>
+      <input id="model-input" class="model-input" type="text" placeholder="기본 모델" autocomplete="off" />
+      <span id="retrieval-badge" class="badge" title="검색 인덱스 상태">검색 확인 중</span>
+      <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
+      <span id="health-pill" class="health-pill">연결 확인 중</span>
+    </div>
+  </header>
+
+  <main class="workbench">
+    <!-- Left Panel: Explorer, Conversations, Ingest Runs -->
+    <aside class="panel panel-left">
+      <section class="sidebar-section">
+        <div class="section-header">
+          <h2>워크스페이스 문서</h2>
+          <button id="refresh-files-btn" class="btn-icon" type="button" title="새로고침">↻</button>
+        </div>
+        <input id="file-filter" class="search-input" type="search" placeholder="경로 필터..." autocomplete="off" />
+        <ul id="file-list" class="item-list"></ul>
+      </section>
+
+      <section class="sidebar-section">
+        <div class="section-header">
+          <h2>대화 목록</h2>
+          <div class="header-actions">
+            <button id="promote-chat-btn" class="btn-sm hidden" type="button" title="현재 대화를 raw/ 원문으로 저장">원문 저장</button>
+            <button id="new-chat-btn" class="btn-sm" type="button">+ 새 대화</button>
+          </div>
+        </div>
+        <ul id="conversation-list" class="item-list"></ul>
+      </section>
+
+      <section id="runs-section" class="sidebar-section">
+        <div class="section-header">
+          <h2>인제스트 실행</h2>
+          <button id="refresh-runs-btn" class="btn-icon" type="button" title="새로고침">↻</button>
+        </div>
+        <ul id="run-list" class="item-list"></ul>
+      </section>
+    </aside>
+
+    <!-- Center Panel: Chat & Ingest -->
+    <section class="panel panel-center">
+      <nav class="tab-bar" role="tablist">
+        <button id="tab-chat" class="tab-btn active" type="button" role="tab" aria-selected="true">위키 Q&amp;A</button>
+        <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">위키 인제스트</button>
+      </nav>
+
+      <!-- Wiki Q&A View -->
+      <div id="view-chat" class="tab-view active">
+        <div id="chat-messages" class="chat-messages">
+          <div class="empty-state">
+            <h3>위키 기반 질문하기</h3>
+            <p>질문을 입력하면 로컬 위키와 문서를 검색·읽기 검증한 뒤 근거 인용과 함께 답변합니다.</p>
+          </div>
+        </div>
+
+        <div id="stream-status" class="stream-status hidden">
+          <div id="node-pills" class="node-pills"></div>
+        </div>
+
+        <form id="chat-form" class="chat-composer">
+          <textarea id="chat-input" rows="2" placeholder="위키에 대해 질문하세요... (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+          <div class="composer-actions">
+            <button id="stop-chat-btn" class="btn-secondary hidden" type="button">중지</button>
+            <button id="send-chat-btn" class="btn-primary" type="submit">전송</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Wiki Ingest View -->
+      <div id="view-ingest" class="tab-view">
+        <div class="ingest-layout">
+          <div class="card">
+            <div class="card-header">
+              <h3>원문 작업 보드</h3>
+              <div class="board-controls">
+                <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
+                <label class="checkbox-label">
+                  <input id="require-review-checkbox" type="checkbox" checked />
+                  반영 전 검토(interrupt)
+                </label>
+              </div>
+            </div>
+            <div class="board-progress-wrap">
+              <div class="board-progress-head">
+                <span id="board-progress-label" class="doc-meta">인증 진행률 0%</span>
+                <div class="filter-pills" role="group" aria-label="원문 필터">
+                  <button class="filter-btn active" data-filter="all" type="button">전체</button>
+                  <button class="filter-btn" data-filter="attention" type="button">확인 필요만</button>
+                  <button class="filter-btn" data-filter="certified" type="button">완료</button>
+                </div>
+              </div>
+              <div class="progress-track">
+                <div id="board-progress-fill" class="progress-fill"></div>
+              </div>
+            </div>
+            <div id="raw-source-list" class="source-checklist"></div>
+            <div class="card-actions">
+              <button id="start-ingest-btn" class="btn-primary" type="button">선택 원문 인제스트</button>
+            </div>
+          </div>
+
+          <div id="review-card" class="card card-warning hidden">
+            <div class="card-header">
+              <h3>사람 검토 필요 (Interrupt)</h3>
+              <span id="review-reason-badge" class="badge badge-warn">review_required</span>
+            </div>
+            <div id="review-summary" class="review-summary"></div>
+            <div id="review-conflicts" class="conflict-list"></div>
+            <textarea id="review-feedback" rows="2" placeholder="검토 의견 (선택 사항)"></textarea>
+            <div class="card-actions">
+              <button id="reject-ingest-btn" class="btn-danger" type="button">거절 (위키 미반영)</button>
+              <button id="approve-ingest-btn" class="btn-success" type="button">승인 및 위키 반영</button>
+            </div>
+          </div>
+
+          <div id="ingest-result-card" class="card hidden">
+            <div class="card-header">
+              <h3 id="ingest-run-title">실행 상태</h3>
+              <span id="ingest-status-badge" class="badge">pending</span>
+            </div>
+            <div id="ingest-meta" class="meta-grid"></div>
+            <div id="ingest-targets" class="target-chips"></div>
+            <div id="ingest-receipts" class="receipt-table-wrap"></div>
+            <ul id="ingest-errors" class="error-list hidden"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Panel: Document & Knowledge Graph Inspector -->
+    <aside class="panel panel-right">
+      <div class="inspector-tabs">
+        <button id="inspector-tab-doc" class="tab-btn active" type="button">문서 뷰어</button>
+        <button id="inspector-tab-graph" class="tab-btn" type="button">지식 그래프</button>
+        <button id="inspector-tab-lint" class="tab-btn" type="button">건강 점검</button>
+        <span id="doc-sha" class="mono-badge hidden"></span>
+      </div>
+
+      <div id="inspector-doc-view" class="inspector-view active">
+        <div id="doc-meta" class="doc-meta">왼쪽 문서나 답변의 인용 칩을 클릭하면 원문과 해시를 확인합니다.</div>
+        <pre id="doc-viewer" class="doc-viewer"></pre>
+      </div>
+
+      <div id="inspector-graph-view" class="inspector-view">
+        <div class="graph-toolbar">
+          <span id="graph-meta" class="doc-meta">그래프 로딩 중...</span>
+          <div class="graph-controls">
+            <button id="graph-focus-toggle" class="btn-sm" type="button">인용 포커스</button>
+            <button id="refresh-graph-btn" class="btn-icon" type="button" title="새로고침">↻</button>
+          </div>
+        </div>
+        <div id="graph-canvas" class="graph-canvas"></div>
+      </div>
+
+      <div id="inspector-lint-view" class="inspector-view">
+        <div class="graph-toolbar">
+          <span id="lint-summary-badge" class="badge">미점검</span>
+          <button id="run-lint-btn" class="btn-sm" type="button">지금 점검</button>
+        </div>
+        <div id="lint-meta" class="doc-meta">위키 링크·색인·고아 문서·원문 변경 상태를 점검합니다.</div>
+        <ul id="lint-issue-list" class="lint-issue-list"></ul>
+      </div>
+
+      <div id="receipts-panel" class="receipts-panel hidden">
+        <h3>검증된 인용 영수증</h3>
+        <ul id="receipt-list" class="item-list"></ul>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

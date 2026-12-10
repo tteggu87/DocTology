@@ -7,11 +7,15 @@ updated: 2026-12-04
 
 # Maintenance log
 
+- 2026-12-04: Reviewed large-source coverage, resumability, Studio limits and vector search cost. The [readiness review](../../docs/reviews/2026-12-04-large-markdown-corpus.md) records synthetic CLI measurements and the proposed pilot.
+
 - 2026-12-04: Excluded blank chunks from semantic ranking, tied ONNX inference to verified model files, corrected left-padded CLS pooling, and preserved Markdown across SQLite mode switches. See the [ONNX follow-up review and patch verification](../../docs/reviews/2026-12-04-onnx-remediation-followup.md).
 
 - 2026-12-04: Bound wiki vector reuse to the padding policy and all referenced model weights. Verified incremental and fresh results against independent vectors, corrected search limits, and synchronized SQLite configuration transitions. See the [remediation verification](../../docs/evidence/2026-12-04-onnx-review-remediation.md).
 
 - 2026-12-04: Added optional saved ONNX settings and automatic wiki search to generated vaults. Reduced the bootstrap to its active wiki-only profile and split detailed Repo Docs instructions into references. See the [implementation and verification](../../docs/evidence/2026-12-04-skills-onnx-hardening.md).
+
+- 2026-11-28: Saved [DRAM hybrid bonding research](../sources/2026-11-28-dram-hybrid-bonding.md) as a non-canonical external source note at the user's request. Prior chat references and uncertainty retained; no independent source re-verification or corpus certification. Reading route: AGENTS → docs portal → current state → wiki index/log → source note. No runtime, skill, or intelligence changes.
 
 - 2026-09-26: Clarified nearby evidence links and claim scope in the three skills, the generated wiki AGENTS guidance, and the Repo Docs AGENTS template. Existing semantic review owns meaning checks; no runtime gate, schema, or mandatory page section was added.
 
