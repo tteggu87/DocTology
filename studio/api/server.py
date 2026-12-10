@@ -1,21 +1,26 @@
 """Localhost HTTP + SSE transport for DocTology Studio v2."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import datetime as dt
+import difflib
+import hashlib
+from itertools import count, islice
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
 from studio.core.checkpoint import create_checkpointer
-from studio.core.gates import file_digest
-from studio.core.llm import LLMClient
+from studio.core.gates import file_digest, validate_source_path
+from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.core.store import StudioStore
@@ -23,6 +28,7 @@ from studio.graphs.chat_graph import WikiChatGraph
 from studio.graphs.ingest_graph import WikiIngestGraph
 from studio.graphs.lint_graph import WikiLintGraph
 from studio.graphs.registry import GraphRegistry
+from studio.graphs.state import GraphEvent, IngestState
 
 _WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 _STATIC_ASSETS: dict[str, tuple[str, str]] = {
@@ -42,6 +48,210 @@ _STRICT_CSP = (
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9가-힣_-]+")
+_RESERVED_FILENAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                       *(f"LPT{i}" for i in range(1, 10))}
+
+
+def _llm_health(client: LLMClient) -> dict[str, Any]:
+    provider, model, base_url, configured = "unconfigured", "", "", False
+    if isinstance(client, OpenAICompatibleClient):
+        provider, model = "openai-compatible", client.default_model
+        parsed = urlparse(client.base_url)
+        # Credentials can appear in userinfo, query parameters and custom endpoint paths.
+        authority = parsed.netloc.rsplit("@", 1)[-1]
+        path = parsed.path if parsed.path in {"", "/v1", "/api/v1", "/v1/chat/completions"} else ""
+        base_url = f"{parsed.scheme}://{authority}{path}"
+        configured = bool(model.strip() and (parsed.hostname != "api.openai.com" or client._api_key.strip()))
+        if client._api_key:
+            model = model.replace(client._api_key, "[redacted]")
+            base_url = base_url.replace(client._api_key, "[redacted]")
+    elif isinstance(client, CallableLLMClient):
+        provider, model, configured = "callable", client._model, callable(client._handler)
+    return {"provider": provider, "defaultModel": model, "baseUrl": base_url, "configured": configured}
+
+
+def _document_relations(app: "StudioServerApp", path: str) -> dict[str, list[dict[str, str]]]:
+    graph = app.retrieval.build_knowledge_graph()
+    titles = {node["id"]: node["title"] for node in graph["nodes"]}
+    outgoing, incoming, raw = set(), set(), set()
+    for edge in graph["edges"]:
+        if edge["source"] == path:
+            outgoing.add(edge["target"])
+        if edge["target"] == path:
+            incoming.add(edge["source"])
+    raw.update(p for p in outgoing | incoming if p.startswith("raw/"))
+    raw.update(app.store.ingest_sources_for_target(path))
+    return {
+        key: [{"path": p, "title": titles.get(p) or Path(p).stem} for p in sorted(paths)[:24]]
+        for key, paths in (("outgoing", outgoing), ("incoming", incoming), ("rawSources", raw))
+    }
+
+
+def _relative_path(value: str) -> Path:
+    if (
+        not isinstance(value, str)
+        or any(c in value for c in ("\\", ":", "\x00"))
+        or any(p in {"", ".", ".."} for p in value.split("/"))
+    ):
+        raise ValueError("Unsafe relative path")
+    return Path(value)
+
+
+@contextmanager
+def _open_directory(root: Path, relative: Path, *, create: bool = False):
+    """Pin each directory component on systems with openat; reject linked directories."""
+    with ExitStack() as stack:
+        directory = root
+        fd = None
+        flags = 0
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+            fd = os.open(directory, flags)
+            stack.callback(os.close, fd)
+        for part in relative.parts:
+            directory = directory / part
+            name = directory if fd is None else part
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            if fd is not None:
+                fd = os.open(name, flags, dir_fd=fd)
+                stack.callback(os.close, fd)
+            elif directory.is_symlink() or directory.resolve() != directory:
+                raise ValueError("Symlinked directory is forbidden")
+        yield fd
+
+
+def _preview_content(root: Path, relative: Path) -> str:
+    with _open_directory(root, relative.parent) as parent:
+        path = root / relative
+        if parent is None and (path.is_symlink() or path.resolve() != path):
+            raise ValueError("Symlinked preview path")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path if parent is None else relative.name, flags, dir_fd=parent)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Preview requires a regular file")
+            return handle.read(24_000)
+
+
+def _draft_candidates(root: Path, run_dir: Path, state: dict[str, Any]):
+    manifest = state.get("draft_manifest") or {}
+    if isinstance(manifest, dict) and manifest:
+        yield from manifest.items()
+        return
+    # Merged filenames are hashes. Recover their actual target from unit mappings.
+    known = {}
+    for mapping in state.get("unit_mappings", []):
+        target = mapping.get("targetPath")
+        if target:
+            digest = hashlib.sha256(target.encode("utf-8")).hexdigest()[:12]
+            known[f"merged/{digest}.md"] = target
+            known[str(mapping.get("draftPath", ""))] = target
+    for directory, dirs, names in os.walk(run_dir):
+        dirs.sort(key=lambda d: (d != "merged", d))
+        for name in sorted(names):
+            path = Path(directory) / name
+            if path.suffix.lower() not in {".md", ".markdown"}:
+                continue
+            relative = path.relative_to(run_dir).as_posix()
+            draft = path.relative_to(root).as_posix()
+            target = known.get(relative) or known.get(draft)
+            if not target:
+                # Mirrored target layouts can also be previewed without a manifest.
+                target = relative.removeprefix("drafts/").removeprefix("merged/")
+                if re.fullmatch(r"(?:u\d+_[0-9a-f]+|[0-9a-f]{12})\.md", target):
+                    continue
+            yield target, draft
+
+
+def _draft_previews(root: Path, run: dict[str, Any]) -> list[dict[str, Any]]:
+    run_id = _relative_path(run["id"])
+    if len(run_id.parts) != 1:
+        raise ValueError("Invalid run id")
+    run_dir = root / "state" / "studio_ingest" / run_id
+    if run_dir.resolve() != run_dir:
+        return []
+    drafts = []
+    seen = set()
+    for target, draft in _draft_candidates(root, run_dir, run["state"]):
+        try:
+            live = _relative_path(target)
+            if target in seen:
+                continue
+            staged = Path(draft)
+            if staged.is_absolute() or staged.parts[:1] == ("state",):
+                staged = (root / staged).relative_to(run_dir)
+            staged = _relative_path(staged.as_posix())
+            proposed = _preview_content(root, run_dir.relative_to(root) / staged)
+            try:
+                current = _preview_content(root, live)
+                exists = True
+            except FileNotFoundError:
+                current, exists = "", False
+        except (OSError, TypeError, ValueError):
+            continue
+        diff = difflib.unified_diff(
+            current.splitlines(), proposed.splitlines(), fromfile=f"current/{target}",
+            tofile=f"draft/{target}", lineterm="", n=3,
+        )
+        drafts.append({
+            "targetPath": target,
+            "exists": exists,
+            "currentContent": current,
+            "draftContent": proposed,
+            "diffLines": list(islice(diff, 400)),
+        })
+        seen.add(target)
+        if len(drafts) == 40:
+            break
+    return drafts
+
+
+def _upload_markdown(root: Path, body: dict[str, Any]) -> dict[str, Any]:
+    name = body.get("name")
+    if not isinstance(name, str):
+        raise ValueError("Markdown filename required")
+    name = name.strip()
+    filename = _relative_path(name)
+    if (
+        len(filename.parts) != 1
+        or filename.suffix.lower() not in {".md", ".markdown"}
+        or name.startswith(".")
+        or re.search(r'[<>"|?*\x00-\x1f\x7f]', name)
+        or name.split(".")[0].rstrip().upper() in _RESERVED_FILENAMES
+    ):
+        raise ValueError("Invalid Markdown filename")
+    content = body.get("content")
+    if not isinstance(content, str):
+        raise ValueError("Markdown content must be a string")
+    data = content.encode("utf-8")
+    if len(data) > 2_000_000:
+        raise ValueError("Markdown content exceeds 2,000,000 bytes")
+    inbox = Path("raw/inbox")
+    with _open_directory(root, inbox, create=True) as parent:
+        base = root / inbox if parent is None else Path()
+        temp = base / f".{uuid.uuid4().hex}.tmp"
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            for number in count(1):
+                candidate = name if number == 1 else f"{filename.stem}-{number}{filename.suffix}"
+                try:
+                    os.link(temp, base / candidate, src_dir_fd=parent, dst_dir_fd=parent)
+                except FileExistsError:
+                    continue
+                break
+        finally:
+            os.unlink(temp, dir_fd=parent)
+    return {
+        "path": (inbox / candidate).as_posix(),
+        "size": len(data),
+        "sha256": "sha256:" + hashlib.sha256(data).hexdigest(),
+    }
 
 
 def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
@@ -234,6 +444,15 @@ def _list_workspace_files(workspace_root: Path, *, mode: str, limit: int = 500) 
     return files
 
 
+class _StreamingIngestGraph(WikiIngestGraph):
+    def _node_draft_unit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        update = super()._node_draft_unit(payload)
+        for mapping in update["draft_results"]:
+            if mapping["status"] == "projected":
+                self._emit(GraphEvent("unit_drafted", {"runId": payload["run_id"], **mapping}))
+        return update
+
+
 class StudioServerApp:
     """In-process application container for Studio v2 HTTP/SSE endpoints."""
 
@@ -261,14 +480,7 @@ class StudioServerApp:
         self.token = token or secrets.token_urlsafe(24)
         self.registry = GraphRegistry.default(
             lambda: WikiChatGraph(self.retrieval, self.llm, skills=self.skills),
-            ingest_factory=lambda: WikiIngestGraph(
-                self.workspace_root,
-                self.llm,
-                self.store,
-                mode=self.mode,
-                skills=self.skills,
-                checkpointer=self.checkpointer,
-            ),
+            ingest_factory=self.create_ingest_graph,
             lint_factory=lambda: WikiLintGraph(
                 self.workspace_root,
                 self.store,
@@ -277,6 +489,11 @@ class StudioServerApp:
         )
         self._conv_locks: dict[str, threading.Lock] = {}
         self._conv_locks_guard = threading.Lock()
+
+    def create_ingest_graph(self, *, stream_units: bool = False) -> WikiIngestGraph:
+        graph_type = _StreamingIngestGraph if stream_units else WikiIngestGraph
+        return graph_type(self.workspace_root, self.llm, self.store, mode=self.mode, skills=self.skills,
+                          checkpointer=self.checkpointer)
 
     def conversation_lock(self, conversation_id: str) -> threading.Lock:
         with self._conv_locks_guard:
@@ -373,6 +590,7 @@ def _make_handler(app: StudioServerApp):
                         "mode": app.mode,
                         "workspaceRoot": str(app.workspace_root),
                         "tokenRequired": True,
+                        "llm": _llm_health(app.llm),
                     }
                 )
             if route == "/api/v2/session":
@@ -405,6 +623,7 @@ def _make_handler(app: StudioServerApp):
                         "totalChars": receipt.total_chars,
                         "truncated": receipt.truncated,
                         "content": receipt.excerpt,
+                        "relations": _document_relations(app, receipt.path),
                     }
                 )
             if route == "/api/v2/conversations":
@@ -427,6 +646,16 @@ def _make_handler(app: StudioServerApp):
             if route == "/api/v2/ingest/runs":
                 runs = app.store.list_graph_runs(graph_id="wiki_ingest")
                 return self._send_json({"runs": runs})
+            draft_route = re.fullmatch(r"/api/v2/ingest/runs/([^/]+)/drafts", route)
+            if draft_route:
+                run = app.store.get_graph_run(unquote(draft_route[1]))
+                if run is None or run.get("graphId") != "wiki_ingest":
+                    return self._send_json({"error": "Ingest run not found"}, code=404)
+                try:
+                    drafts = _draft_previews(app.workspace_root, run)
+                except (OSError, ValueError):
+                    return self._send_json({"error": "Invalid draft directory"}, code=400)
+                return self._send_json({"runId": run["id"], "status": run.get("status", ""), "drafts": drafts})
             if route.startswith("/api/v2/ingest/runs/"):
                 run_id = route.removeprefix("/api/v2/ingest/runs/").strip("/")
                 if not run_id:
@@ -437,13 +666,16 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json(run)
             return self._send_json({"error": "Not found"}, code=404)
 
-        def _read_json_body(self) -> dict[str, Any] | None:
+        def _read_json_body(self, *, limit: int = 200_000, allow_empty: bool = False) -> dict[str, Any] | None:
             try:
                 size = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 self._send_json({"error": "Invalid Content-Length"}, code=400)
                 return None
-            if not 0 < size <= 200_000:
+            if size == 0 and allow_empty:
+                return {}
+            if not 0 < size <= limit:
+                self.close_connection = True
                 self._send_json({"error": "Request body size out of range"}, code=400)
                 return None
             try:
@@ -460,7 +692,7 @@ def _make_handler(app: StudioServerApp):
                 return None
             return body
 
-        def _handle_ingest_start(self, body: dict[str, Any]) -> None:
+        def _handle_ingest_start(self, body: dict[str, Any], *, stream: bool = False) -> None:
             if app.mode != "wiki":
                 return self._send_json({"error": "Ingest is disabled in read-only/project mode"}, code=403)
             raw_sources = body.get("sourcePaths")
@@ -470,10 +702,47 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"error": "sourcePaths must be a non-empty list of strings"}, code=400)
             require_review = bool(body.get("requireReview", False))
             model = str(body.get("model") or "")
+            if stream:
+                try:
+                    for path in raw_sources:
+                        validate_source_path(app.workspace_root, path)
+                except (OSError, ValueError) as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                return self._stream_ingest(app.create_ingest_graph(stream_units=True), raw_sources, require_review, model)
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
             state = graph.start(raw_sources, require_review=require_review, model=model)
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
+
+        def _stream_ingest(self, graph: WikiIngestGraph, paths: list[str], review: bool, model: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.close_connection = True
+            rid = f"ing_{uuid.uuid4().hex[:12]}"
+            state = IngestState(run_id=rid, workspace_root=str(app.workspace_root), mode=app.mode,
+                                source_paths=paths, require_review=review, model=model)
+            connected = True
+            try:
+                for event, state in graph.start_stream(paths, run_id=rid, require_review=review, model=model):
+                    if connected:
+                        name = "interrupted" if event.event_type == "interrupt" else event.event_type
+                        connected = self._send_sse_event(name, event.data)
+                saved = app.store.get_graph_run(rid)
+                if saved:
+                    state = IngestState.from_record(saved["state"])
+            except Exception:
+                state.status = "failed"
+                state.gate_errors = ["Ingest execution failed"]
+                app.store.save_graph_run(run_id=rid, graph_id="wiki_ingest", status=state.status,
+                                         state_record=state.to_record())
+                if connected:
+                    connected = self._send_sse_event("error", {"runId": rid, "errors": state.gate_errors})
+            if connected:
+                self._send_sse_event("done", state.to_record())
 
         def _handle_ingest_resume(self, body: dict[str, Any]) -> None:
             if app.mode != "wiki":
@@ -519,6 +788,30 @@ def _make_handler(app: StudioServerApp):
             if not self._trusted_post():
                 return self._send_json({"error": "Forbidden"}, code=403)
             route = urlparse(self.path).path
+            delete_route = re.fullmatch(r"/api/v2/conversations/([^/]+)/delete", route)
+            if delete_route:
+                if self._read_json_body(allow_empty=True) is None:
+                    return
+                conv_id = unquote(delete_route[1])
+                with app.conversation_lock(conv_id):
+                    deleted = app.store.delete_conversation(conv_id)
+                if not deleted:
+                    return self._send_json({"error": "Conversation not found"}, code=404)
+                return self._send_json({"deleted": True, "id": conv_id})
+            if route == "/api/v2/files/upload":
+                if app.mode != "wiki":
+                    self.close_connection = True
+                    return self._send_json({"error": "Upload is disabled in read-only/project mode"}, code=403)
+                body = self._read_json_body(limit=2_100_000)
+                if body is None:
+                    return
+                try:
+                    result = _upload_markdown(app.workspace_root, body)
+                except (ValueError, NotADirectoryError, FileExistsError) as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                except OSError:
+                    return self._send_json({"error": "Cannot write to raw/inbox"}, code=400)
+                return self._send_json(result, code=201)
             if route.startswith("/api/v2/conversations/") and route.endswith("/promote"):
                 conv_id = route.removeprefix("/api/v2/conversations/").removesuffix("/promote").strip("/")
                 if not conv_id:
@@ -534,11 +827,11 @@ def _make_handler(app: StudioServerApp):
                 graph: WikiLintGraph = app.registry.get("wiki_lint").runner_factory()
                 report = graph.run()
                 return self._send_json(report.to_record(), code=200)
-            if route == "/api/v2/ingest/start":
+            if route in {"/api/v2/ingest/start", "/api/v2/ingest/start/stream"}:
                 body = self._read_json_body()
                 if body is None:
                     return
-                return self._handle_ingest_start(body)
+                return self._handle_ingest_start(body, stream=route.endswith("/stream"))
             if route == "/api/v2/ingest/resume":
                 body = self._read_json_body()
                 if body is None:
