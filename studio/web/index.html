@@ -45,7 +45,7 @@
       <span id="mode-badge">위키</span><span id="workspace-root" class="workspace-path">연결 확인 중</span>
     </div>
     <div class="topbar-right">
-      <span id="retrieval-badge" title="검색 인덱스 상태">검색 확인 중</span>
+      <button id="retrieval-badge" type="button" aria-haspopup="dialog" aria-controls="status-dialog" title="검색 및 모델 상태 보기">검색 확인 중</button>
       <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
       <span id="health-pill" class="health-pill" role="status">연결 확인 중</span>
     </div>
@@ -121,6 +121,10 @@
           <div id="node-pills" class="node-pills" aria-label="답변 생성 단계"></div>
         </div>
 
+        <div id="chat-jump-controls" class="jump-controls hidden" role="group" aria-label="대화 스크롤">
+          <button id="chat-jump-top" class="btn-sm" type="button">↑ 맨 위</button>
+          <button id="chat-jump-bottom" class="btn-sm" type="button">↓ 맨 아래</button>
+        </div>
         <form id="chat-form" class="chat-composer">
           <textarea id="chat-input" rows="2" aria-label="질문" placeholder="문서를 바탕으로 질문하세요"></textarea>
           <div class="composer-actions">
@@ -138,6 +142,8 @@
             <div class="card-header">
               <h3>원문 작업 보드</h3>
               <div class="board-controls">
+                <button id="upload-raw-btn" class="btn-sm" type="button" disabled>자료 업로드</button>
+                <input id="raw-file-upload" type="file" accept=".md,.markdown" class="hidden">
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
                 <label class="checkbox-label">
                   <input id="require-review-checkbox" type="checkbox" checked />
@@ -157,6 +163,7 @@
               <progress id="board-progress-fill" max="100" value="0" aria-labelledby="board-progress-label"></progress>
             </div>
             <div id="raw-source-list" class="source-checklist"></div>
+            <div id="ingest-stream-status" class="ingest-progress hidden" role="status" aria-live="polite"></div>
             <div id="ingest-actions" class="card-actions">
               <button id="start-ingest-btn" class="btn-primary" type="button">선택 원문 인제스트</button>
             </div>
@@ -169,6 +176,7 @@
             </div>
             <div id="review-summary" class="review-summary"></div>
             <div id="review-conflicts" class="conflict-list"></div>
+            <div id="review-drafts"></div>
             <textarea id="review-feedback" rows="2" aria-label="검토 의견" placeholder="검토 의견 (선택 사항)"></textarea>
             <div class="card-actions">
               <button id="reject-ingest-btn" class="btn-danger" type="button">거절 (위키 미반영)</button>
@@ -212,6 +220,7 @@
             <h2>문서 미리보기</h2>
           </div>
           <div id="doc-meta" class="doc-meta">문서 목록이나 답변의 인용을 선택하세요.</div>
+          <div id="doc-relations"></div>
           <article id="doc-rendered" class="doc-rendered"></article>
           <pre id="doc-viewer" class="doc-viewer" hidden></pre>
         </div>
@@ -244,6 +253,22 @@
     </aside>
   </main>
 
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <dialog id="status-dialog" class="studio-dialog" aria-labelledby="status-title">
+    <header><h2 id="status-title">검색 및 모델 상태</h2><form method="dialog"><button aria-label="상태 창 닫기">닫기</button></form></header>
+    <div id="status-details"></div>
+    <footer><button id="refresh-status-btn" type="button">상태 다시 확인</button></footer>
+  </dialog>
+  <dialog id="copy-fallback-dialog" class="studio-dialog" aria-labelledby="copy-title">
+    <header><h2 id="copy-title">텍스트 복사</h2><form method="dialog"><button>닫기</button></form></header>
+    <label for="copy-fallback-text">선택된 텍스트를 복사하세요.</label>
+    <textarea id="copy-fallback-text" rows="10" readonly></textarea>
+  </dialog>
+  <dialog id="delete-dialog" class="studio-dialog" aria-labelledby="delete-title">
+    <header><h2 id="delete-title">대화를 삭제할까요?</h2></header>
+    <p id="delete-description"></p>
+    <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>취소</button><button value="delete">삭제</button></form>
+  </dialog>
   <script src="/intro.js" defer></script>
   <script type="module" src="/markdown.js"></script>
   <script type="module" src="/graph.js"></script>
