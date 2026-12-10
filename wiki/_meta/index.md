@@ -2,7 +2,7 @@
 title: DocTology repository memory
 type: meta
 status: active
-updated: 2026-09-06
+updated: 2026-11-28
 ---
 
 # Repository memory index
@@ -16,6 +16,10 @@ Current structural evidence is indexed from the [documentation portal](../../doc
 Current decision memory includes  [LLM Wiki loop runtime ownership](../decisions/loop-runtime-ownership.md), backed by [ADR-0001](../../docs/adr/ADR-0001-loop-runtime-ownership.md).
 
 Current Studio ownership is [ADR-0004](../../docs/adr/ADR-0004-studio-runtime-separation.md): repository `runtime/` and `dashboard/` own the approved application layout, while the three skills remain reusable. Verification is pending.
+
+## 외부 기술 조사 노트
+
+- 2026-11-28: [DRAM 하이브리드 본딩 기술 조사](../sources/2026-11-28-dram-hybrid-bonding.md) — HBM, Cell-Peri 분리, W2W/D2W, 공정·수율·장비 및 로드맵. 대화 기반의 비정본 참고 노트이며 외부 원문 재검증은 별도 과제다.
 
 ## Wiki Studio 작업 이어받기
 

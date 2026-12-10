@@ -1,0 +1,299 @@
+"""SQLite persistence for Studio v2 conversations, receipts, and graph runs."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from typing import Any
+import uuid
+
+
+class StudioStore:
+    """Port-independent SQLite store; uses :memory: for read-only/project workspaces."""
+
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        workspace_root: Path | None = None,
+        read_only_workspace: bool = False,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.read_only_workspace = bool(read_only_workspace)
+        self.workspace_root = Path(workspace_root).resolve() if workspace_root is not None else None
+        if self.read_only_workspace or db_path is None:
+            self.db_path = None
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        else:
+            candidate = Path(db_path)
+            self._validate_db_path(candidate)
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            self._validate_db_path(candidate)
+            self.db_path = candidate.resolve() if candidate.exists() else candidate
+            self._conn = sqlite3.connect(str(candidate), check_same_thread=False, timeout=5.0)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _validate_db_path(self, candidate: Path) -> None:
+        if self.workspace_root is not None:
+            resolved_parent = candidate.parent.resolve()
+            if not resolved_parent.is_relative_to(self.workspace_root):
+                raise ValueError("Studio database path escapes workspace root")
+        for check_path in (candidate.parent, candidate):
+            if check_path.is_symlink():
+                raise ValueError("Studio database path or parent must not be a symlink")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(candidate) + suffix)
+            if sidecar.is_symlink():
+                raise ValueError("Studio database sidecar must not be a symlink")
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA trusted_schema=OFF")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    receipts_json TEXT NOT NULL,
+                    warnings_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS graph_runs (
+                    id TEXT PRIMARY KEY,
+                    graph_id TEXT NOT NULL,
+                    conversation_id TEXT,
+                    status TEXT NOT NULL,
+                    state_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            self._conn.commit()
+
+    def create_conversation(
+        self,
+        workspace_root: str,
+        *,
+        title: str = "새 대화",
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        cid = conversation_id or f"conv_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO conversations(id, workspace_root, title, created_at, updated_at) VALUES (?,?,?,?,?)",
+                (cid, str(workspace_root), str(title)[:200], now, now),
+            )
+            self._conn.commit()
+        return {
+            "id": cid,
+            "workspaceRoot": str(workspace_root),
+            "title": str(title)[:200],
+            "createdAt": now,
+            "updatedAt": now,
+        }
+
+    def list_conversations(self, workspace_root: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if workspace_root is not None:
+                rows = self._conn.execute(
+                    "SELECT id, workspace_root, title, created_at, updated_at FROM conversations WHERE workspace_root = ? ORDER BY updated_at DESC LIMIT ?",
+                    (str(workspace_root), int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, workspace_root, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "workspaceRoot": row["workspace_root"],
+                "title": row["title"],
+                "createdAt": row["created_at"],
+                "updatedAt": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def get_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conv = self._conn.execute(
+                "SELECT id, workspace_root, title, created_at, updated_at FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if conv is None:
+                return None
+            msgs = self._conn.execute(
+                "SELECT id, role, content, receipts_json, warnings_json, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+                (conversation_id,),
+            ).fetchall()
+        return {
+            "id": conv["id"],
+            "workspaceRoot": conv["workspace_root"],
+            "title": conv["title"],
+            "createdAt": conv["created_at"],
+            "updatedAt": conv["updated_at"],
+            "messages": [
+                {
+                    "id": m["id"],
+                    "role": m["role"],
+                    "content": m["content"],
+                    "receipts": json.loads(m["receipts_json"]),
+                    "warnings": json.loads(m["warnings_json"]),
+                    "createdAt": m["created_at"],
+                }
+                for m in msgs
+            ],
+        }
+
+    def append_turn_atomic(
+        self,
+        *,
+        conversation_id: str,
+        workspace_root: str,
+        user_content: str,
+        assistant_content: str,
+        receipts: list[dict[str, Any]],
+        warnings: list[str],
+        run_record: dict[str, Any],
+        title_if_new: str | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        user_id = f"msg_{uuid.uuid4().hex[:12]}"
+        assistant_id = f"msg_{uuid.uuid4().hex[:12]}"
+        run_id = str(run_record.get("run_id") or f"run_{uuid.uuid4().hex[:12]}")
+        graph_id = str(run_record.get("graph_id") or "wiki_chat")
+        status = str(run_record.get("status") or "completed")
+        state_json = json.dumps(run_record, ensure_ascii=False)
+        receipts_json = json.dumps(receipts, ensure_ascii=False)
+        warnings_json = json.dumps(warnings, ensure_ascii=False)
+
+        with self._lock:
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT id, title FROM conversations WHERE id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                if existing is None:
+                    title = (title_if_new or user_content.strip().splitlines()[0] or "새 대화")[:80]
+                    self._conn.execute(
+                        "INSERT INTO conversations(id, workspace_root, title, created_at, updated_at) VALUES (?,?,?,?,?)",
+                        (conversation_id, str(workspace_root), title, now, now),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                        (now, conversation_id),
+                    )
+                self._conn.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, receipts_json, warnings_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (user_id, conversation_id, "user", user_content, "[]", "[]", now),
+                )
+                self._conn.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, receipts_json, warnings_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                    (assistant_id, conversation_id, "assistant", assistant_content, receipts_json, warnings_json, now + 0.0001),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO graph_runs(id, graph_id, conversation_id, status, state_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (run_id, graph_id, conversation_id, status, state_json, now, now),
+                )
+        return {
+            "conversationId": conversation_id,
+            "userMessageId": user_id,
+            "assistantMessageId": assistant_id,
+            "runId": run_id,
+        }
+
+    def save_graph_run(
+        self,
+        *,
+        run_id: str,
+        graph_id: str,
+        status: str,
+        state_record: dict[str, Any],
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        state_json = json.dumps(state_record, ensure_ascii=False)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT created_at FROM graph_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            created_at = float(existing["created_at"]) if existing is not None else now
+            self._conn.execute(
+                "INSERT OR REPLACE INTO graph_runs(id, graph_id, conversation_id, status, state_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                (run_id, graph_id, conversation_id, status, state_json, created_at, now),
+            )
+            self._conn.commit()
+        return {
+            "id": run_id,
+            "graphId": graph_id,
+            "conversationId": conversation_id,
+            "status": status,
+            "state": state_record,
+            "createdAt": created_at,
+            "updatedAt": now,
+        }
+
+    def get_graph_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, graph_id, conversation_id, status, state_json, created_at, updated_at FROM graph_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "graphId": row["graph_id"],
+            "conversationId": row["conversation_id"],
+            "status": row["status"],
+            "state": json.loads(row["state_json"]),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
+
+    def list_graph_runs(self, *, graph_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if graph_id is not None:
+                rows = self._conn.execute(
+                    "SELECT id, graph_id, conversation_id, status, state_json, created_at, updated_at FROM graph_runs WHERE graph_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    (graph_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, graph_id, conversation_id, status, state_json, created_at, updated_at FROM graph_runs ORDER BY updated_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "graphId": row["graph_id"],
+                "conversationId": row["conversation_id"],
+                "status": row["status"],
+                "state": json.loads(row["state_json"]),
+                "createdAt": row["created_at"],
+                "updatedAt": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

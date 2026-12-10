@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate or install DocTology's three public skills."""
+"""Validate or install DocTology's four public skills."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 SKILLS = (
     "llm-wiki-bootstrap",
     "llm-wiki-loop",
+    "llm-wiki-query",
     "repo-docs-intelligence-bootstrap",
 )
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,7 +97,7 @@ def main() -> int:
             for error in errors:
                 print(f"ERROR: {error}")
             return 1
-        print("OK: exactly three self-contained DocTology skills")
+        print("OK: exactly four self-contained DocTology skills")
         return 0
     return install(args.target, args.dry_run)
 

@@ -1,0 +1,368 @@
+"""Read-only WikiLintGraph powered by native LangGraph StateGraph for deterministic wiki health auditing."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import datetime as dt
+import os
+from pathlib import Path
+import re
+from typing import Any, TypedDict
+import uuid
+
+from langgraph.graph import END, START, StateGraph
+
+from studio.core.gates import file_digest
+from studio.core.store import StudioStore
+
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_H1_RE = re.compile(r"^#\s+\S+", re.MULTILINE)
+_RAW_EXTS = {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv"}
+_INDEX_CANDIDATES = ("wiki/index.md", "wiki/_meta/index.md")
+_META_FILES = frozenset({"wiki/index.md", "wiki/log.md", "wiki/_meta/index.md", "wiki/_meta/log.md"})
+
+
+def _strip_code_spans(text: str) -> str:
+    return _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
+
+
+@dataclass(frozen=True, slots=True)
+class LintIssue:
+    code: str
+    severity: str  # "error" | "warning" | "info"
+    path: str
+    detail: str
+    target: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "severity": self.severity,
+            "path": self.path,
+            "detail": self.detail,
+        }
+        if self.target:
+            payload["target"] = self.target
+        return payload
+
+
+@dataclass
+class LintReport:
+    run_id: str
+    workspace_root: str
+    mode: str
+    checked_pages: int = 0
+    health_score: int = 100
+    status: str = "completed"
+    checked_at: str = field(default_factory=lambda: dt.datetime.now(dt.UTC).isoformat())
+    issues: list[LintIssue] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "graph_id": "wiki_lint",
+            "workspace_root": self.workspace_root,
+            "mode": self.mode,
+            "status": self.status,
+            "checkedPages": self.checked_pages,
+            "healthScore": self.health_score,
+            "checkedAt": self.checked_at,
+            "counts": dict(self.counts),
+            "issues": [issue.to_dict() for issue in self.issues],
+        }
+
+
+class _LintLGState(TypedDict, total=False):
+    run_id: str
+    checked_pages: int
+    issues: list[LintIssue]
+    report: LintReport
+
+
+class WikiLintGraph:
+    """Native LangGraph read-only health audit graph for wiki/ and raw/ coherence."""
+
+    def __init__(
+        self,
+        workspace_root: Path,
+        store: StudioStore | None = None,
+        *,
+        mode: str = "wiki",
+    ) -> None:
+        self.workspace_root = Path(workspace_root).resolve()
+        self.store = store
+        self.mode = mode
+        self._run_pages: dict[str, dict[str, str]] = {}
+        self.compiled_graph = self._build_graph()
+
+    def _build_graph(self):
+        builder = StateGraph(_LintLGState)
+        builder.add_node("scan_pages", self._node_scan_pages)
+        builder.add_node("check_links_and_structure", self._node_check_links_and_structure)
+        builder.add_node("check_raw_sources", self._node_check_raw_sources)
+        builder.add_node("summarize_report", self._node_summarize_report)
+
+        builder.add_edge(START, "scan_pages")
+        builder.add_edge("scan_pages", "check_links_and_structure")
+        builder.add_edge("check_links_and_structure", "check_raw_sources")
+        builder.add_edge("check_raw_sources", "summarize_report")
+        builder.add_edge("summarize_report", END)
+        return builder.compile()
+
+    def _scan_wiki_pages(self) -> dict[str, str]:
+        wiki_dir = self.workspace_root / "wiki"
+        pages: dict[str, str] = {}
+        if not wiki_dir.is_dir() or wiki_dir.is_symlink():
+            return pages
+        for dirpath, dirnames, filenames in os.walk(wiki_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not (cur / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith(".") or not fname.endswith(".md"):
+                    continue
+                fpath = cur / fname
+                if fpath.is_symlink():
+                    continue
+                rel = fpath.relative_to(self.workspace_root).as_posix()
+                try:
+                    pages[rel] = fpath.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+        return pages
+
+    def _build_stem_index(self, pages: dict[str, str]) -> dict[str, str]:
+        stems: dict[str, str] = {}
+        for rel in sorted(pages):
+            stem = Path(rel).stem.lower()
+            stems.setdefault(stem, rel)
+            no_ext = rel[:-3].lower() if rel.endswith(".md") else rel.lower()
+            stems.setdefault(no_ext, rel)
+        return stems
+
+    def _resolve_md_target(self, src_rel: str, raw_target: str) -> str | None:
+        target = raw_target.split("#", 1)[0].strip()
+        if not target or target.startswith(("http://", "https://", "mailto:", "data:")):
+            return None
+        src_parent = (self.workspace_root / src_rel).parent
+        candidate = (src_parent / target).resolve()
+        if not candidate.is_relative_to(self.workspace_root):
+            return f"__escape__:{target}"
+        if candidate.is_symlink():
+            return f"__symlink__:{target}"
+        if candidate.exists():
+            return candidate.relative_to(self.workspace_root).as_posix()
+        return f"__missing__:{target}"
+
+    def _node_scan_pages(self, state: _LintLGState) -> dict[str, Any]:
+        pages = self._scan_wiki_pages()
+        self._run_pages[state["run_id"]] = pages
+        return {"checked_pages": len(pages), "issues": []}
+
+    def _node_check_links_and_structure(self, state: _LintLGState) -> dict[str, Any]:
+        pages = self._run_pages.get(state["run_id"], {})
+        issues = list(state.get("issues") or [])
+        stems = self._build_stem_index(pages)
+        inbound: dict[str, set[str]] = {rel: set() for rel in pages}
+        index_path = next((p for p in _INDEX_CANDIDATES if p in pages), None)
+        index_targets: set[str] = set()
+
+        for rel, content in pages.items():
+            if not _H1_RE.search(content):
+                issues.append(
+                    LintIssue(
+                        code="missing_h1",
+                        severity="warning",
+                        path=rel,
+                        detail="문서 상단에 H1(# 제목) 헤더가 없습니다.",
+                    )
+                )
+
+            scannable = _strip_code_spans(content)
+
+            for match in _MD_LINK_RE.finditer(scannable):
+                resolved = self._resolve_md_target(rel, match.group(1))
+                if resolved is None:
+                    continue
+                if resolved.startswith("__missing__:"):
+                    issues.append(
+                        LintIssue(
+                            code="broken_link",
+                            severity="error",
+                            path=rel,
+                            target=resolved.split(":", 1)[1],
+                            detail=f"깨진 상대 링크: {resolved.split(':', 1)[1]}",
+                        )
+                    )
+                elif resolved.startswith("__escape__:"):
+                    issues.append(
+                        LintIssue(
+                            code="broken_link",
+                            severity="error",
+                            path=rel,
+                            target=resolved.split(":", 1)[1],
+                            detail=f"워크스페이스 외부 경로 링크: {resolved.split(':', 1)[1]}",
+                        )
+                    )
+                elif resolved in pages:
+                    if rel == index_path:
+                        index_targets.add(resolved)
+                    elif rel not in _META_FILES and resolved != rel:
+                        inbound[resolved].add(rel)
+
+            for match in _WIKILINK_RE.finditer(scannable):
+                raw_name = match.group(1).strip()
+                key = raw_name.lower()
+                target_rel = stems.get(key) or stems.get(key.removesuffix(".md"))
+                if target_rel is None:
+                    issues.append(
+                        LintIssue(
+                            code="broken_wikilink",
+                            severity="error",
+                            path=rel,
+                            target=raw_name,
+                            detail=f"대상 문서를 찾을 수 없는 위키링크: [[{raw_name}]]",
+                        )
+                    )
+                else:
+                    if rel == index_path:
+                        index_targets.add(target_rel)
+                    elif rel not in _META_FILES and target_rel != rel:
+                        inbound[target_rel].add(rel)
+
+        content_pages = [
+            r
+            for r in sorted(pages)
+            if r not in _META_FILES and Path(r).name.lower() != "readme.md"
+        ]
+
+        if pages and index_path is None:
+            issues.append(
+                LintIssue(
+                    code="missing_index",
+                    severity="error",
+                    path="wiki/index.md",
+                    detail="wiki/index.md (또는 wiki/_meta/index.md) 색인 문서가 존재하지 않습니다.",
+                )
+            )
+        elif index_path is not None:
+            for rel in content_pages:
+                if rel not in index_targets:
+                    issues.append(
+                        LintIssue(
+                            code="unindexed_page",
+                            severity="warning",
+                            path=rel,
+                            detail=f"{index_path} 색인에 등록되어 있지 않습니다.",
+                        )
+                    )
+
+        if len(content_pages) > 1:
+            for rel in content_pages:
+                if not inbound[rel]:
+                    issues.append(
+                        LintIssue(
+                            code="orphan_page",
+                            severity="info",
+                            path=rel,
+                            detail="다른 위키 본문 페이지에서 참조되지 않는 고아 문서입니다.",
+                        )
+                    )
+        return {"issues": issues}
+
+    def _node_check_raw_sources(self, state: _LintLGState) -> dict[str, Any]:
+        issues = list(state.get("issues") or [])
+        if self.mode != "wiki":
+            return {"issues": issues}
+        raw_dir = self.workspace_root / "raw"
+        if not raw_dir.is_dir() or raw_dir.is_symlink():
+            return {"issues": issues}
+
+        certified_hashes: dict[str, str] = {}
+        if self.store is not None:
+            for run in self.store.list_graph_runs(graph_id="wiki_ingest", limit=200):
+                if run.get("status") != "certified":
+                    continue
+                st = run.get("state") or {}
+                for path, digest in (st.get("source_hashes") or {}).items():
+                    certified_hashes.setdefault(path, str(digest))
+
+        for dirpath, dirnames, filenames in os.walk(raw_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and not (cur / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fpath = cur / fname
+                if fpath.is_symlink() or fpath.suffix.lower() not in _RAW_EXTS:
+                    continue
+                rel = fpath.relative_to(self.workspace_root).as_posix()
+                try:
+                    live_sha = file_digest(fpath)
+                except OSError:
+                    continue
+                cert_sha = certified_hashes.get(rel)
+                if cert_sha is None:
+                    issues.append(
+                        LintIssue(
+                            code="unprocessed_source",
+                            severity="info",
+                            path=rel,
+                            detail="아직 위키에 인증 반영되지 않은 신규 원문입니다.",
+                        )
+                    )
+                elif cert_sha != live_sha:
+                    issues.append(
+                        LintIssue(
+                            code="stale_source",
+                            severity="warning",
+                            path=rel,
+                            detail="마지막 인제스트 인증 이후 원문 내용이 변경되었습니다.",
+                        )
+                    )
+        return {"issues": issues}
+
+    def _node_summarize_report(self, state: _LintLGState) -> dict[str, Any]:
+        run_id = state["run_id"]
+        issues = list(state.get("issues") or [])
+        errors = sum(1 for i in issues if i.severity == "error")
+        warnings = sum(1 for i in issues if i.severity == "warning")
+        infos = sum(1 for i in issues if i.severity == "info")
+        score = max(0, 100 - (errors * 15) - (warnings * 5) - (infos * 2))
+
+        report = LintReport(
+            run_id=run_id,
+            workspace_root=str(self.workspace_root),
+            mode=self.mode,
+            checked_pages=int(state.get("checked_pages") or 0),
+            health_score=score,
+            issues=issues,
+            counts={
+                "total": len(issues),
+                "error": errors,
+                "warning": warnings,
+                "info": infos,
+            },
+        )
+        if self.store is not None:
+            self.store.save_graph_run(
+                run_id=run_id,
+                graph_id="wiki_lint",
+                status="completed",
+                state_record=report.to_record(),
+            )
+        return {"report": report}
+
+    def run(self) -> LintReport:
+        run_id = f"lint_{uuid.uuid4().hex[:12]}"
+        try:
+            final_state = self.compiled_graph.invoke({"run_id": run_id})
+            return final_state["report"]
+        finally:
+            self._run_pages.pop(run_id, None)
