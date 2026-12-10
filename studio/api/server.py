@@ -763,6 +763,8 @@ def _make_handler(app: StudioServerApp):
             ):
                 return self._send_json({"error": "sourcePaths must be a non-empty list of strings"}, code=400)
             require_review = bool(body.get("requireReview", False))
+            autonomous = bool(body.get("autonomous", False))
+            incremental = bool(body.get("incremental", False))
             model = str(body.get("model") or "")
             effort = _requested_reasoning_effort(body)
             if stream:
@@ -771,14 +773,38 @@ def _make_handler(app: StudioServerApp):
                         validate_source_path(app.workspace_root, path)
                 except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
-                return self._stream_ingest(app.create_ingest_graph(stream_units=True), raw_sources, require_review, model, effort)
+                return self._stream_ingest(
+                    app.create_ingest_graph(stream_units=True),
+                    raw_sources,
+                    require_review,
+                    model,
+                    effort,
+                    autonomous=autonomous,
+                    incremental=incremental,
+                )
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
-            state = graph.start(raw_sources, require_review=require_review, model=model, reasoning_effort=effort)
+            state = graph.start(
+                raw_sources,
+                require_review=require_review,
+                autonomous=autonomous,
+                incremental=incremental,
+                model=model,
+                reasoning_effort=effort,
+            )
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 
-        def _stream_ingest(self, graph: WikiIngestGraph, paths: list[str], review: bool, model: str,
-                           effort: str | None) -> None:
+        def _stream_ingest(
+            self,
+            graph: WikiIngestGraph,
+            paths: list[str],
+            review: bool,
+            model: str,
+            effort: str | None,
+            *,
+            autonomous: bool = False,
+            incremental: bool = False,
+        ) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -787,12 +813,28 @@ def _make_handler(app: StudioServerApp):
             self.end_headers()
             self.close_connection = True
             rid = f"ing_{uuid.uuid4().hex[:12]}"
-            state = IngestState(run_id=rid, workspace_root=str(app.workspace_root), mode=app.mode,
-                                source_paths=paths, require_review=review, model=model, reasoning_effort=effort)
+            state = IngestState(
+                run_id=rid,
+                workspace_root=str(app.workspace_root),
+                mode=app.mode,
+                source_paths=paths,
+                require_review=review,
+                autonomous=autonomous,
+                incremental=incremental,
+                model=model,
+                reasoning_effort=effort,
+            )
             connected = True
             try:
-                for event, state in graph.start_stream(paths, run_id=rid, require_review=review, model=model,
-                                                       reasoning_effort=effort):
+                for event, state in graph.start_stream(
+                    paths,
+                    run_id=rid,
+                    require_review=review,
+                    autonomous=autonomous,
+                    incremental=incremental,
+                    model=model,
+                    reasoning_effort=effort,
+                ):
                     if connected:
                         name = "interrupted" if event.event_type == "interrupt" else event.event_type
                         connected = self._send_sse_event(name, event.data)

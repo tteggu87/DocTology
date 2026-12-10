@@ -21,6 +21,8 @@ except ModuleNotFoundError:  # POSIX
     _msvcrt = None
 
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _H1_RE = re.compile(r"^#\s+\S+", re.MULTILINE)
 
 
@@ -199,6 +201,85 @@ class WriterLock:
         self.release()
 
 
+def check_target_freshness(
+    workspace_root: Path,
+    base_target_hashes: dict[str, str],
+) -> list[str]:
+    """Fail-closed optimistic lock check for existing wiki targets before apply."""
+    root = Path(workspace_root).resolve()
+    errors: list[str] = []
+    for target_rel, expected_hash in sorted(base_target_hashes.items()):
+        try:
+            target_abs, norm_target = validate_wiki_target_path(root, target_rel)
+        except ValueError as exc:
+            errors.append(f"invalid_target_path: {target_rel} ({exc})")
+            continue
+        if expected_hash == "__absent__":
+            if target_abs.exists():
+                errors.append(f"stale_target: {norm_target} was created externally during run")
+        else:
+            if not target_abs.is_file():
+                errors.append(f"stale_target: {norm_target} was deleted externally during run")
+                continue
+            live_hash = file_digest(target_abs)
+            if live_hash != expected_hash:
+                errors.append(
+                    f"stale_target: {norm_target} changed during run (expected {expected_hash}, got {live_hash})"
+                )
+    return errors
+
+
+_REPAIR_HINTS: dict[str, str] = {
+    "missing_h1_heading": "Add a top-level Markdown H1 heading (`# Title`) at the beginning of the page (after YAML frontmatter if present).",
+    "empty_wiki_page": "Populate the wiki page with structured Markdown content starting with `# Title`.",
+    "unclosed_frontmatter": "Close the YAML frontmatter block with a matching `---` line before the `# Title` heading.",
+    "broken_markdown_link": "Replace or remove the broken relative `.md` link so it points to an existing file under `wiki/`.",
+    "unmapped_units": "Map every missing unit ID either by projecting into a valid wiki page or adding it to `omitted_units` with a concrete reason.",
+    "unindexed_wiki_page": "Ensure the page is registered in `wiki/_meta/index.md`.",
+}
+
+
+def _has_unclosed_frontmatter(text: str) -> bool:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return False
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return False
+    return True
+
+
+def diagnose_gate_errors(errors: list[str]) -> list[dict[str, str]]:
+    """Convert raw gate error strings into structured diagnostics with targeted repair hints."""
+    diagnostics: list[dict[str, str]] = []
+    for raw in errors:
+        code, _, rest = raw.partition(":")
+        code = code.strip()
+        rest = rest.strip()
+        target = ""
+        if rest.startswith("wiki/"):
+            target = rest.split(" ", 1)[0].rstrip(",)")
+        diagnostics.append(
+            {
+                "code": code,
+                "target": target,
+                "message": raw,
+                "hint": _REPAIR_HINTS.get(code, "Fix the reported gate violation while preserving factual content."),
+            }
+        )
+    return diagnostics
+
+
+def extract_failing_targets(errors: list[str]) -> set[str]:
+    """Extract normalized wiki/ target paths implicated in target-level gate errors."""
+    targets: set[str] = set()
+    for diag in diagnose_gate_errors(errors):
+        target = diag["target"]
+        if target.startswith("wiki/") and target.endswith(".md"):
+            targets.add(target)
+    return targets
+
+
 def verify_ingest_gates(
     workspace_root: Path,
     *,
@@ -206,6 +287,7 @@ def verify_ingest_gates(
     planned_units: list[dict[str, Any]],
     unit_mappings: list[dict[str, Any]],
     written_targets: list[str],
+    check_index_sync: bool = False,
 ) -> tuple[GateResult, list[dict[str, Any]], str]:
     """Deterministic pure-Python verification of source freshness, unit coverage, and wiki structure."""
     root = Path(workspace_root).resolve()
@@ -292,12 +374,15 @@ def verify_ingest_gates(
         if not text.strip():
             errors.append(f"empty_wiki_page: {norm_target}")
             continue
+        if _has_unclosed_frontmatter(text):
+            errors.append(f"unclosed_frontmatter: {norm_target}")
         if not _H1_RE.search(text):
             errors.append(f"missing_h1_heading: {norm_target}")
         checked_targets[norm_target] = file_digest(target_abs)
 
-        # Check relative .md links inside wiki/
-        for match in _MD_LINK_RE.finditer(text):
+        # Check relative .md links inside wiki/ (ignoring fenced and inline code spans)
+        stripped_text = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
+        for match in _MD_LINK_RE.finditer(stripped_text):
             raw_link = match.group(1)
             if raw_link.startswith(("http://", "https://", "mailto:", "#")):
                 continue
@@ -308,6 +393,21 @@ def verify_ingest_gates(
             wiki_root = (root / "wiki").resolve()
             if not resolved_link.is_relative_to(wiki_root) or not resolved_link.is_file():
                 errors.append(f"broken_markdown_link: {norm_target} -> {raw_link}")
+
+    # 3b. Optional wiki/_meta/index.md sync check
+    if check_index_sync:
+        index_abs = root / "wiki" / "_meta" / "index.md"
+        if index_abs.is_file():
+            try:
+                index_text = index_abs.read_text(encoding="utf-8")
+                for norm_target in checked_targets:
+                    if norm_target.startswith("wiki/_meta/"):
+                        continue
+                    rel_from_meta = "../" + norm_target[len("wiki/"):]
+                    if rel_from_meta not in index_text and norm_target not in index_text:
+                        errors.append(f"unindexed_wiki_page: {norm_target}")
+            except OSError as exc:
+                errors.append(f"index_unreadable: {exc}")
 
     # 4. Build per-source coverage receipts & corpus fingerprint
     receipts: list[dict[str, Any]] = []

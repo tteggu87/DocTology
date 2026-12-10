@@ -237,7 +237,9 @@ class WikiLintGraph:
         content_pages = [
             r
             for r in sorted(pages)
-            if r not in _META_FILES and Path(r).name.lower() != "readme.md"
+            if r not in _META_FILES
+            and not r.startswith("wiki/_meta/")
+            and Path(r).name.lower() != "readme.md"
         ]
 
         if pages and index_path is None:

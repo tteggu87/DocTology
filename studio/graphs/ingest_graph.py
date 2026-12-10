@@ -1,6 +1,7 @@
 """WikiIngestGraph: native LangGraph StateGraph with Send parallel fan-out, interrupt/Command review, and pure-Python gates."""
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import operator
@@ -18,12 +19,18 @@ from langgraph.types import Command, Send, interrupt
 from studio.core.checkpoint import StudioSqliteSaver, create_checkpointer
 from studio.core.gates import (
     WriterLock,
+    check_target_freshness,
+    diagnose_gate_errors,
+    extract_failing_targets,
     file_digest,
     validate_source_path,
     validate_wiki_target_path,
     verify_ingest_gates,
 )
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
+from studio.core.meta_sync import sync_wiki_meta
+from studio.core.retrieval import UnifiedRetrieval
+from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.skills import SkillLoader
 from studio.core.store import StudioStore
 from studio.core.units import SourceUnit, read_unit_text, split_source_units
@@ -79,20 +86,28 @@ class _IngestLGState(TypedDict, total=False):
     model: str
     reasoning_effort: str | None
     require_review: bool
+    autonomous: bool
+    incremental: bool
     max_retries: int
     source_paths: list[str]
     source_hashes: dict[str, str]
+    skipped_sources: list[str]
     planned_units: list[dict[str, Any]]
     completed_unit_ids: list[str]
     unit_mappings: list[dict[str, Any]]
     draft_results: Annotated[list[dict[str, Any]], operator.add]
     draft_errors: Annotated[list[str], operator.add]
     draft_manifest: dict[str, str]
+    base_target_hashes: dict[str, str]
     conflicts: list[dict[str, Any]]
     review_decision: str | None
     review_feedback: str
     interrupt_payload: dict[str, Any] | None
     written_targets: list[str]
+    quarantined_targets: list[dict[str, Any]]
+    diff_summary: list[dict[str, Any]]
+    meta_updates: list[str]
+    retrieval_refresh: dict[str, Any]
     coverage_receipts: list[dict[str, Any]]
     corpus_fingerprint: str
     repair_attempts: int
@@ -117,6 +132,8 @@ class WikiIngestGraph:
         max_unit_bytes: int = 16384,
         parallelism: int = 4,
         max_retries: int = 2,
+        autonomous: bool = False,
+        incremental: bool = False,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.llm = llm
@@ -126,6 +143,8 @@ class WikiIngestGraph:
         self.max_unit_bytes = max(64, int(max_unit_bytes))
         self.parallelism = max(1, int(parallelism))
         self.max_retries = max(0, int(max_retries))
+        self.autonomous = bool(autonomous)
+        self.incremental = bool(incremental)
         self._owns_checkpointer = checkpointer is None
         self.checkpointer = checkpointer or create_checkpointer(self.workspace_root, mode=mode)
         self.compiled_graph = self._build_graph()
@@ -142,6 +161,7 @@ class WikiIngestGraph:
         builder.add_node("reconcile_conflicts", self._node_reconcile_conflicts)
         builder.add_node("review_gate", self._node_review_gate)
         builder.add_node("apply_and_gate", self._node_apply_and_gate)
+        builder.add_node("refresh_retrieval", self._node_refresh_retrieval)
 
         builder.add_edge(START, "preflight_and_plan")
         builder.add_conditional_edges(
@@ -165,7 +185,12 @@ class WikiIngestGraph:
             self._route_after_review,
             {"apply_and_gate": "apply_and_gate", END: END},
         )
-        builder.add_edge("apply_and_gate", END)
+        builder.add_conditional_edges(
+            "apply_and_gate",
+            self._route_after_apply,
+            {"refresh_retrieval": "refresh_retrieval", END: END},
+        )
+        builder.add_edge("refresh_retrieval", END)
         return builder.compile(checkpointer=self.checkpointer)
 
     def _emit(self, event: GraphEvent) -> None:
@@ -189,18 +214,26 @@ class WikiIngestGraph:
             model=str(lg.get("model") or ""),
             reasoning_effort=lg.get("reasoning_effort"),
             require_review=bool(lg.get("require_review", False)),
+            autonomous=bool(lg.get("autonomous", False)),
+            incremental=bool(lg.get("incremental", False)),
             status=str(lg.get("status") or "pending"),
             current_node=str(lg.get("current_node") or "preflight_and_plan"),
             source_hashes=dict(lg.get("source_hashes") or {}),
+            skipped_sources=list(lg.get("skipped_sources") or []),
             planned_units=list(lg.get("planned_units") or []),
             completed_unit_ids=list(lg.get("completed_unit_ids") or []),
             unit_mappings=list(lg.get("unit_mappings") or []),
             draft_manifest=dict(lg.get("draft_manifest") or {}),
+            base_target_hashes=dict(lg.get("base_target_hashes") or {}),
             conflicts=list(lg.get("conflicts") or []),
             interrupt=lg.get("interrupt_payload"),
             review_decision=lg.get("review_decision"),
             review_feedback=str(lg.get("review_feedback") or ""),
             written_targets=list(lg.get("written_targets") or []),
+            quarantined_targets=list(lg.get("quarantined_targets") or []),
+            diff_summary=list(lg.get("diff_summary") or []),
+            meta_updates=list(lg.get("meta_updates") or []),
+            retrieval_refresh=dict(lg.get("retrieval_refresh") or {}),
             coverage_receipts=list(lg.get("coverage_receipts") or []),
             corpus_fingerprint=str(lg.get("corpus_fingerprint") or ""),
             repair_attempts=int(lg.get("repair_attempts") or 0),
@@ -244,11 +277,30 @@ class WikiIngestGraph:
             "- If action is 'omit', reason MUST be non-empty.\n"
             "- Preserve factual fidelity to the source unit."
         )
+        existing_candidates: list[str] = []
+        try:
+            query_hint = f"{unit.heading_path} {Path(unit.source_path).stem}".strip()
+            search_res = UnifiedRetrieval(self.workspace_root, mode="wiki").search(query_hint, limit=3, scope="wiki")
+            for cand in search_res.candidates:
+                if cand.path.startswith("wiki/") and not cand.path.startswith("wiki/_meta/"):
+                    existing_candidates.append(f"- {cand.path} ({cand.title})")
+        except Exception:
+            existing_candidates = []
+
+        existing_block = (
+            "\nExisting Wiki Candidates (reuse target_path if updating an existing topic):\n"
+            + "\n".join(existing_candidates)
+            + "\n"
+            if existing_candidates
+            else ""
+        )
+
         user_prompt = (
             f"Source: {unit.source_path}\n"
             f"Unit ID: {unit.unit_id}\n"
             f"Heading Path: {unit.heading_path}\n"
-            f"Default Target: {default_target}\n\n"
+            f"Default Target: {default_target}\n"
+            f"{existing_block}\n"
             f"--- UNIT CONTENT ---\n{unit_text}\n--- END UNIT ---"
         )
         response = self.llm.complete(
@@ -311,10 +363,18 @@ class WikiIngestGraph:
         )
         return mapping, draft_rel
 
-    def _merge_drafts(self, run_id: str, target_path: str, mappings: list[dict[str, Any]]) -> str:
-        merged_parts: list[str] = []
-        seen_h1 = False
-        for idx, mapping in enumerate(mappings):
+    def _merge_drafts(
+        self,
+        run_id: str,
+        target_path: str,
+        mappings: list[dict[str, Any]],
+        *,
+        existing_text: str = "",
+        model: str = "",
+        reasoning_effort: str | None = None,
+    ) -> str:
+        draft_texts: list[str] = []
+        for mapping in mappings:
             draft_rel = str(mapping.get("draftPath") or "")
             if not draft_rel:
                 continue
@@ -322,23 +382,163 @@ class WikiIngestGraph:
             if not draft_abs.is_file():
                 continue
             text = draft_abs.read_text(encoding="utf-8").strip()
-            if not text:
-                continue
+            if text:
+                draft_texts.append(text)
+
+        # Deterministic lossless fallback merge (preserves existing_text + all new draft sections)
+        merged_parts: list[str] = []
+        seen_h1 = False
+        if existing_text.strip():
+            clean_existing = existing_text.strip()
+            existing_lines = clean_existing.splitlines()
+            if existing_lines and existing_lines[0].startswith("# "):
+                seen_h1 = True
+            merged_parts.append(clean_existing)
+
+        for text in draft_texts:
             lines = text.splitlines()
-            if idx == 0:
+            if not seen_h1:
                 if lines and lines[0].startswith("# "):
                     seen_h1 = True
                 merged_parts.append(text)
             else:
-                if seen_h1 and lines and lines[0].startswith("# "):
+                if lines and lines[0].startswith("# "):
                     lines[0] = "#" + lines[0]
                 merged_parts.append("\n".join(lines))
 
-        merged_text = "\n\n".join(merged_parts).strip() + "\n"
+        fallback_text = "\n\n".join(merged_parts).strip() + "\n"
+        merged_text = fallback_text
+
+        # Semantic LLM merge when updating an existing wiki page or merging cross-source drafts
+        distinct_sources = {str(m.get("sourcePath") or "") for m in mappings}
+        needs_semantic_merge = bool(existing_text.strip()) or len(distinct_sources) > 1
+        if needs_semantic_merge and draft_texts:
+            merge_system = (
+                "You are a DocTology wiki semantic merge worker. Merge the existing wiki page (if provided) "
+                "and the new draft sections into a single coherent Markdown page.\n"
+                'Respond with a JSON object: {"merged_markdown": "# Title\\n..."}\n'
+                "Rules:\n"
+                "- Preserve ALL existing verified facts, numbers, and links from the existing page.\n"
+                "- Integrate new facts from the drafts without duplicating identical paragraphs.\n"
+                "- If claims contradict each other, keep both with their source context under '## Open Questions'.\n"
+                "- Output MUST start with an H1 heading (# ...)."
+            )
+            draft_blocks = "\n\n".join(
+                f"--- NEW DRAFT {i + 1} ---\n{txt}" for i, txt in enumerate(draft_texts)
+            )
+            merge_user = (
+                f"Target Path: {target_path}\n\n"
+                + (f"--- EXISTING WIKI PAGE ---\n{existing_text.strip()}\n\n" if existing_text.strip() else "")
+                + draft_blocks
+            )
+            try:
+                resp = self.llm.complete(
+                    LLMRequest(
+                        messages=[
+                            LLMMessage(role="system", content=merge_system),
+                            LLMMessage(role="user", content=merge_user),
+                        ],
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                        temperature=0.0,
+                    )
+                )
+                parsed = _parse_json_object(resp.content)
+                if isinstance(parsed, dict):
+                    candidate = str(parsed.get("merged_markdown") or "").strip()
+                    if candidate.startswith("# "):
+                        merged_text = candidate + "\n"
+            except Exception:
+                merged_text = fallback_text
+
         target_hash = hashlib.sha256(target_path.encode("utf-8")).hexdigest()[:12]
         merged_file = self._run_dir(run_id) / "merged" / f"{target_hash}.md"
         _atomic_write_text(merged_file, merged_text)
         return merged_file.relative_to(self.workspace_root).as_posix()
+
+    def _list_valid_wiki_paths(self, limit: int = 50) -> list[str]:
+        wiki_dir = self.workspace_root / "wiki"
+        if not wiki_dir.is_dir():
+            return []
+        paths: list[str] = []
+        for path in sorted(wiki_dir.rglob("*.md")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(self.workspace_root).as_posix()
+            if rel.startswith("wiki/_meta/"):
+                continue
+            paths.append(rel)
+            if len(paths) >= limit:
+                break
+        return paths
+
+    def _previously_certified_source_hashes(self) -> dict[str, set[str]]:
+        """Map rawPath -> set of already-certified sha256 digests whose projected targets still exist."""
+        certified: dict[str, set[str]] = {}
+        try:
+            runs = self.store.list_graph_runs(graph_id="wiki_ingest", limit=200)
+        except Exception:
+            return certified
+        for run in runs:
+            if run.get("status") != "certified":
+                continue
+            st = run.get("state")
+            if not isinstance(st, dict):
+                continue
+            mappings = st.get("unit_mappings") or []
+            targets_by_source: dict[str, set[str]] = {}
+            for m in mappings:
+                if m.get("status") == "projected" and m.get("sourcePath") and m.get("targetPath"):
+                    targets_by_source.setdefault(str(m["sourcePath"]), set()).add(str(m["targetPath"]))
+            for receipt in st.get("coverage_receipts") or []:
+                raw_path = str(receipt.get("rawPath") or "")
+                raw_sha = str(receipt.get("rawSha256") or "")
+                if not raw_path or not raw_sha:
+                    continue
+                proj_targets = targets_by_source.get(raw_path, set())
+                if all((self.workspace_root / t).is_file() for t in proj_targets):
+                    certified.setdefault(raw_path, set()).add(raw_sha)
+        return certified
+
+    @staticmethod
+    def _compute_diff_summary(
+        workspace_root: Path,
+        written_targets: list[str],
+        pre_write_snapshots: dict[str, str | None],
+    ) -> list[dict[str, Any]]:
+        summary: list[dict[str, Any]] = []
+        for target_rel in sorted(set(written_targets)):
+            target_abs = workspace_root / target_rel
+            if not target_abs.is_file():
+                continue
+            new_text = target_abs.read_text(encoding="utf-8")
+            old_text = pre_write_snapshots.get(target_rel)
+            if old_text is None:
+                added = len(new_text.splitlines())
+                removed = 0
+                action = "created"
+            else:
+                added = 0
+                removed = 0
+                for line in difflib.unified_diff(
+                    old_text.splitlines(), new_text.splitlines(), lineterm="", n=0
+                ):
+                    if line.startswith(("+++", "---", "@@")):
+                        continue
+                    if line.startswith("+"):
+                        added += 1
+                    elif line.startswith("-"):
+                        removed += 1
+                action = "updated"
+            summary.append(
+                {
+                    "targetPath": target_rel,
+                    "action": action,
+                    "addedLines": added,
+                    "removedLines": removed,
+                }
+            )
+        return summary
 
     def _repair_targets(self, state: IngestState, gate_errors: list[str]) -> list[str]:
         repaired_targets: list[str] = []
@@ -348,14 +548,31 @@ class WikiIngestGraph:
             if target_abs.is_file():
                 target_snippets[target_rel] = target_abs.read_text(encoding="utf-8")
 
+        diagnostics = diagnose_gate_errors(gate_errors)
+        has_link_error = any(d["code"] == "broken_markdown_link" for d in diagnostics)
+        valid_paths_block = ""
+        if has_link_error:
+            valid_paths = self._list_valid_wiki_paths(limit=50)
+            valid_paths_block = (
+                "\n\nValid existing wiki paths (use only these for relative .md links):\n"
+                + json.dumps(valid_paths, ensure_ascii=False, indent=2)
+            )
+
         system_prompt = (
-            "You are a DocTology wiki repair worker. Fix the exact pure-Python gate errors below.\n"
+            "You are a DocTology autonomous wiki repair worker. Fix EVERY pure-Python gate violation below.\n"
             "Respond with a JSON object:\n"
             '{"files": {"wiki/...md": "# Fixed Title\\n..."}, "omitted_units": {"unit_id": "reason"}}\n'
-            "Every wiki page MUST start with an H1 heading (# ...) and have no broken relative .md links."
+            "Rules:\n"
+            "- Every wiki page MUST start with an H1 heading (# ...) (after closed YAML frontmatter if present).\n"
+            "- If YAML frontmatter starts with '---', it MUST be closed with a matching '---' line.\n"
+            "- Every relative .md link MUST point to an existing file under wiki/.\n"
+            "- Preserve all verified factual content while fixing the violations."
         )
         user_prompt = (
-            f"Gate errors:\n{json.dumps(gate_errors, ensure_ascii=False, indent=2)}\n\n"
+            f"Repair Attempt: {state.repair_attempts}/{state.max_retries}\n\n"
+            f"Structured Gate Diagnostics:\n{json.dumps(diagnostics, ensure_ascii=False, indent=2)}\n\n"
+            f"Raw Gate Errors:\n{json.dumps(gate_errors, ensure_ascii=False, indent=2)}"
+            f"{valid_paths_block}\n\n"
             f"Current written targets:\n{json.dumps(target_snippets, ensure_ascii=False, indent=2)}"
         )
         response = self.llm.complete(
@@ -433,12 +650,21 @@ class WikiIngestGraph:
 
         normalized_sources: list[str] = []
         source_hashes: dict[str, str] = {}
+        skipped_sources: list[str] = []
+        certified_index = (
+            self._previously_certified_source_hashes() if bool(lg.get("incremental", False)) else {}
+        )
         try:
             for raw_src in source_paths:
                 abs_path, rel_posix = validate_source_path(self.workspace_root, raw_src)
-                if rel_posix not in source_hashes:
-                    normalized_sources.append(rel_posix)
-                    source_hashes[rel_posix] = file_digest(abs_path)
+                if rel_posix in source_hashes or rel_posix in skipped_sources:
+                    continue
+                digest = file_digest(abs_path)
+                if rel_posix in certified_index and digest in certified_index[rel_posix]:
+                    skipped_sources.append(rel_posix)
+                    continue
+                normalized_sources.append(rel_posix)
+                source_hashes[rel_posix] = digest
         except (OSError, ValueError) as exc:
             errors = [f"preflight_failed: {exc}"]
             st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": errors})
@@ -446,9 +672,37 @@ class WikiIngestGraph:
             self._emit(GraphEvent("error", {"runId": run_id, "errors": errors}))
             return {"status": "failed", "gate_errors": errors}
 
+        if not normalized_sources and skipped_sources:
+            warnings = list(lg.get("warnings") or [])
+            warnings.append(f"incremental_noop: skipped {len(skipped_sources)} unchanged certified source(s)")
+            update = {
+                "source_paths": [],
+                "source_hashes": {},
+                "skipped_sources": skipped_sources,
+                "warnings": warnings,
+                "status": "certified",
+                "current_node": "preflight_and_plan",
+            }
+            self._checkpoint_store(self._to_ingest_state({**lg, **update}))
+            self._emit(
+                GraphEvent(
+                    "certified",
+                    {
+                        "runId": run_id,
+                        "corpusFingerprint": "",
+                        "writtenTargets": [],
+                        "metaUpdates": [],
+                        "skippedSources": skipped_sources,
+                        "receipts": [],
+                    },
+                )
+            )
+            return update
+
         update = {
             "source_paths": normalized_sources,
             "source_hashes": source_hashes,
+            "skipped_sources": skipped_sources,
             "status": "running",
             "current_node": "plan_units",
         }
@@ -456,14 +710,19 @@ class WikiIngestGraph:
         self._emit(
             GraphEvent(
                 "node_end",
-                {"node": "preflight_and_plan", "runId": run_id, "sourceCount": len(normalized_sources)},
+                {
+                    "node": "preflight_and_plan",
+                    "runId": run_id,
+                    "sourceCount": len(normalized_sources),
+                    "skippedCount": len(skipped_sources),
+                },
             )
         )
         return update
 
     @staticmethod
     def _route_after_preflight(lg: _IngestLGState) -> str:
-        return END if lg.get("status") == "failed" else "plan_units"
+        return END if lg.get("status") in {"failed", "certified"} else "plan_units"
 
     def _node_plan_units(self, lg: _IngestLGState) -> dict[str, Any]:
         run_id = lg["run_id"]
@@ -543,9 +802,30 @@ class WikiIngestGraph:
                 grouped.setdefault(str(mapping["targetPath"]), []).append(mapping)
 
         draft_manifest: dict[str, str] = {}
+        base_target_hashes: dict[str, str] = {}
         conflicts: list[dict[str, Any]] = []
+        model = str(lg.get("model") or "")
+        reasoning_effort = lg.get("reasoning_effort")
         for target_path, group in sorted(grouped.items()):
-            merged_rel = self._merge_drafts(run_id, target_path, group)
+            existing_text = ""
+            try:
+                target_abs, _ = validate_wiki_target_path(self.workspace_root, target_path)
+                if target_abs.is_file():
+                    base_target_hashes[target_path] = file_digest(target_abs)
+                    existing_text = target_abs.read_text(encoding="utf-8")
+                else:
+                    base_target_hashes[target_path] = "__absent__"
+            except (OSError, ValueError):
+                base_target_hashes[target_path] = "__absent__"
+
+            merged_rel = self._merge_drafts(
+                run_id,
+                target_path,
+                group,
+                existing_text=existing_text,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
             draft_manifest[target_path] = merged_rel
             distinct_sources = sorted({str(m["sourcePath"]) for m in group})
             if len(distinct_sources) > 1:
@@ -555,6 +835,7 @@ class WikiIngestGraph:
                         "sources": distinct_sources,
                         "unitIds": [str(m["unitId"]) for m in group],
                         "mergedDraftPath": merged_rel,
+                        "existingTarget": bool(existing_text.strip()),
                     }
                 )
 
@@ -562,6 +843,7 @@ class WikiIngestGraph:
             "unit_mappings": ordered_mappings,
             "completed_unit_ids": completed_ids,
             "draft_manifest": draft_manifest,
+            "base_target_hashes": base_target_hashes,
             "conflicts": conflicts,
             "current_node": "review_gate",
         }
@@ -592,7 +874,10 @@ class WikiIngestGraph:
         model = str(lg.get("model") or "")
         reasoning_effort = lg.get("reasoning_effort")
 
-        needs_interrupt = (bool(lg.get("require_review")) or len(conflicts) > 0) and decision is None
+        autonomous = bool(lg.get("autonomous", False))
+        needs_interrupt = (
+            bool(lg.get("require_review")) or (len(conflicts) > 0 and not autonomous)
+        ) and decision is None
         if needs_interrupt:
             reason = "cross_source_conflict" if conflicts else "review_required"
             req = InterruptRequest(
@@ -672,6 +957,9 @@ class WikiIngestGraph:
                 except (OSError, ValueError) as exc:
                     stale_errors.append(f"source_unavailable: {src_rel} ({exc})")
 
+            if state.base_target_hashes:
+                stale_errors.extend(check_target_freshness(self.workspace_root, state.base_target_hashes))
+
             if stale_errors:
                 state.status = "failed"
                 state.gate_errors = stale_errors
@@ -680,8 +968,13 @@ class WikiIngestGraph:
                 return {"status": "failed", "gate_errors": stale_errors}
 
             written: list[str] = []
+            pre_write_snapshots: dict[str, str | None] = {}
             for target_rel, draft_rel in sorted(state.draft_manifest.items()):
                 target_abs, norm_target = validate_wiki_target_path(self.workspace_root, target_rel)
+                if norm_target not in pre_write_snapshots:
+                    pre_write_snapshots[norm_target] = (
+                        target_abs.read_text(encoding="utf-8") if target_abs.is_file() else None
+                    )
                 draft_abs = self.workspace_root / draft_rel
                 content = draft_abs.read_text(encoding="utf-8")
                 _atomic_write_text(target_abs, content)
@@ -694,6 +987,7 @@ class WikiIngestGraph:
                 GraphEvent("node_end", {"node": "single_writer_apply", "runId": state.run_id, "writtenTargets": written})
             )
 
+            quarantine_applied = False
             while state.current_node == "run_loop_gates":
                 self._emit(GraphEvent("node_start", {"node": "run_loop_gates", "runId": state.run_id}))
                 gate_result, receipts, corpus_fp = verify_ingest_gates(
@@ -713,9 +1007,53 @@ class WikiIngestGraph:
                     state.current_node = "seal_and_certify"
                     break
 
-                if any(err.startswith("stale_source:") for err in gate_result.errors) or (
-                    state.repair_attempts >= state.max_retries
-                ):
+                has_stale = any(err.startswith("stale_source:") for err in gate_result.errors)
+                if has_stale or state.repair_attempts >= state.max_retries:
+                    if state.autonomous and not has_stale and not quarantine_applied:
+                        failing = extract_failing_targets(gate_result.errors)
+                        healthy = [t for t in state.written_targets if t not in failing]
+                        if failing and healthy:
+                            quarantine_applied = True
+                            for bad_target in sorted(failing):
+                                bad_abs = self.workspace_root / bad_target
+                                snapshot = pre_write_snapshots.get(bad_target)
+                                if snapshot is None:
+                                    if bad_abs.is_file():
+                                        bad_abs.unlink()
+                                else:
+                                    _atomic_write_text(bad_abs, snapshot)
+                                bad_errors = [e for e in gate_result.errors if bad_target in e]
+                                bad_unit_ids: list[str] = []
+                                reason = f"quarantined: {'; '.join(bad_errors[:2]) or 'gate_failed'}"
+                                for idx, mapping in enumerate(state.unit_mappings):
+                                    if mapping.get("targetPath") == bad_target:
+                                        bad_unit_ids.append(str(mapping.get("unitId") or ""))
+                                        state.unit_mappings[idx] = {
+                                            **mapping,
+                                            "status": "omitted",
+                                            "targetPath": "",
+                                            "reason": reason,
+                                        }
+                                state.quarantined_targets.append(
+                                    {
+                                        "targetPath": bad_target,
+                                        "unitIds": bad_unit_ids,
+                                        "errors": bad_errors,
+                                    }
+                                )
+                            state.written_targets = healthy
+                            state.warnings.append(
+                                f"quarantined_targets: {', '.join(sorted(failing))}"
+                            )
+                            self._checkpoint_store(state)
+                            self._emit(
+                                GraphEvent(
+                                    "quarantined",
+                                    {"runId": state.run_id, "targets": state.quarantined_targets},
+                                )
+                            )
+                            continue
+
                     state.status = "failed"
                     self._checkpoint_store(state)
                     self._emit(GraphEvent("error", {"runId": state.run_id, "errors": state.gate_errors}))
@@ -724,6 +1062,7 @@ class WikiIngestGraph:
                         "gate_errors": state.gate_errors,
                         "warnings": state.warnings,
                         "written_targets": state.written_targets,
+                        "quarantined_targets": state.quarantined_targets,
                         "repair_attempts": state.repair_attempts,
                     }
 
@@ -747,15 +1086,37 @@ class WikiIngestGraph:
 
             if state.current_node == "seal_and_certify":
                 self._emit(GraphEvent("node_start", {"node": "seal_and_certify", "runId": state.run_id}))
+                state.diff_summary = self._compute_diff_summary(
+                    self.workspace_root, state.written_targets, pre_write_snapshots
+                )
+                state.meta_updates = sync_wiki_meta(
+                    self.workspace_root,
+                    run_id=state.run_id,
+                    source_paths=state.source_paths,
+                    written_targets=state.written_targets,
+                    coverage_receipts=state.coverage_receipts,
+                    corpus_fingerprint=state.corpus_fingerprint,
+                    autonomous=state.autonomous,
+                    repair_attempts=state.repair_attempts,
+                    skipped_sources=state.skipped_sources,
+                    quarantined_targets=state.quarantined_targets,
+                    diff_summary=state.diff_summary,
+                    conflicts=state.conflicts,
+                )
                 receipt_file = self._run_dir(state.run_id) / "receipt.json"
                 _atomic_write_text(
                     receipt_file,
                     json.dumps(
                         {
                             "runId": state.run_id,
+                            "autonomous": state.autonomous,
                             "corpusFingerprint": state.corpus_fingerprint,
                             "receipts": state.coverage_receipts,
                             "writtenTargets": state.written_targets,
+                            "quarantinedTargets": state.quarantined_targets,
+                            "skippedSources": state.skipped_sources,
+                            "diffSummary": state.diff_summary,
+                            "metaUpdates": state.meta_updates,
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -771,6 +1132,10 @@ class WikiIngestGraph:
                             "runId": state.run_id,
                             "corpusFingerprint": state.corpus_fingerprint,
                             "writtenTargets": state.written_targets,
+                            "quarantinedTargets": state.quarantined_targets,
+                            "skippedSources": state.skipped_sources,
+                            "diffSummary": state.diff_summary,
+                            "metaUpdates": state.meta_updates,
                             "receipts": state.coverage_receipts,
                         },
                     )
@@ -780,6 +1145,9 @@ class WikiIngestGraph:
             "status": state.status,
             "current_node": state.current_node,
             "written_targets": state.written_targets,
+            "quarantined_targets": state.quarantined_targets,
+            "diff_summary": state.diff_summary,
+            "meta_updates": state.meta_updates,
             "coverage_receipts": state.coverage_receipts,
             "corpus_fingerprint": state.corpus_fingerprint,
             "repair_attempts": state.repair_attempts,
@@ -788,6 +1156,33 @@ class WikiIngestGraph:
             "unit_mappings": state.unit_mappings,
             "completed_unit_ids": state.completed_unit_ids,
         }
+
+    @staticmethod
+    def _route_after_apply(lg: _IngestLGState) -> str:
+        if lg.get("status") == "certified" and bool(lg.get("written_targets")):
+            return "refresh_retrieval"
+        return END
+
+    def _node_refresh_retrieval(self, lg: _IngestLGState) -> dict[str, Any]:
+        run_id = lg["run_id"]
+        self._emit(GraphEvent("node_start", {"node": "refresh_retrieval", "runId": run_id}))
+        refresh_info = refresh_wiki_retrieval_index(self.workspace_root)
+        warnings = list(lg.get("warnings") or [])
+        if refresh_info.get("status") == "error":
+            warnings.append(f"retrieval_refresh_failed: {refresh_info.get('error', 'unknown')}")
+        update = {
+            "retrieval_refresh": refresh_info,
+            "warnings": warnings,
+            "current_node": "refresh_retrieval",
+        }
+        self._checkpoint_store(self._to_ingest_state({**lg, **update}))
+        self._emit(
+            GraphEvent(
+                "node_end",
+                {"node": "refresh_retrieval", "runId": run_id, "retrievalRefresh": refresh_info},
+            )
+        )
+        return update
 
     # ---------- Public API ----------
 
@@ -802,11 +1197,15 @@ class WikiIngestGraph:
         source_paths: list[str],
         *,
         require_review: bool = False,
+        autonomous: bool | None = None,
+        incremental: bool | None = None,
         model: str = "",
         reasoning_effort: str | None = None,
         run_id: str | None = None,
     ) -> Iterator[tuple[GraphEvent, IngestState]]:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"
+        use_autonomous = self.autonomous if autonomous is None else bool(autonomous)
+        use_incremental = self.incremental if incremental is None else bool(incremental)
         initial: _IngestLGState = {
             "run_id": rid,
             "workspace_root": str(self.workspace_root),
@@ -815,19 +1214,27 @@ class WikiIngestGraph:
             "model": model,
             "reasoning_effort": reasoning_effort,
             "require_review": bool(require_review),
+            "autonomous": use_autonomous,
+            "incremental": use_incremental,
             "max_retries": self.max_retries,
             "source_hashes": {},
+            "skipped_sources": [],
             "planned_units": [],
             "completed_unit_ids": [],
             "unit_mappings": [],
             "draft_results": [],
             "draft_errors": [],
             "draft_manifest": {},
+            "base_target_hashes": {},
             "conflicts": [],
             "review_decision": None,
             "review_feedback": "",
             "interrupt_payload": None,
             "written_targets": [],
+            "quarantined_targets": [],
+            "diff_summary": [],
+            "meta_updates": [],
+            "retrieval_refresh": {},
             "coverage_receipts": [],
             "corpus_fingerprint": "",
             "repair_attempts": 0,
@@ -847,6 +1254,8 @@ class WikiIngestGraph:
         source_paths: list[str],
         *,
         require_review: bool = False,
+        autonomous: bool | None = None,
+        incremental: bool | None = None,
         model: str = "",
         reasoning_effort: str | None = None,
         run_id: str | None = None,
@@ -856,6 +1265,8 @@ class WikiIngestGraph:
         for _, state in self.start_stream(
             source_paths,
             require_review=require_review,
+            autonomous=autonomous,
+            incremental=incremental,
             model=model,
             reasoning_effort=reasoning_effort,
             run_id=rid,
@@ -919,19 +1330,27 @@ class WikiIngestGraph:
             "model": state.model,
             "reasoning_effort": state.reasoning_effort,
             "require_review": state.require_review,
+            "autonomous": state.autonomous,
+            "incremental": state.incremental,
             "max_retries": state.max_retries,
             "source_hashes": dict(state.source_hashes),
+            "skipped_sources": list(state.skipped_sources),
             "planned_units": list(state.planned_units),
             "completed_unit_ids": list(state.completed_unit_ids),
             "unit_mappings": list(state.unit_mappings),
             "draft_results": [],
             "draft_errors": [],
             "draft_manifest": dict(state.draft_manifest),
+            "base_target_hashes": dict(state.base_target_hashes),
             "conflicts": list(state.conflicts),
             "review_decision": state.review_decision,
             "review_feedback": state.review_feedback,
             "interrupt_payload": state.interrupt,
             "written_targets": list(state.written_targets),
+            "quarantined_targets": list(state.quarantined_targets),
+            "diff_summary": list(state.diff_summary),
+            "meta_updates": list(state.meta_updates),
+            "retrieval_refresh": dict(state.retrieval_refresh),
             "coverage_receipts": list(state.coverage_receipts),
             "corpus_fingerprint": state.corpus_fingerprint,
             "repair_attempts": state.repair_attempts,

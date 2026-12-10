@@ -144,16 +144,24 @@ class IngestState:
     source_paths: list[str]
     model: str = ""
     require_review: bool = False
+    autonomous: bool = False
+    incremental: bool = False
     source_hashes: dict[str, str] = field(default_factory=dict)
+    skipped_sources: list[str] = field(default_factory=list)
     planned_units: list[dict[str, Any]] = field(default_factory=list)
     completed_unit_ids: list[str] = field(default_factory=list)
     unit_mappings: list[dict[str, Any]] = field(default_factory=list)
     draft_manifest: dict[str, str] = field(default_factory=dict)
+    base_target_hashes: dict[str, str] = field(default_factory=dict)
     conflicts: list[dict[str, Any]] = field(default_factory=list)
     interrupt: dict[str, Any] | None = None
     review_decision: str | None = None
     review_feedback: str = ""
     written_targets: list[str] = field(default_factory=list)
+    quarantined_targets: list[dict[str, Any]] = field(default_factory=list)
+    diff_summary: list[dict[str, Any]] = field(default_factory=list)
+    meta_updates: list[str] = field(default_factory=list)
+    retrieval_refresh: dict[str, Any] = field(default_factory=dict)
     gate_errors: list[str] = field(default_factory=list)
     repair_attempts: int = 0
     max_retries: int = 2
@@ -174,16 +182,24 @@ class IngestState:
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "require_review": self.require_review,
+            "autonomous": self.autonomous,
+            "incremental": self.incremental,
             "source_hashes": dict(self.source_hashes),
+            "skipped_sources": list(self.skipped_sources),
             "planned_units": list(self.planned_units),
             "completed_unit_ids": list(self.completed_unit_ids),
             "unit_mappings": list(self.unit_mappings),
             "draft_manifest": dict(self.draft_manifest),
+            "base_target_hashes": dict(self.base_target_hashes),
             "conflicts": list(self.conflicts),
             "interrupt": dict(self.interrupt) if self.interrupt is not None else None,
             "review_decision": self.review_decision,
             "review_feedback": self.review_feedback,
             "written_targets": list(self.written_targets),
+            "quarantined_targets": list(self.quarantined_targets),
+            "diff_summary": list(self.diff_summary),
+            "meta_updates": list(self.meta_updates),
+            "retrieval_refresh": dict(self.retrieval_refresh),
             "gate_errors": list(self.gate_errors),
             "repair_attempts": self.repair_attempts,
             "max_retries": self.max_retries,
@@ -204,16 +220,24 @@ class IngestState:
             model=str(data.get("model") or ""),
             reasoning_effort=data.get("reasoning_effort"),
             require_review=bool(data.get("require_review", False)),
+            autonomous=bool(data.get("autonomous", False)),
+            incremental=bool(data.get("incremental", False)),
             source_hashes=dict(data.get("source_hashes") or {}),
+            skipped_sources=list(data.get("skipped_sources") or []),
             planned_units=list(data.get("planned_units") or []),
             completed_unit_ids=list(data.get("completed_unit_ids") or []),
             unit_mappings=list(data.get("unit_mappings") or []),
             draft_manifest=dict(data.get("draft_manifest") or {}),
+            base_target_hashes=dict(data.get("base_target_hashes") or {}),
             conflicts=list(data.get("conflicts") or []),
             interrupt=dict(data["interrupt"]) if data.get("interrupt") is not None else None,
             review_decision=data.get("review_decision"),
             review_feedback=str(data.get("review_feedback") or ""),
             written_targets=list(data.get("written_targets") or []),
+            quarantined_targets=list(data.get("quarantined_targets") or []),
+            diff_summary=list(data.get("diff_summary") or []),
+            meta_updates=list(data.get("meta_updates") or []),
+            retrieval_refresh=dict(data.get("retrieval_refresh") or {}),
             gate_errors=list(data.get("gate_errors") or []),
             repair_attempts=int(data.get("repair_attempts", 0)),
             max_retries=int(data.get("max_retries", 2)),
