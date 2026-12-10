@@ -36,8 +36,10 @@ class TestStudioV2GraphFrontend(unittest.TestCase):
                 source = resp.read().decode("utf-8")
             for token in ("innerHTML", "outerHTML", "Math.random", ".style.", 'setAttribute("style"'):
                 self.assertNotIn(token, source)
+            self.assertNotRegex(source, r"""(?i)\bstyle\s*=|setAttribute\s*\(\s*['"]style['"]|\.style\b""")
             for token in ("export function computeCitationFocus", "export function renderKnowledgeGraph",
-                          "readPaths", "kg-zoom-controls", "kg-viewport", "kg-edges", "kg-nodes", "kg-labels"):
+                          "readPaths", "activeScanPaths", "isStreaming", "kg-zoom-controls", "kg-viewport",
+                          "kg-edges", "kg-nodes", "kg-labels", "kg-pulses", "kg-scan-ring", "kg-legend"):
                 self.assertIn(token, source)
 
     def test_graph_module_in_node(self):
@@ -65,6 +67,7 @@ assert.deepEqual(computeCitationFocus(nodes, edges, ["a"]).focusNodes, new Set([
 
 class Element extends EventTarget {
   children = [];
+  isConnected = true;
   attrs = new Map();
   setAttribute(k, v) { this.attrs.set(k, String(v)); }
   getAttribute(k) { return this.attrs.get(k) ?? null; }
@@ -84,8 +87,28 @@ globalThis.DOMPoint = class {
   matrixTransform() { return this; }
 };
 globalThis.document = {
-  activeElement: null, createElementNS: () => new Element(), createElement: () => new Element(),
+  activeElement: null, documentElement: new Element(),
+  createElementNS: () => new Element(), createElement: () => new Element(),
 };
+const frames = new Map(), observers = new Set();
+let nextFrame = 0;
+const motion = Object.assign(new EventTarget(), { matches: false });
+globalThis.window = {
+  requestAnimationFrame(callback) { frames.set(++nextFrame, callback); return nextFrame; },
+  cancelAnimationFrame(id) { frames.delete(id); },
+  matchMedia(query) { assert.equal(query, "(prefers-reduced-motion: reduce)"); return motion; },
+};
+globalThis.MutationObserver = class {
+  constructor(callback) { this.callback = callback; }
+  observe() { observers.add(this.callback); }
+  disconnect() { observers.delete(this.callback); }
+};
+function tick(time) {
+  assert.equal(frames.size, 1);
+  const [[id, callback]] = frames;
+  frames.delete(id);
+  callback(time);
+}
 function fire(el, type, props = {}) {
   el.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), props));
 }
@@ -94,15 +117,17 @@ function render(options = {}, renderer = renderKnowledgeGraph) {
   renderer(container, {nodes, edges, focusOnly: false, ...options});
   const [svg] = container.children;
   const viewport = svg.children[0], overlay = svg.children.at(-1);
-  const [wires, circles, labels] = viewport.children;
-  assert.deepEqual(viewport.children.map(g => g.getAttribute("class")), ["kg-edges","kg-nodes","kg-labels"]);
+  const [wires, pulses, circles, labels] = viewport.children;
+  assert.deepEqual(viewport.children.map(g => g.getAttribute("class")), ["kg-edges","kg-pulses","kg-nodes","kg-labels"]);
+  const legend = svg.children.find(el => el.getAttribute("class") === "kg-legend");
+  const captions = legend.children.map(el => el.textContent).filter(Boolean);
   const buttons = overlay.children[0].children;
   const byId = new Map(circles.children.map(node => [node.getAttribute("data-node-id"), node]));
   const coords = new Map([...byId].map(([id, node]) => {
     const dot = node.children.find(c => c.getAttribute("class") === "kg-dot");
     return [id, [Number(dot.getAttribute("cx")), Number(dot.getAttribute("cy"))]];
   }));
-  return { svg, viewport, wires, labels, buttons, byId, coords };
+  return { svg, viewport, wires, pulses, labels, captions, buttons, byId, coords };
 }
 const selected = [];
 const options = { citedPaths: ["a", "d"], readPaths: ["a", "c"], activePath: "c", onSelectNode: id => selected.push(id) };
@@ -153,6 +178,81 @@ const capped = render({ nodes: many, edges: [...hubs, edge("099","097"), edge("0
   citedPaths: ["099","096"], readPaths: ["095"] });
 assert.equal(capped.byId.size, 80);
 for (const id of ["099","098","097","096","095"]) assert.ok(capped.byId.has(id));
+
+const idle = render({ nodes: many, edges: hubs, focusOnly: true });
+assert.equal(idle.byId.size, 80);
+assert.match(idle.byId.get("098").getAttribute("class"), /kg-node-hub/);
+const childWith = (el, cls) => el.children.find(child => child.getAttribute("class") === cls);
+assert.ok(childWith(idle.byId.get("098"), "kg-node-ring"));
+assert.ok(childWith(idle.byId.get("098"), "kg-node-spokes"));
+assert.deepEqual(idle.captions, ["문서","읽음","인용"]);
+assert.equal(frames.size, 0);
+const liveOptions = { citedPaths: ["island"], readPaths: ["c"], activeScanPaths: ["a"], isStreaming: true, focusOnly: true };
+const live = render(liveOptions);
+assert.deepEqual(new Set(live.byId.keys()), new Set(["island","a","b","c","e"]));
+assert.deepEqual(live.captions, ["문서","읽음","인용","탐색 중"]);
+assert.ok(childWith(live.byId.get("island"), "kg-node-ring"));
+assert.ok(childWith(live.byId.get("island"), "kg-node-spokes"));
+assert.match(live.byId.get("a").getAttribute("class"), /kg-node-scan/);
+assert.match(live.byId.get("c").getAttribute("class"), /kg-node-scan/);
+assert.equal(live.wires.children.filter(w => w.getAttribute("class").includes("kg-edge-scan")).length, 3);
+const scanRing = childWith(live.byId.get("a"), "kg-scan-ring");
+assert.equal(live.pulses.children.length, 4);
+assert.ok(live.pulses.children.every(dot => dot.getAttribute("class") === "kg-pulse-dot"));
+const dot = live.pulses.children[0];
+tick(1200);
+const before = [dot.getAttribute("cx"), dot.getAttribute("cy"), dot.getAttribute("opacity")];
+const radius = scanRing.getAttribute("r");
+tick(1500);
+assert.notDeepEqual([dot.getAttribute("cx"), dot.getAttribute("cy")], before.slice(0, 2));
+assert.notEqual(scanRing.getAttribute("r"), radius);
+const [ax, ay] = live.coords.get("a"), [bx, by] = live.coords.get("b");
+const t = (Number(dot.getAttribute("cx")) - ax) / (bx - ax);
+assert.ok(t > 0 && t < 1 && Math.abs(Number(dot.getAttribute("cy")) - (ay + t * (by - ay))) < 1e-8);
+assert.ok(Number(dot.getAttribute("opacity")) > 0 && Number(dot.getAttribute("opacity")) <= 1);
+
+const oldFrame = [...frames.keys()][0];
+const restarted = render(liveOptions);
+assert.ok(!frames.has(oldFrame));
+assert.equal(frames.size, 1);
+assert.equal(observers.size, 1);
+assert.equal(live.pulses.children.length, 0);
+const stopped = render({ ...liveOptions, isStreaming: false });
+assert.equal(stopped.pulses.children.length, 0);
+assert.equal(restarted.pulses.children.length, 0);
+assert.equal(frames.size, 0);
+assert.equal(observers.size, 0);
+assert.ok(stopped.captions.includes("탐색 중"));
+
+motion.matches = true;
+const quiet = render(liveOptions);
+assert.ok(childWith(quiet.byId.get("a"), "kg-scan-ring"));
+assert.equal(quiet.pulses.children.length, 0);
+assert.equal(frames.size, 0);
+motion.matches = false;
+fire(motion, "change");
+assert.equal(frames.size, 1);
+motion.matches = true;
+fire(motion, "change");
+assert.equal(frames.size, 0);
+motion.matches = false;
+const busy = render({nodes: many, edges: hubs, activeScanPaths: ["098"], isStreaming: true});
+assert.equal(busy.pulses.children.length, 8);
+container.isConnected = false;
+for (const callback of observers) callback();
+assert.equal(frames.size, 0);
+assert.equal(observers.size, 0);
+assert.equal(busy.pulses.children.length, 0);
+container.isConnected = true;
+render(liveOptions);
+container.isConnected = false;
+tick(2000);
+assert.equal(frames.size, 0);
+assert.equal(observers.size, 0);
+container.isConnected = true;
+const overflow = render({ nodes: many, edges: [], activeScanPaths: ["099"],
+  citedPaths: ["098"], readPaths: many.slice(0, 85).map(n => n.id) });
+assert.equal(overflow.byId.size, 87);
 """
 
 
