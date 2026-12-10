@@ -880,7 +880,7 @@ function renderAutomation() {
     const targets=queueTargets(item),canRun=['pending','needs_attention'].includes(item.status),canIgnore=['pending','needs_attention'].includes(item.status);
     return `<article class="queue-card ${escapeHTML(item.status)}"><div class="queue-card-main"><div class="queue-title"><span class="file-badge">MD</span><strong>${escapeHTML(item.title||item.source||'이름 없는 원문')}</strong></div><div class="queue-meta"><span>${escapeHTML(item.origin==='conversation'?'대화 저장':changeLabels[item.change]||item.change||item.origin||'변경')}</span><span class="queue-status">${escapeHTML(queueLabels[item.status]||item.status)}</span><span>${escapeHTML(formatElapsed(item))}</span>${item.jobId?`<span>작업 ${escapeHTML(item.jobId)}</span>`:''}</div>${item.source?`<button class="queue-source" data-page="${escapeHTML(item.source)}">${escapeHTML(item.source)}</button>`:''}${item.reason?`<p class="queue-reason">${escapeHTML(item.reason)}</p>`:''}${targets.length?`<div class="queue-targets"><span>실제 반영 대상</span>${targets.map(target=>`<button data-page="${escapeHTML(target.id)}">${escapeHTML(target.title||target.id)}</button>`).join('')}</div>`:''}</div><div class="queue-actions">${canRun?`<button data-watch-run="${escapeHTML(item.id)}">${item.status==='needs_attention'?'재시도':'실행'}</button>`:''}${canIgnore?`<button data-watch-ignore="${escapeHTML(item.id)}">제외</button>`:''}</div></article>`;
   }).join(''):'<div class="automation-empty">감지된 Markdown 변경이 없습니다. 설정을 적용해도 기존 파일은 별도로 선택하지 않는 한 추가하지 않습니다.</div>';
-  $('#automation-panel').innerHTML=`<div class="automation-heading"><div><span class="eyebrow">FOLDER WATCH</span><h2>폴더 감시</h2><p>기본은 OFF입니다. 감지만 켜면 대기열에 쌓이고, 자동 실행은 별도 동의가 필요합니다.</p></div><span class="automation-state ${automation.enabled?'on':''}">${escapeHTML(status)}${draft?' · 입력 변경 적용 전':''}</span></div><form id="watch-config-form" class="watch-config"><label class="field compact-field">감시할 원문 폴더<input name="sourcePath" value="${escapeHTML(formValues.sourcePath)}" ${disabled?'disabled':''} autocomplete="off"></label><div class="watch-options"><label><input type="checkbox" name="enabled" ${formValues.enabled?'checked':''} ${disabled?'disabled':''}>폴더 감시 켜기 <small>변경 감지와 수동 실행</small></label><label><input type="checkbox" name="autoRun" ${formValues.autoRun?'checked':''} ${disabled?'disabled':''}>자동 실행 허용 <small>선택한 모델을 사용해 위키 파일을 변경할 수 있음</small></label><label><input type="checkbox" name="includeExisting" ${formValues.includeExisting?'checked':''} ${disabled?'disabled':''}>기존 파일도 처음 한 번 감지 <small>기본 선택 안 함</small></label></div><div class="watch-form-footer"><p>${reason?escapeHTML(reason):'대시보드 서버가 실행 중이고 현재 연결한 워크스페이스에서만 작동합니다.'}<br>Markdown만 · 파일당 최대 2MB · 감시 OFF는 새 변경 감지와 자동 실행 시작을 멈춥니다.<br>현재 실행, 명시적 수동 실행, 대화 원문 저장은 취소되지 않습니다.</p><button class="button primary" type="submit" ${disabled?'disabled':''}>${watchSubmitting?'적용 중…':'설정 적용'}</button></div></form><div class="queue-heading"><div><h3>실시간 작업 대기열</h3><span>대기 ${counts.pending||0} · 실행 ${counts.running||0} · 완료 ${counts.completed||0} · 확인 ${counts.needsAttention||0}</span></div><small>${rangeStart}–${rangeEnd} / 전체 ${page.total}개 · 완료 시간은 실제 기록만 표시합니다.</small></div><div class="queue-list">${rows}</div><div class="queue-pagination" aria-label="작업 대기열 페이지"><span>${rangeStart}–${rangeEnd} / ${page.total}</span><div><button data-action="queue-previous" ${hasPrevious?'':'disabled'}>이전</button><button data-action="queue-next" ${hasNext?'':'disabled'}>다음</button></div></div>`;
+  $('#automation-panel').innerHTML=`<div class="automation-heading"><div><h2>폴더 감시</h2><p>기본은 OFF입니다. 감지만 켜면 대기열에 쌓이고, 자동 실행은 별도 동의가 필요합니다.</p></div><span class="automation-state ${automation.enabled?'on':''}">${escapeHTML(status)}${draft?' · 입력 변경 적용 전':''}</span></div><form id="watch-config-form" class="watch-config"><label class="field compact-field">감시할 원문 폴더<input name="sourcePath" value="${escapeHTML(formValues.sourcePath)}" ${disabled?'disabled':''} autocomplete="off"></label><div class="watch-options"><label><input type="checkbox" name="enabled" ${formValues.enabled?'checked':''} ${disabled?'disabled':''}>폴더 감시 켜기 <small>변경 감지와 수동 실행</small></label><label><input type="checkbox" name="autoRun" ${formValues.autoRun?'checked':''} ${disabled?'disabled':''}>자동 실행 허용 <small>선택한 모델을 사용해 위키 파일을 변경할 수 있음</small></label><label><input type="checkbox" name="includeExisting" ${formValues.includeExisting?'checked':''} ${disabled?'disabled':''}>기존 파일도 처음 한 번 감지 <small>기본 선택 안 함</small></label></div><div class="watch-form-footer"><p>${reason?escapeHTML(reason):'대시보드 서버가 실행 중이고 현재 연결한 워크스페이스에서만 작동합니다.'}<br>Markdown만 · 파일당 최대 2MB · 감시 OFF는 새 변경 감지와 자동 실행 시작을 멈춥니다.<br>현재 실행, 명시적 수동 실행, 대화 원문 저장은 취소되지 않습니다.</p><button class="button primary" type="submit" ${disabled?'disabled':''}>${watchSubmitting?'적용 중…':'설정 적용'}</button></div></form><div class="queue-heading"><div><h3>실시간 작업 대기열</h3><span>대기 ${counts.pending||0} · 실행 ${counts.running||0} · 완료 ${counts.completed||0} · 확인 ${counts.needsAttention||0}</span></div><small>${rangeStart}–${rangeEnd} / 전체 ${page.total}개 · 완료 시간은 실제 기록만 표시합니다.</small></div><div class="queue-list">${rows}</div><div class="queue-pagination" aria-label="작업 대기열 페이지"><span>${rangeStart}–${rangeEnd} / ${page.total}</span><div><button data-action="queue-previous" ${hasPrevious?'':'disabled'}>이전</button><button data-action="queue-next" ${hasNext?'':'disabled'}>다음</button></div></div>`;
   restoreWatchFocus(focus);
 }
 function watchConfigPayload(form=$('#watch-config-form')) {
@@ -920,16 +920,16 @@ function renderGraph() {
 }
 function renderDetail() {
   if (isProject()) { renderProjectDetail(); return; }
-  const source=currentSource(); if (!source) { $('#detail-panel').innerHTML='<div class="detail-top"><span class="eyebrow">SOURCE INSPECTOR</span><h3>원문을 선택해 주세요</h3></div><div class="detail-content"><p class="coverage-note">카드를 선택하면 실제 절차 기록과 연결된 문서를 보여줍니다.</p></div>'; return; }
+  const source=currentSource(); if (!source) { $('#detail-panel').innerHTML='<div class="detail-top"><h3>원문을 선택해 주세요</h3></div><div class="detail-content"><p class="coverage-note">카드를 선택하면 실제 절차 기록과 연결된 문서를 보여줍니다.</p></div>'; return; }
   const coverage=source.coverage?.valid?source.coverage:null,done=new Set(source.run?.completed_stages||[]),percent=coverage?Math.round((coverage.projected+coverage.omitted)/coverage.total*100):null,groups=[['읽기 · 범위 확인',procedure.slice(0,2)],['합성 계획 확정',procedure.slice(2,3)],['위키 반영',procedure.slice(3,7)],['구조 검증',procedure.slice(7,8)],['최종 검토 · 완료',procedure.slice(8)]]; let first=true;
   const steps=groups.map(([label,keys])=>{const failed=label==='구조 검증'&&(source.run?.blockers||[]).includes('STRUCTURAL_VALIDATION_FAILED'),complete=!failed&&keys.every(key=>done.has(key))&&(label!=='최종 검토 · 완료'||source.stage==='done'),active=!complete&&first;if(active)first=false;return `<div class="step ${complete?'complete':active?'current':''}"><span class="step-dot">${complete?'✓':active?'•':''}</span>${label}<small>${failed?'실패':complete?'확인됨':active?'다음 단계':'대기'}</small></div>`;}).join('');
   const refs=(source.references||[]).filter(ref=>!ref.startsWith('wiki/_meta/')),blockers=(source.run?.blockers||[]).filter(blocker=>blocker!=='PROCEDURE_STAGE_MISSING');
   const worker=parallelWorker(source.id),workerInfo=worker?`<div class="worker-detail"><strong>${escapeHTML(workerLabel(worker,source))}</strong>${worker.error?`<span>${escapeHTML(worker.error)}</span>`:''}<small>시도 ${escapeHTML(worker.attempt||0)} · 읽기 ${escapeHTML(worker.readCount||0)}회</small>${worker.canStop?`<button data-worker-stop="${escapeHTML(source.id)}">이 원문 중단</button>`:''}${worker.canRetry?`<button data-worker-retry="${escapeHTML(source.id)}">재시도</button>`:''}</div>`:'';
-  $('#detail-panel').innerHTML=`<div class="detail-top"><span class="eyebrow">SOURCE INSPECTOR</span><h3>${escapeHTML(source.title)}</h3><div class="detail-path">${escapeHTML(source.id)}</div></div><div class="detail-content"><div class="coverage-line"><span>원문 내용 처리</span><strong>${percent===null?'범위 확인 전':percent+'%'}</strong></div><div class="coverage-track">${coverage?`<i style="width:${coverage.projected/coverage.total*100}%"></i><i class="omitted" style="width:${coverage.omitted/coverage.total*100}%"></i>`:''}</div><div class="coverage-note">${coverage?`반영 ${coverage.projected} · 사유 있는 제외 ${coverage.omitted} · 보류 ${coverage.deferred}<br>전체 ${coverage.total}개 구간 · 검증 완료와 별도 집계`:source.coverage?'반영 기록이 현재 원문과 일치하지 않아 집계를 표시하지 않습니다.':'확정된 반영 기록이 생기면 처리량을 표시합니다.'}</div><div class="steps">${steps}</div>${workerInfo}${blockers.length?`<div class="blocker-note">${blockers.map(blocker=>escapeHTML(niceBlocker[blocker]||blocker)).join('<br>')}</div>`:''}<div class="related-title">연결된 위키 ${refs.length}</div><div class="related-links">${refs.slice(0,6).map(ref=>`<button data-page="${escapeHTML(ref)}">${escapeHTML(graphNodeTitle(ref))}</button>`).join('')||'<span class="muted">아직 반영된 페이지가 없어요</span>'}</div></div><div class="detail-footer"><span>${phaseLabels[source.stage]}</span><button class="text-button" data-page="${escapeHTML(source.id)}">원문 보기</button></div>`;
+  $('#detail-panel').innerHTML=`<div class="detail-top"><h3>${escapeHTML(source.title)}</h3><div class="detail-path">${escapeHTML(source.id)}</div></div><div class="detail-content"><div class="coverage-line"><span>원문 내용 처리</span><strong>${percent===null?'범위 확인 전':percent+'%'}</strong></div><div class="coverage-track">${coverage?`<i style="width:${coverage.projected/coverage.total*100}%"></i><i class="omitted" style="width:${coverage.omitted/coverage.total*100}%"></i>`:''}</div><div class="coverage-note">${coverage?`반영 ${coverage.projected} · 사유 있는 제외 ${coverage.omitted} · 보류 ${coverage.deferred}<br>전체 ${coverage.total}개 구간 · 검증 완료와 별도 집계`:source.coverage?'반영 기록이 현재 원문과 일치하지 않아 집계를 표시하지 않습니다.':'확정된 반영 기록이 생기면 처리량을 표시합니다.'}</div><div class="steps">${steps}</div>${workerInfo}${blockers.length?`<div class="blocker-note">${blockers.map(blocker=>escapeHTML(niceBlocker[blocker]||blocker)).join('<br>')}</div>`:''}<div class="related-title">연결된 위키 ${refs.length}</div><div class="related-links">${refs.slice(0,6).map(ref=>`<button data-page="${escapeHTML(ref)}">${escapeHTML(graphNodeTitle(ref))}</button>`).join('')||'<span class="muted">아직 반영된 페이지가 없어요</span>'}</div></div><div class="detail-footer"><span>${phaseLabels[source.stage]}</span><button class="text-button" data-page="${escapeHTML(source.id)}">원문 보기</button></div>`;
 }
 function renderProjectDetail() {
   const page=state.graph.nodes.find(node=>node.id===selectedPage)||state.graph.nodes[0]; if(!page){$('#detail-panel').innerHTML='<div class="detail-content">표시할 프로젝트 문서가 없습니다.</div>';return;} const outgoing=state.graph.edges.filter(edge=>edge.source===page.id),incoming=state.graph.edges.filter(edge=>edge.target===page.id),link=id=>`<button data-select-page="${escapeHTML(id)}">${escapeHTML(graphNodeTitle(id))}</button>`;
-  $('#detail-panel').innerHTML=`<div class="detail-top"><span class="eyebrow">PROJECT INSPECTOR</span><h3>${escapeHTML(page.title)}</h3><div class="detail-path">${escapeHTML(page.id)}</div></div><div class="detail-content"><div class="coverage-line"><span>문서의 실제 연결</span><strong>${incoming.length+outgoing.length}개</strong></div><p class="coverage-note">읽기 전용 프로젝트 문서입니다.</p><div class="related-title">이 문서가 참조하는 문서 ${outgoing.length}</div><div class="related-links">${outgoing.map(edge=>link(edge.target)).join('')||'<span class="muted">연결된 문서 없음</span>'}</div><div class="related-title">이 문서를 참조하는 문서 ${incoming.length}</div><div class="related-links">${incoming.map(edge=>link(edge.source)).join('')||'<span class="muted">참조하는 문서 없음</span>'}</div></div><div class="detail-footer"><span>실제 프로젝트 파일</span><button class="text-button" data-page="${escapeHTML(page.id)}">문서 읽기</button></div>`;
+  $('#detail-panel').innerHTML=`<div class="detail-top"><h3>${escapeHTML(page.title)}</h3><div class="detail-path">${escapeHTML(page.id)}</div></div><div class="detail-content"><div class="coverage-line"><span>문서의 실제 연결</span><strong>${incoming.length+outgoing.length}개</strong></div><p class="coverage-note">읽기 전용 프로젝트 문서입니다.</p><div class="related-title">이 문서가 참조하는 문서 ${outgoing.length}</div><div class="related-links">${outgoing.map(edge=>link(edge.target)).join('')||'<span class="muted">연결된 문서 없음</span>'}</div><div class="related-title">이 문서를 참조하는 문서 ${incoming.length}</div><div class="related-links">${incoming.map(edge=>link(edge.source)).join('')||'<span class="muted">참조하는 문서 없음</span>'}</div></div><div class="detail-footer"><span>실제 프로젝트 파일</span><button class="text-button" data-page="${escapeHTML(page.id)}">문서 읽기</button></div>`;
 }
 function renderLibrary() {
   const nodes=state.graph.nodes.filter(node=>!query||(node.title+' '+node.id).toLowerCase().includes(query.toLowerCase()));
@@ -1307,7 +1307,251 @@ $('#chat-save-form').addEventListener('change',event=>{if(event.target.matches?.
 $('#chat-save-form').addEventListener('submit',async event=>{event.preventDefault();const button=$('#chat-save-submit');if(button.disabled)return;button.disabled=true;$('.form-error',event.target).textContent='';try{await commitChatSave();await refresh(true);}catch(error){handleChatSaveError(error,event.target);} });
 $('#file-upload').addEventListener('change',async event=>{const file=event.target.files[0];if(!file)return;try{if(file.size>2_000_000)throw new Error('2MB 이하의 Markdown 파일을 선택하세요.');await api('upload',{name:file.name,content:await file.text()});await refresh(true);toast('자료를 추가했습니다.');}catch(error){toast(error.message);}finally{event.target.value='';}});
 
-async function start(){try{token=(await api('session')).token;}catch(error){toast(error.message);}await refresh(true);setInterval(()=>{if(!document.hidden)refresh();},2500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh(true);});}
+function initStudioIntro(){
+  const intro=$('#studio-intro');
+  if(!intro)return;
+  const reduced=Boolean(globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  let dismissed=false,timer=null,rafId=0,cleanupCanvas=()=>{};
+  const finish=(immediate=false)=>{
+    if(dismissed)return;
+    dismissed=true;
+    if(timer){clearTimeout(timer);timer=null;}
+    cleanupCanvas();
+    document.body.classList.add('studio-ready');
+    if(immediate||reduced){intro.hidden=true;return;}
+    intro.classList.add('is-exiting');
+    setTimeout(()=>{intro.hidden=true;},480);
+  };
+  if(reduced){finish(true);return;}
+
+  const canvas=$('#intro-canvas');
+  const ctx=canvas?.getContext?.('2d');
+  if(canvas&&ctx&&typeof globalThis.requestAnimationFrame==='function'){
+    let seed=20261210;
+    const rand=()=>{seed=(seed+0x6D2B79F5)|0;let t=Math.imul(seed^(seed>>>15),1|seed);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};
+    const nodes=[
+      [-180,-108,8,1],[-118,-108,-6,1],[-56,-108,10,1],[0,-104,0,1],[56,-108,-10,1],[118,-108,6,1],[180,-108,-8,1],
+      [-74,-44,24,0.72],[-24,-48,-24,0.72],[28,-46,24,0.72],[76,-44,-22,0.72],
+      [-42,8,-26,0.48],[0,4,30,0.48],[44,10,-24,0.48],
+      [-58,60,26,0.25],[4,56,-30,0.25],[60,62,24,0.25],
+      [-126,104,-14,0.05],[-64,100,26,0.05],[0,104,-24,0.05],[66,102,24,0.05],[128,106,-12,0.05]
+    ];
+    const edges=[
+      [0,7],[1,7],[1,8],[2,8],[3,8],[3,9],[4,9],[5,9],[5,10],[6,10],
+      [7,8],[8,9],[9,10],[7,11],[7,12],[8,11],[8,12],[9,12],[9,13],[10,12],[10,13],
+      [11,12],[12,13],[11,14],[11,15],[12,14],[12,15],[12,16],[13,15],[13,16],
+      [14,15],[15,16],[14,17],[14,18],[15,18],[15,19],[15,20],[16,20],[16,21],
+      [17,18],[18,19],[19,20],[20,21]
+    ];
+    const glyphChars=['Σ','λ','∫','∂','[[',']]','§','f(x)','α','π','c²','E','m','w','k','∞','⊢','≡','→','⊕','d','o','g'];
+    const glyphs=Array.from({length:52},(_,i)=>{
+      const angle=rand()*Math.PI*2,radius=0.14+Math.sqrt(rand())*0.86;
+      const tier=rand(),spread=tier<0.65?1:tier<0.91?1.8:2.8;
+      return {
+        text:glyphChars[i%glyphChars.length],
+        nx:Math.cos(angle)*radius*0.44,
+        ny:0.12+Math.sin(angle)*0.16+rand()*0.14,
+        depth:0.35+rand()*0.65,
+        rot:(rand()-0.5)*0.42,
+        spread,
+        seed:rand()*Math.PI*2,
+        ox:0,oy:0,
+        delay:rand()*0.45
+      };
+    });
+    const sparks=Array.from({length:7},(_,i)=>({
+      edgeIndex:(i*6)%edges.length,
+      phase:i/7,
+      speed:0.36+(i%3)*0.12
+    }));
+
+    let width=0,height=0,dpr=1;
+    const resize=()=>{
+      dpr=Math.min(globalThis.devicePixelRatio||1,2);
+      width=intro.clientWidth||globalThis.innerWidth||1280;
+      height=intro.clientHeight||globalThis.innerHeight||800;
+      canvas.width=Math.round(width*dpr);
+      canvas.height=Math.round(height*dpr);
+      ctx.setTransform(dpr,0,0,dpr,0,0);
+    };
+    resize();
+
+    const pointer={x:0.5,y:0.5,active:false,sx:0.5,sy:0.5,px:-9999,py:-9999,interacted:false};
+    const onMove=event=>{
+      const rect=intro.getBoundingClientRect?.()||{left:0,top:0,width:width||1,height:height||1};
+      pointer.px=event.clientX-rect.left;
+      pointer.py=event.clientY-rect.top;
+      pointer.x=pointer.px/Math.max(rect.width,1);
+      pointer.y=pointer.py/Math.max(rect.height,1);
+      pointer.active=true;
+      if(!pointer.interacted){
+        pointer.interacted=true;
+        if(timer){clearTimeout(timer);timer=setTimeout(()=>finish(false),5200);}
+      }
+    };
+    const onLeave=()=>{pointer.active=false;pointer.x=0.5;pointer.y=0.5;pointer.px=-9999;pointer.py=-9999;};
+    globalThis.addEventListener?.('resize',resize);
+    intro.addEventListener('pointermove',onMove);
+    intro.addEventListener('pointerleave',onLeave);
+    cleanupCanvas=()=>{
+      if(rafId){globalThis.cancelAnimationFrame?.(rafId);rafId=0;}
+      globalThis.removeEventListener?.('resize',resize);
+      intro.removeEventListener('pointermove',onMove);
+      intro.removeEventListener('pointerleave',onLeave);
+    };
+
+    const startTime=globalThis.performance?.now?.()||Date.now();
+    let lastTime=startTime;
+    const frame=now=>{
+      if(dismissed)return;
+      const dt=Math.min(0.05,Math.max(0.001,(now-lastTime)/1000));
+      lastTime=now;
+      const t=(now-startTime)/1000;
+      const damp=1-Math.exp(-8*dt);
+      pointer.sx+=(pointer.x-pointer.sx)*damp;
+      pointer.sy+=(pointer.y-pointer.sy)*damp;
+
+      ctx.clearRect(0,0,width,height);
+      const cx=width*0.5;
+      const cy=height*0.51;
+      const scale=Math.min(width/680,height/560,1.18);
+      const yaw=Math.sin(t*0.55)*0.12+(pointer.sx-0.5)*0.34;
+      const pitch=(pointer.sy-0.5)*0.14;
+      const cosY=Math.cos(yaw),sinY=Math.sin(yaw),cosP=Math.cos(pitch),sinP=Math.sin(pitch);
+
+      // Subtle architectural light pool following pointer (pixelcore key + fill feel)
+      const lightX=pointer.active?pointer.px:cx+(pointer.sx-0.5)*160;
+      const lightY=pointer.active?pointer.py:cy-40;
+      const glow=ctx.createRadialGradient(lightX,lightY,12,lightX,lightY,Math.max(width,height)*0.36);
+      glow.addColorStop(0,'rgba(255,255,255,0.62)');
+      glow.addColorStop(1,'rgba(255,255,255,0)');
+      ctx.fillStyle=glow;
+      ctx.fillRect(0,0,width,height);
+
+      // Far plane: scattered raw glyphs with hover-particle-dissolve brush repulsion & exact home return
+      const brushRadius=Math.min(width,height)*0.16;
+      const glyphDampUp=1-Math.exp(-7.5*dt);
+      const glyphDampDown=1-Math.exp(-3.6*dt);
+      ctx.textAlign='center';
+      ctx.textBaseline='middle';
+      for(const g of glyphs){
+        const appear=Math.min(1,Math.max(0,(t-g.delay)/0.75));
+        if(appear<=0)continue;
+        const ease=1-Math.pow(1-appear,3);
+        const homeX=cx+g.nx*width+(pointer.sx-0.5)*(-18*g.depth);
+        const homeY=cy+g.ny*height+(1-ease)*22+(pointer.sy-0.5)*(-10*g.depth);
+        let tx=0,ty=0;
+        if(pointer.active){
+          const dx=homeX-pointer.px,dy=homeY-pointer.py,dist=Math.hypot(dx,dy);
+          if(dist<brushRadius&&dist>0.1){
+            const falloff=1-dist/brushRadius;
+            const push=falloff*falloff*38*g.spread;
+            tx=(dx/dist)*push+Math.cos(t*1.6+g.seed)*4*falloff;
+            ty=(dy/dist)*push+Math.sin(t*1.4+g.seed)*4*falloff;
+          }
+        }
+        const rate=(tx||ty)?glyphDampUp:glyphDampDown;
+        g.ox+=(tx-g.ox)*rate;
+        g.oy+=(ty-g.oy)*rate;
+        ctx.save();
+        ctx.translate(homeX+g.ox,homeY+g.oy);
+        ctx.rotate(g.rot+g.ox*0.008);
+        const fontSize=Math.round((11+g.depth*5)*Math.max(0.85,scale));
+        ctx.font=`500 ${fontSize}px ui-monospace,SFMono-Regular,Menlo,monospace`;
+        ctx.fillStyle=`rgba(90,100,114,${(0.18+g.depth*0.34)*ease})`;
+        ctx.fillText(g.text,0,0);
+        ctx.restore();
+      }
+
+      // Play plane: 3D wireframe truss with bottom-to-top construction sequence
+      const projected=nodes.map(([x,y,z,level])=>{
+        const rx=x*cosY-z*sinY;
+        const rz=x*sinY+z*cosY;
+        const ry=y*cosP-rz*sinP;
+        const fz=y*sinP+rz*cosP;
+        const persp=560/(560-fz);
+        return {x:cx+rx*scale*persp,y:cy+ry*scale*persp,z:fz,level,persp};
+      });
+      const buildProgress=Math.min(1,Math.max(0,(t-0.14)/1.05));
+      for(const [a,b] of edges){
+        const p1=projected[a],p2=projected[b];
+        const edgeLevel=Math.min(p1.level,p2.level);
+        const seg=Math.min(1,Math.max(0,(buildProgress-edgeLevel*0.58)/0.38));
+        if(seg<=0)continue;
+        const ex=p1.x+(p2.x-p1.x)*seg;
+        const ey=p1.y+(p2.y-p1.y)*seg;
+        const depthAlpha=0.32+((p1.z+p2.z+80)/160)*0.45;
+        const distLight=Math.hypot((p1.x+p2.x)*0.5-lightX,(p1.y+p2.y)*0.5-lightY);
+        const boost=Math.max(0,1-distLight/220)*0.32;
+        ctx.beginPath();
+        ctx.moveTo(p1.x,p1.y);
+        ctx.lineTo(ex,ey);
+        ctx.strokeStyle=`rgba(44,54,66,${Math.min(0.86,depthAlpha+boost)})`;
+        ctx.lineWidth=(0.9+boost*1.1)*Math.max(0.85,scale);
+        ctx.stroke();
+      }
+
+      // Nodes & upward knowledge sparks
+      for(const p of projected){
+        const show=Math.min(1,Math.max(0,(buildProgress-p.level*0.56)/0.32));
+        if(show<=0)continue;
+        const r=(p.level>=0.95?3.4:2.4)*p.persp*show*Math.max(0.85,scale);
+        ctx.beginPath();
+        ctx.arc(p.x,p.y,r,0,Math.PI*2);
+        ctx.fillStyle=p.level>=0.95?'rgba(27,32,38,0.92)':'rgba(98,110,124,0.85)';
+        ctx.fill();
+      }
+      if(buildProgress>0.75){
+        const sparkAlpha=Math.min(1,(buildProgress-0.75)/0.25);
+        for(const s of sparks){
+          const [a,b]=edges[s.edgeIndex];
+          const from=projected[b],to=projected[a];
+          const u=(t*s.speed+s.phase)%1;
+          const sx=from.x+(to.x-from.x)*u;
+          const sy=from.y+(to.y-from.y)*u;
+          ctx.beginPath();
+          ctx.arc(sx,sy,2.1*Math.max(0.85,scale),0,Math.PI*2);
+          ctx.fillStyle=`rgba(43,84,196,${0.72*sparkAlpha*Math.sin(u*Math.PI)})`;
+          ctx.fill();
+        }
+      }
+
+      // Sparse analytical wireframe callouts on desktop widths (technical-wireframe-info-layout)
+      if(width>=840&&t>0.9){
+        const ca=Math.min(1,(t-0.9)/0.55);
+        ctx.font='500 12px ui-monospace,SFMono-Regular,Menlo,monospace';
+        const callouts=[
+          {node:projected[7],dx:-110,dy:-8,label:'links · 근거 연결',align:'right'},
+          {node:projected[16],dx:106,dy:10,label:'raw/ · 원문 조각',align:'left'}
+        ];
+        for(const c of callouts){
+          const tx=c.node.x+c.dx,ty=c.node.y+c.dy;
+          ctx.beginPath();
+          ctx.moveTo(c.node.x,c.node.y);
+          ctx.lineTo(tx+(c.align==='right'?12:-12),ty);
+          ctx.lineTo(tx,ty);
+          ctx.strokeStyle=`rgba(130,142,156,${0.55*ca})`;
+          ctx.lineWidth=1;
+          ctx.stroke();
+          ctx.fillStyle=`rgba(90,100,114,${0.86*ca})`;
+          ctx.textAlign=c.align;
+          ctx.fillText(c.label,tx+(c.align==='right'?-6:6),ty);
+        }
+      }
+
+      rafId=globalThis.requestAnimationFrame(frame);
+    };
+    rafId=globalThis.requestAnimationFrame(frame);
+  }
+
+  $('#intro-enter')?.addEventListener('click',()=>finish(false));
+  intro.addEventListener('click',event=>{if(event.target===intro||event.target===canvas)finish(false);});
+  document.addEventListener('keydown',event=>{
+    if(!dismissed&&(event.key==='Escape'||event.key==='Enter'||event.key===' ')){event.preventDefault();finish(false);}
+  });
+  timer=setTimeout(()=>finish(false),3600);
+}
+async function start(){initStudioIntro();try{token=(await api('session')).token;}catch(error){toast(error.message);}await refresh(true);setInterval(()=>{if(!document.hidden)refresh();},2500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh(true);});}
 globalThis.WikiStudioApp = globalThis.WikiStudioApp || {};
 globalThis.WikiStudioApp.start = start;
 

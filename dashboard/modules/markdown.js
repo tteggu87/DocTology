@@ -139,7 +139,8 @@
 
     function renderEmptyChat(state, icon) {
       const prompts = suggestedPrompts(state?.graph?.nodes);
-      return `<div class="chat-empty"><div class="empty-mark">D</div><span class="eyebrow">ASK YOUR WIKI</span><h1>지식의 연결을 따라<br>대화를 시작하세요.</h1><p>${state?.graph?.nodes?.length ? `${escapeHTML(state.name)}의 ${state.graph.nodes.length}개 문서를 읽을 준비가 됐습니다.` : '위키를 연결하면 문서와 원문을 근거로 답합니다.'}</p><div id="suggested-prompts" class="suggested-prompts">${prompts.map(prompt => `<button type="button" data-suggestion="${escapeHTML(prompt.text)}"><span>${escapeHTML(prompt.text)}</span>${icon('arrow')}</button>`).join('')}</div></div>`;
+      const emblem = '<div class="empty-mark" aria-hidden="true"><svg viewBox="0 0 44 44" fill="none"><line x1="6" y1="22" x2="38" y2="22" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.2"/><line x1="22" y1="6" x2="22" y2="38" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.2"/><line x1="11" y1="11" x2="33" y2="33" stroke="currentColor" stroke-opacity="0.18" stroke-width="1"/><circle cx="22" cy="22" r="10.5" stroke="currentColor" stroke-width="2.8"/><line x1="32.5" y1="8" x2="32.5" y2="32.5" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/><circle cx="22" cy="22" r="3" fill="currentColor"/></svg></div>';
+      return `<div class="chat-empty">${emblem}<h1>지식의 연결을 따라<br>대화를 시작하세요.</h1><p>${state?.graph?.nodes?.length ? `${escapeHTML(state.name)}의 ${state.graph.nodes.length}개 문서를 읽을 준비가 됐습니다.` : '위키를 연결하면 문서와 원문을 근거로 답합니다.'}</p><div id="suggested-prompts" class="suggested-prompts">${prompts.map(prompt => `<button type="button" data-suggestion="${escapeHTML(prompt.text)}"><span>${escapeHTML(prompt.text)}</span>${icon('arrow')}</button>`).join('')}</div></div>`;
     }
 
     return {
