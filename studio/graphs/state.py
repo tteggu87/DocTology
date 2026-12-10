@@ -162,7 +162,7 @@ class IngestState:
     current_node: str = "preflight_and_plan"
     status: str = "pending"
     warnings: list[str] = field(default_factory=list)
-    reasoning_effort: str = ""
+    reasoning_effort: str | None = None
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -202,7 +202,7 @@ class IngestState:
             mode=str(data.get("mode") or "wiki"),
             source_paths=list(data.get("source_paths") or []),
             model=str(data.get("model") or ""),
-            reasoning_effort=str(data.get("reasoning_effort") or ""),
+            reasoning_effort=data.get("reasoning_effort"),
             require_review=bool(data.get("require_review", False)),
             source_hashes=dict(data.get("source_hashes") or {}),
             planned_units=list(data.get("planned_units") or []),

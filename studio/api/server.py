@@ -52,6 +52,11 @@ _RESERVED_FILENAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1,
                        *(f"LPT{i}" for i in range(1, 10))}
 
 
+def _requested_reasoning_effort(body: dict[str, Any]) -> str | None:
+    effort = body.get("reasoningEffort")
+    return None if effort is None else str(effort)
+
+
 def _llm_health(client: LLMClient) -> dict[str, Any]:
     provider, model, base_url, configured = "unconfigured", "", "", False
     effort, has_key = "", False
@@ -759,7 +764,7 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"error": "sourcePaths must be a non-empty list of strings"}, code=400)
             require_review = bool(body.get("requireReview", False))
             model = str(body.get("model") or "")
-            effort = str(body.get("reasoningEffort") or "")
+            effort = _requested_reasoning_effort(body)
             if stream:
                 try:
                     for path in raw_sources:
@@ -772,7 +777,8 @@ def _make_handler(app: StudioServerApp):
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 
-        def _stream_ingest(self, graph: WikiIngestGraph, paths: list[str], review: bool, model: str, effort: str) -> None:
+        def _stream_ingest(self, graph: WikiIngestGraph, paths: list[str], review: bool, model: str,
+                           effort: str | None) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -819,7 +825,7 @@ def _make_handler(app: StudioServerApp):
                     decision=str(decision) if decision is not None else None,
                     feedback=feedback,
                     model=str(model) if model is not None else None,
-                    reasoning_effort=str(body["reasoningEffort"]) if body.get("reasoningEffort") is not None else None,
+                    reasoning_effort=_requested_reasoning_effort(body),
                 )
             except KeyError as exc:
                 return self._send_json({"error": str(exc)}, code=404)
@@ -942,7 +948,7 @@ def _make_handler(app: StudioServerApp):
                     query=query,
                     conversation_id=conversation_id,
                     model=model,
-                    reasoning_effort=str(body.get("reasoningEffort") or ""),
+                    reasoning_effort=_requested_reasoning_effort(body),
                     cancel_event=cancel_event,
                 ):
                     final_state = state
