@@ -1,1 +1,193 @@
-/* Studio v2 kinetic logo intro stylesheet (implemented by v2-intro-director). */
+.studio-intro {
+  --ink: #293138;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  isolation: isolate;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  overflow: hidden;
+  color: var(--ink);
+  background: radial-gradient(ellipse at 47% 39%, #fff 12%, #fcfcfa 52%, #eceeed 115%);
+}
+
+.studio-intro[hidden] { display: none; }
+.studio-intro.is-exiting {
+  animation: intro-exit 280ms ease-out both;
+  pointer-events: none;
+}
+
+.intro-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.intro-stage {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  width: 100%;
+  pointer-events: none;
+}
+
+/* Draw the nine geometric forms in one em square with a common bowl and baseline. */
+.intro-wordmark {
+  display: flex;
+  position: relative;
+  gap: 0.036em;
+  font-size: min(16vw, 19vh, 146px);
+  line-height: 1;
+  color: var(--ink);
+}
+
+.intro-char {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 0.68em;
+  height: 1em;
+  color: transparent;
+  user-select: none;
+}
+
+.is-playing .intro-char {
+  animation: intro-assemble 740ms var(--ease) var(--arrival) backwards;
+}
+
+.intro-char:nth-child(1) { --arrival: 860ms; --x: -0.62em; --y: 0.58em; --angle: -19deg; }
+.intro-char:nth-child(2) { --arrival: 908ms; --x: -0.30em; --y: -0.32em; --angle: 24deg; }
+.intro-char:nth-child(3) { --arrival: 956ms; --x: -0.20em; --y: 0.92em; --angle: -34deg; }
+.intro-char:nth-child(4) { --arrival: 1004ms; --x: -0.04em; --y: -0.50em; --angle: 13deg; }
+.intro-char:nth-child(5) { --arrival: 1052ms; --x: 0.12em; --y: 0.78em; --angle: -21deg; }
+.intro-char:nth-child(6) { --arrival: 1100ms; --x: 0.20em; --y: -0.42em; --angle: 26deg; }
+.intro-char:nth-child(7) { --arrival: 1148ms; --x: 0.38em; --y: 0.46em; --angle: -26deg; }
+.intro-char:nth-child(8) { --arrival: 1196ms; --x: 0.49em; --y: -0.24em; --angle: 17deg; }
+.intro-char:nth-child(9) { --arrival: 1244ms; --x: 0.76em; --y: 0.72em; --angle: 30deg; }
+
+.intro-char::before, .intro-char::after {
+  content: "";
+  position: absolute;
+  box-sizing: border-box;
+}
+
+.intro-char.has-node::before {
+  inset: auto 0 0;
+  height: 0.68em;
+  border: 0.118em solid var(--ink);
+  border-radius: 50%;
+}
+
+.intro-char.has-node::after {
+  left: 50%;
+  bottom: 0.34em;
+  width: 0.47em;
+  height: 0.47em;
+  border-radius: 50%;
+  transform: translate(-50%, 50%);
+  background:
+    radial-gradient(circle, #404b53 0 9%, transparent 10%),
+    linear-gradient(0deg, transparent calc(50% - 0.45px), #889298 50%, transparent calc(50% + 0.45px)),
+    linear-gradient(90deg, transparent calc(50% - 0.4px), #889298 50%, transparent calc(50% + 0.4px)),
+    linear-gradient(49deg, transparent calc(50% - 0.45px), #889298 50%, transparent calc(50% + 0.45px));
+}
+
+.is-playing .has-node::after {
+  animation: intro-illuminate 420ms ease-out calc(var(--arrival) + 440ms) backwards;
+}
+
+.intro-char.char-d {
+  background: linear-gradient(var(--ink), var(--ink)) right / 0.123em 100% no-repeat;
+}
+.intro-char.char-c::before { clip-path: polygon(0 0, 100% 0, 100% 23%, 51% 50%, 100% 77%, 100% 100%, 0 100%); }
+.intro-char.char-t {
+  width: 0.39em;
+  background: linear-gradient(var(--ink), var(--ink)) left 0.32em / 100% 0.116em no-repeat;
+}
+.intro-char.char-t::before {
+  inset: 0.10em 0 0 0.09em;
+  border: solid var(--ink);
+  border-width: 0 0 0.12em 0.12em;
+  border-radius: 0 0 0.07em 0.16em;
+}
+.intro-char.char-l { width: 0.13em; background: var(--ink); }
+.intro-char.char-g {
+  background: linear-gradient(var(--ink), var(--ink)) right bottom / 0.12em 0.66em no-repeat;
+}
+.intro-char.char-g::before {
+  inset: 0.32em 0 -0.265em;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  background:
+    radial-gradient(circle at center, transparent 0.22em, var(--ink) 0.226em 0.335em, transparent 0.34em)
+      top / 100% 0.68em no-repeat,
+    radial-gradient(ellipse 0.34em 0.31em at 50% 0, transparent 63%, var(--ink) 65% 98%, transparent)
+      bottom / 100% 0.31em no-repeat;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 83%, 23% 79%, 30% 67%, 0 67%);
+}
+.intro-char.char-y { width: 0.66em; }
+.intro-char.char-y::before {
+  inset: 0.32em 0 -0.24em;
+  background: var(--ink);
+  clip-path: polygon(0 0, 21% 0, 52% 53%, 80% 0, 100% 0, 42% 100%, 21% 100%, 41% 68%);
+}
+
+.intro-truss-spacer { height: clamp(118px, 30vh, 292px); }
+.intro-tagline {
+  margin: clamp(18px, 4vh, 36px) 16px 0;
+  color: #424b50;
+  text-align: center;
+  font: 500 clamp(14px, 1.2vw, 17px)/1.5 var(--sans, system-ui, sans-serif);
+  letter-spacing: -0.035em;
+  word-break: keep-all;
+}
+.intro-actions { margin-top: 18px; }
+.is-playing .intro-tagline { animation: intro-caption 520ms var(--ease) 1360ms backwards; }
+.is-playing .intro-actions { animation: intro-caption 420ms var(--ease) 140ms backwards; }
+.intro-enter {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.2em;
+  min-height: 44px;
+  padding: 0 19px;
+  border: 1px solid #b7bec0;
+  border-radius: 4px;
+  color: #293138;
+  background: #fff;
+  font: 600 14px/1.4 var(--sans, system-ui, sans-serif);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: color 160ms, background-color 160ms, border-color 160ms;
+}
+.intro-enter:hover { color: white; background: #293138; border-color: #293138; }
+.intro-enter:focus-visible { outline: 2px solid #476581; outline-offset: 4px; }
+
+@keyframes intro-assemble {
+  from { opacity: 0; transform: translate(var(--x), var(--y)) rotate(var(--angle)) scale(0.77); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes intro-illuminate { from { opacity: 0; } to { opacity: 1; } }
+@keyframes intro-caption {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes intro-exit { to { opacity: 0; } }
+
+@media (max-width: 600px) {
+  .intro-truss-spacer { height: min(24vh, 47vw); }
+}
+@media (max-height: 420px) {
+  .intro-truss-spacer { height: 21vh; }
+  .intro-tagline, .intro-actions { margin-top: 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio-intro { display: none; }
+  .studio-intro *, .studio-intro *::after, .studio-intro.is-exiting {
+    animation: none;
+    transition: none;
+  }
+}
