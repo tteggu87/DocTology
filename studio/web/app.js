@@ -4,7 +4,8 @@
  */
 
 import { renderKnowledgeGraph } from "/graph.js";
-import { renderMarkdownDom } from "/markdown.js";
+import * as markdown from "/markdown.js";
+const { renderMarkdownDom } = markdown;
 
 const state = {
   token: "",
@@ -18,8 +19,10 @@ const state = {
   rawBoard: { sources: [], summary: { total: 0, certified: 0, needsAttention: 0, progressPct: 0 } },
   boardFilter: "all",
   knowledgeGraph: { nodes: [], edges: [] },
-  activeCitedPaths: [],
-  activeReadPaths: [],
+  citedPaths: [],
+  readPaths: [],
+  activeScanPaths: new Set(),
+  isStreaming: false,
   graphFocusOnly: true,
   retrievalStatus: null,
   health: null,
@@ -140,7 +143,7 @@ function renderFileList() {
     const depth = Math.min(segments.length - 1, segments[0] === "wiki" ? 2 : 1);
     const group = segments.slice(0, depth).join("/") || "작업 공간";
     if (!folders.has(group)) folders.set(group, []);
-    folders.get(group).push({ file, name: segments.slice(depth).join("/") });
+    folders.get(group).push(file);
   }
   for (const [group, entries] of folders) {
     const row = element("li");
@@ -154,9 +157,11 @@ function renderFileList() {
     const summary = element("summary", group);
     summary.append(element("span", entries.length, "count"));
     const files = element("ul", null, "folder-files");
-    for (const { file, name } of entries) {
+    for (const file of entries) {
       const li = document.createElement("li");
-      const btn = actionButton(name, () => openDocument(file.path), "item-btn");
+      const btn = actionButton("", () => openDocument(file.path), "item-btn");
+      const parts = file.path.split("/");
+      btn.append(element("span", parts.pop(), "file-name"), element("span", parts.join("/") || ".", "item-sub"));
       btn.classList.toggle("active", state.activeDocPath === file.path);
       btn.title = file.path;
       li.appendChild(btn);
@@ -250,21 +255,16 @@ function knownPathSet() {
 }
 
 function switchInspectorTab(tab) {
-  const isDoc = tab === "doc";
   const isGraph = tab === "graph";
-  const isLint = tab === "lint";
-  $("inspector-tab-doc").classList.toggle("active", isDoc);
-  $("inspector-tab-graph").classList.toggle("active", isGraph);
-  $("inspector-tab-lint").classList.toggle("active", isLint);
-  $("inspector-doc-view").classList.toggle("active", isDoc);
-  $("inspector-graph-view").classList.toggle("active", isGraph);
-  $("inspector-lint-view").classList.toggle("active", isLint);
-  for (const name of ["doc", "graph", "lint"]) {
-    $("inspector-tab-" + name).setAttribute("aria-pressed", String(tab === name));
+  for (const name of ["graph", "lint"]) {
+    const active = tab === name;
+    $("inspector-tab-" + name).classList.toggle("active", active);
+    $("inspector-tab-" + name).setAttribute("aria-pressed", String(active));
+    $("inspector-" + name + "-view").classList.toggle("active", active);
   }
   if (isGraph) {
     renderGraphPanel();
-  } else if (isLint) {
+  } else {
     renderLintReport(state.latestLint);
   }
 }
@@ -367,17 +367,19 @@ async function runWikiLint() {
 function renderGraphPanel() {
   const nodes = state.knowledgeGraph.nodes || [];
   const edges = state.knowledgeGraph.edges || [];
-  const focusCount = state.activeCitedPaths.length;
+  const focusCount = state.citedPaths.length;
   $("graph-meta").textContent =
     `노드 ${nodes.length} · 연결 ${edges.length}${focusCount ? ` · 인용 ${focusCount}개` : ""}`;
-  $("graph-focus-toggle").textContent = state.graphFocusOnly ? "인용 포커스" : "전체 그래프";
-  $("graph-focus-toggle").setAttribute("aria-pressed", String(state.graphFocusOnly));
+  $("graph-focus-toggle").disabled = !focusCount || state.isStreaming;
+  $("graph-focus-toggle").setAttribute("aria-pressed", String(Boolean(focusCount) && state.graphFocusOnly && !state.isStreaming));
   renderKnowledgeGraph($("graph-canvas"), {
     nodes,
     edges,
-    citedPaths: state.activeCitedPaths,
-    readPaths: state.activeReadPaths,
-    focusOnly: state.graphFocusOnly,
+    citedPaths: state.citedPaths,
+    readPaths: state.readPaths,
+    activeScanPaths: [...state.activeScanPaths],
+    isStreaming: state.isStreaming,
+    focusOnly: state.graphFocusOnly && !state.isStreaming,
     activePath: state.activeDocPath,
     onSelectNode: (path) => openDocument(path),
   });
@@ -512,9 +514,18 @@ function renderRelations(relations) {
 async function openDocument(relPath, heading = "", expectedHash = "") {
   const request = ++documentRequest;
   state.activeDocPath = relPath;
-  switchInspectorTab("doc");
-  renderFileList();
-  $("doc-placeholder").hidden = true;
+  const dialog = $("document-dialog");
+  if (!dialog.open) dialog.showModal();
+  $("inspector-tab-doc").disabled = false;
+  $("doc-title").textContent = relPath.split("/").pop();
+  $("doc-placeholder").hidden = false;
+  for (const file of $("file-list").querySelectorAll(".item-btn")) {
+    file.classList.toggle("active", file.title === relPath);
+  }
+  for (const node of $("graph-canvas").querySelectorAll("[data-node-id]")) {
+    node.classList.toggle("selected", node.dataset.nodeId === relPath);
+  }
+  setReaderMode(false);
   $("doc-meta").classList.remove("warning-chip");
   $("doc-meta").textContent = relPath + " 불러오는 중…";
   $("doc-viewer").textContent = "";
@@ -523,15 +534,17 @@ async function openDocument(relPath, heading = "", expectedHash = "") {
   $("doc-sha").classList.add("hidden");
   const scroller = $("doc-rendered").parentElement;
   scroller.scrollTop = 0;
-  if (matchMedia("(max-width: 900px)").matches) $("inspector").scrollIntoView();
+
   try {
     const doc = await apiGet(`/api/v2/files/read?path=${encodeURIComponent(relPath)}`);
     if (request !== documentRequest) return;
+    $("doc-placeholder").hidden = true;
+    $("doc-title").textContent = doc.title || relPath.split("/").pop();
     const changed = expectedHash && expectedHash !== doc.sha256;
     $("doc-meta").classList.toggle("warning-chip", Boolean(changed));
     $("doc-meta").textContent = [doc.path, doc.totalChars + "자", doc.truncated && "일부 표시",
-      changed && "인용 후 원문 변경"].filter(Boolean).join(" · ");
-    $("doc-sha").textContent = (doc.sha256 || "").slice(0, 12);
+      changed && "인용 당시와 현재 문서의 SHA-256이 다릅니다."].filter(Boolean).join(" · ");
+    $("doc-sha").textContent = "SHA-256 " + (doc.sha256 || "").slice(0, 12);
     $("doc-sha").title = "SHA-256 " + (doc.sha256 || "");
     $("doc-sha").classList.toggle("hidden", !doc.sha256);
     $("doc-viewer").textContent = doc.content ?? "";
@@ -539,45 +552,65 @@ async function openDocument(relPath, heading = "", expectedHash = "") {
     $("doc-rendered").replaceChildren(renderMarkdownDom(doc.content, {
       knownPaths: knownPathSet(), sourcePath: doc.path, onOpenPath: openDocument
     }));
-    if (heading) {
-      const slug = text => text.trim().toLowerCase().replace(/\s+/g, "-");
-      const target = [...$("doc-rendered").querySelectorAll(".md-heading")]
-        .find(el => slug(el.textContent) === slug(heading));
-      if (target) target.scrollIntoView({ block: "nearest" });
+    if (heading && dialog.open) {
+      const slugify = markdown.headingSlug || (text => text.trim().toLowerCase().replace(/\s+/g, "-"));
+      const slug = slugify(heading);
+      const headings = $("doc-rendered").querySelectorAll("[data-heading-slug], .md-heading");
+      const target = [...headings].find(el => (el.dataset.headingSlug || slugify(el.textContent)) === slug);
+      if (target) {
+        target.scrollIntoView({ block: "start", behavior: reducedMotion.matches ? "instant" : "smooth" });
+        target.classList.add("md-heading-target");
+        setTimeout(() => target.classList.remove("md-heading-target"), 1600);
+      }
     }
   } catch (err) {
-    if (request === documentRequest) $("doc-meta").textContent = "문서를 열 수 없습니다 · " + err.message;
+    if (request === documentRequest) {
+      $("doc-placeholder").hidden = true;
+      $("doc-meta").textContent = "문서를 열 수 없습니다 · " + err.message;
+    }
   }
 }
 
-function renderReceiptsInspector(receipts, paths = []) {
-  const panel = $("receipts-panel");
+function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
   const list = $("receipt-list");
-  clearElement(list);
-  state.activeCitedPaths = [...new Set((receipts || []).map(r => r.path).filter(Boolean))];
-  state.activeReadPaths = [...new Set([...paths, ...state.activeCitedPaths])];
+  list.replaceChildren();
+  state.citedPaths = [...new Set(receipts.map(r => r.path).filter(Boolean))];
+  state.readPaths = [...new Set([...paths, ...state.citedPaths])];
   renderGraphPanel();
-  if (!receipts || !receipts.length) {
-    panel.classList.add("hidden");
-    return;
-  }
-  panel.classList.remove("hidden");
-  for (const r of receipts) {
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "item-btn";
-    const pathSpan = document.createElement("span");
-    pathSpan.textContent = r.path || "";
-    const shaSpan = document.createElement("span");
-    shaSpan.className = "item-sub";
-    shaSpan.textContent = (r.sha256 || "").slice(0, 8);
-    btn.appendChild(pathSpan);
-    btn.appendChild(shaSpan);
-    btn.addEventListener("click", () => openDocument(r.path, "", r.sha256));
-    li.appendChild(btn);
-    list.appendChild(li);
-  }
+  $("reference-count").textContent = String(receipts.length);
+  $("receipts-panel").hidden = !receipts.length;
+  $("reference-prompt").hidden = Boolean(receipts.length);
+  $("reference-prompt").textContent = hasAnswer
+    ? (state.isStreaming ? "답변의 인용을 확인하고 있습니다." : "이 답변에는 검증된 인용이 없습니다.")
+    : "질문을 보내거나 답변을 선택하면 검증된 인용이 여기에 표시됩니다.";
+  receipts.forEach((receipt, index) => {
+    const row = element("li");
+    const button = actionButton("", () => openDocument(receipt.path, receipt.heading, receipt.sha256), "reference-card");
+    button.append(element("span", `[${index + 1}]`, "reference-number"),
+      element("strong", receipt.title || receipt.path.split("/").pop(), "reference-title"),
+      element("span", receipt.path, "reference-path"),
+      element("span", receipt.sha256 ? "검증됨 · SHA-256 " + receipt.sha256.slice(0, 12) : "검증됨", "reference-status"));
+    row.append(button);
+    list.append(row);
+  });
+  const other = state.readPaths.filter(path => !state.citedPaths.includes(path));
+  const disclosure = $("uncited-disclosure");
+  disclosure.hidden = !other.length;
+  disclosure.querySelector("summary").textContent = `읽었지만 인용하지 않은 문서 ${other.length}개`;
+  disclosure.querySelector("ul").replaceChildren(...other.map(path => {
+    const row = element("li");
+    row.append(actionButton(path, () => openDocument(path), "read-path"));
+    return row;
+  }));
+}
+
+/* Open cited Markdown links with the same receipt as the numbered reference card. */
+function answerMarkdown(content, receipts) {
+  return renderMarkdownDom(content, {
+    knownPaths: knownPathSet(), citations: receipts,
+    onOpenPath: (path, heading, hash) =>
+      openDocument(path, heading, hash || receipts.find(r => r.path === path)?.sha256),
+  });
 }
 
 /* ---------- Conversations & Chat SSE ---------- */
@@ -647,6 +680,160 @@ function jumpChat(bottom) {
     behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
 }
 
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+let disposeTruss;
+
+function syncTruss() {
+  disposeTruss?.();
+  disposeTruss = null;
+  const canvas = $("empty-truss-canvas");
+  if (!canvas || document.hidden || !$("view-chat").classList.contains("active") || !$("studio-intro").hidden) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const listeners = new AbortController();
+  const options = { signal: listeners.signal };
+  const staticFrame = reducedMotion.matches;
+  let seed = 0x446f6354;
+  function random() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+  const glyphs = ["∑", "λ", "∂", "§", "π", "·", "⌁", "·"];
+  const floor = Array.from({ length: 38 }, (_, i) => ({
+    x: 17 + (i % 19 + random()) * 18, y: 112 + (Math.floor(i / 19) + random()) * 15,
+    glyph: glyphs[i % glyphs.length], reach: 4 + random() ** 3 * 11, dx: 0, dy: 0,
+  }));
+  // Three staggered elliptical rings form the triangulated base and converge at the emblem.
+  const points = [];
+  const edges = [];
+  const count = 8;
+  for (const [ring, [radius, height]] of [[80, 0], [46, 16], [17, 34]].entries()) {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.PI * (2 * i + ring * .5) / count;
+      points.push({ x: Math.cos(angle) * radius, z: Math.sin(angle) * radius * .58, h: height });
+      const index = ring * count + i;
+      const next = ring * count + (i + 1) % count;
+      edges.push([index, next]);
+      if (ring < 2) edges.push([index, index + count], [next, index + count]);
+    }
+  }
+  const pointer = { x: 190, y: 78, active: false };
+  let frame = 0, last = 0, elapsed = 0, yaw = 0, pitch = 0;
+  function line(x, y, endX, endY) {
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(endX, endY);
+    ctx.stroke();
+  }
+  function dot(x, y, radius) {
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  function draw(dt) {
+    elapsed += dt;
+    const growth = staticFrame ? 1 : Math.min(1, .18 + elapsed * .92);
+    const follow = 1 - Math.exp(-8 * dt);
+    yaw += ((pointer.active ? (pointer.x - 190) / 190 : 0) - yaw) * follow;
+    pitch += ((pointer.active ? (pointer.y - 78) / 78 : 0) - pitch) * follow;
+    const angle = .20 + Math.sin(elapsed * .22) * .05 + yaw * .17;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    ctx.clearRect(0, 0, 380, 156);
+    ctx.font = "9px ui-monospace, monospace";
+    ctx.fillStyle = "#84909c";
+    for (const mark of floor) {
+      const dx = mark.x - pointer.x, dy = mark.y - pointer.y;
+      const dist = Math.hypot(dx, dy);
+      const exposure = pointer.active ? Math.max(0, 1 - dist / 44) ** 2 : 0;
+      const force = exposure * mark.reach / (dist || 1);
+      const damping = 1 - Math.exp(-dt * (exposure ? 8 : 5));
+      mark.dx += (dx * force - mark.dx) * damping;
+      mark.dy += (dy * force - mark.dy) * damping;
+      if (!exposure && Math.abs(mark.dx) + Math.abs(mark.dy) < .04) mark.dx = mark.dy = 0;
+      ctx.globalAlpha = (mark.y - 78) / 105;
+      ctx.fillText(mark.glyph, mark.x + mark.dx, mark.y + mark.dy);
+    }
+    ctx.globalAlpha = 1;
+    for (const p of points) {
+      p.depth = p.z * cos - p.x * sin;
+      p.px = 190 + p.x * cos + p.z * sin;
+      p.py = 122 - p.h * growth + p.depth * (.19 + pitch * .035);
+    }
+    for (const [a, b] of edges) {
+      const p = points[a], q = points[b];
+      const front = p.depth + q.depth > 0;
+      ctx.strokeStyle = front ? "#53616d" : "#abb6c1";
+      ctx.lineWidth = front ? 1.05 : .7;
+      line(p.px, p.py, q.px, q.py);
+    }
+    ctx.fillStyle = "#39454f";
+    for (const p of points) dot(p.px, p.py, p.depth > 0 ? 1.8 : 1.2);
+
+    // The bowl, mast and radial joints use the studio-mark's proportions.
+    const cx = 190 + yaw * 3, cy = 122 - 59 * growth, radius = 24;
+    ctx.strokeStyle = "#232a31";
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    line(cx + radius, cy + 19, cx + radius, cy - 44);
+    ctx.lineWidth = .95;
+    line(cx, cy, cx + radius, cy - 44);
+    line(cx - radius, cy, cx + radius, cy);
+    line(cx, cy - radius, cx, cy + radius);
+    dot(cx, cy, 3.4);
+    if (!staticFrame && elapsed > 1.1) {
+      const phase = (elapsed - 1.1) % 4.8;
+      if (phase < 1.5) {
+        const route = [points[4], points[12], points[20], { px: cx, py: cy }];
+        const leg = phase * 2, a = route[Math.floor(leg)], b = route[Math.floor(leg) + 1];
+        ctx.fillStyle = "#2b54c4";
+        dot(a.px + (b.px - a.px) * (leg % 1), a.py + (b.py - a.py) * (leg % 1), 2.2);
+      }
+    }
+  }
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
+    ctx.setTransform(canvas.width / 380, 0, 0, canvas.height / 156, 0, 0);
+    draw(0);
+  }
+  function animate(now) {
+    if (!last || now - last >= 1000 / 60 - .5) {
+      draw(last ? Math.min((now - last) / 1000, .05) : 0);
+      last = now;
+    }
+    frame = requestAnimationFrame(animate);
+  }
+  resize();
+  const observer = new ResizeObserver(entries => {
+    const rect = entries[0].contentRect;
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) resize();
+  });
+  observer.observe(canvas);
+  if (!staticFrame) {
+    canvas.addEventListener("pointermove", e => {
+      const rect = canvas.getBoundingClientRect();
+      pointer.x = (e.clientX - rect.left) * 380 / rect.width;
+      pointer.y = (e.clientY - rect.top) * 156 / rect.height;
+      pointer.active = true;
+    }, options);
+    const leave = () => { pointer.active = false; };
+    canvas.addEventListener("pointerleave", leave, options);
+    canvas.addEventListener("pointercancel", leave, options);
+    window.addEventListener("blur", leave, options);
+    frame = requestAnimationFrame(animate);
+  }
+  disposeTruss = () => {
+    cancelAnimationFrame(frame);
+    listeners.abort();
+    observer.disconnect();
+  };
+}
+
 function renderChatOpening() {
   const opening = $("chat-opening").content.cloneNode(true);
   opening.querySelector(".workspace-summary").textContent = state.filesLoaded
@@ -674,12 +861,16 @@ function renderChatOpening() {
     prompts.append(btn);
   }
   $("chat-messages").replaceChildren(opening);
+  syncTruss();
 }
 
 function appendMessageElement(role, content, receipts = [], warnings = [], readPaths = []) {
   const container = $("chat-messages");
   const empty = container.querySelector(".empty-state");
-  if (empty) empty.remove();
+  if (empty) {
+    empty.remove();
+    syncTruss();
+  }
 
   const box = document.createElement("div");
   box.className = `msg msg-${role}`;
@@ -698,14 +889,15 @@ function appendMessageElement(role, content, receipts = [], warnings = [], readP
     previous?.removeAttribute("aria-current");
     box.classList.add("msg-focused");
     box.setAttribute("aria-current", "true");
-    const linked = [...bodyEl.querySelectorAll(".md-inline-link")].map(link => link.title);
-    renderReceiptsInspector(evidence.receipts, [...evidence.readPaths, ...linked]);
+    renderReceiptsInspector(evidence.receipts, evidence.readPaths, true);
   }
   if (role === "assistant") {
     box.tabIndex = 0;
     box.setAttribute("role", "group");
     box.setAttribute("aria-label", "답변 근거 선택");
-    box.addEventListener("click", selectAnswer);
+    box.addEventListener("click", () => {
+      if (!box.classList.contains("msg-focused")) selectAnswer();
+    });
     box.addEventListener("keydown", event => {
       if (event.target === box && event.key === "Enter") {
         event.preventDefault();
@@ -713,13 +905,7 @@ function appendMessageElement(role, content, receipts = [], warnings = [], readP
       }
     });
     roleEl.append(actionButton("복사", () => copyText(evidence.content), "btn-sm answer-copy"));
-    bodyEl.appendChild(
-      renderMarkdownDom(content, {
-        knownPaths: knownPathSet(),
-        citations: receipts || [],
-        onOpenPath: openDocument,
-      })
-    );
+    bodyEl.appendChild(answerMarkdown(content, receipts));
   } else {
     bodyEl.textContent = content;
   }
@@ -747,6 +933,9 @@ let chatRequest = 0;
 async function loadConversation(convId) {
   const request = ++chatRequest;
   state.activeAbort?.abort();
+  state.isStreaming = false;
+  state.activeScanPaths.clear();
+  renderGraphPanel();
   try {
     const conv = await apiGet(`/api/v2/conversations/${encodeURIComponent(convId)}`);
     if (request !== chatRequest || !state.conversations.some(item => item.id === convId)) return;
@@ -756,6 +945,7 @@ async function loadConversation(convId) {
     const container = $("chat-messages");
     clearElement(container);
     switchTab("chat");
+    if (!conv.messages?.length) renderChatOpening();
     $("stream-status").classList.add("hidden");
     let lastAnswer;
     for (const m of conv.messages || []) {
@@ -770,22 +960,14 @@ async function loadConversation(convId) {
 }
 
 const nodeLabels = {
-  classify_query: "질문 분석", hybrid_retrieve: "근거 검색", read_and_expand: "문서 읽기",
-  synthesize_answer: "답변 작성", verify_citations: "인용 검증"
+  classify_query: "분류", hybrid_retrieve: "검색", read_and_expand: "읽기",
+  synthesize_answer: "작성", verify_citations: "검증"
 };
 
 function updateNodePill(nodeName, status) {
-  const wrap = $("node-pills");
-  let pill = wrap.querySelector(`[data-node="${nodeName}"]`);
-  if (!pill) {
-    pill = document.createElement("span");
-    pill.className = "node-pill";
-    pill.dataset.node = nodeName;
-    pill.textContent = nodeLabels[nodeName] || nodeName;
-    pill.title = nodeName;
-    wrap.appendChild(pill);
-  }
-  pill.className = `node-pill ${status}`;
+  const pill = [...$("node-pills").children].find(node => node.dataset.node === nodeName);
+  if (!pill) return;
+  pill.className = "node-pill " + status;
   pill.setAttribute("aria-label", pill.textContent + (status === "done" ? " 완료" : " 진행 중"));
 }
 
@@ -824,10 +1006,16 @@ async function sendChatMessage(query) {
   appendMessageElement("user", query);
   const assistantUi = appendMessageElement("assistant", "검색 및 검증 중...");
 
+  state.activeScanPaths.clear();
+  state.isStreaming = true;
   assistantUi.evidence.content = "";
   assistantUi.selectAnswer();
   const statusBar = $("stream-status");
-  clearElement($("node-pills"));
+  $("node-pills").replaceChildren(...Object.entries(nodeLabels).map(([key, text]) => {
+    const step = element("span", text, "node-pill");
+    step.dataset.node = key;
+    return step;
+  }));
   statusBar.classList.remove("hidden");
   $("send-chat-btn").disabled = true;
   $("stop-chat-btn").classList.remove("hidden");
@@ -841,6 +1029,16 @@ async function sendChatMessage(query) {
   let invalidated = [];
   let retrievalUsage = null;
   let warnings = [];
+  function finishScan() {
+    state.isStreaming = false;
+    state.activeScanPaths.clear();
+    assistantUi.evidence.receipts = verifiedReceipts;
+    if (assistantUi.box.classList.contains("msg-focused")) {
+      renderReceiptsInspector(verifiedReceipts, assistantUi.evidence.readPaths, true);
+    } else {
+      renderGraphPanel();
+    }
+  }
 
   try {
     const resp = await fetch("/api/v2/chat/stream", {
@@ -874,16 +1072,28 @@ async function sendChatMessage(query) {
         accumulated += payload.text;
         assistantUi.evidence.content = accumulated;
         assistantUi.bodyEl.textContent = accumulated;
-      } else if (eventType === "tool_call" && payload.tool === "read_document" && payload.path) {
-        assistantUi.evidence.readPaths.push(payload.path);
+      } else if (eventType === "tool_call" && state.isStreaming) {
+        if (payload.tool === "hybrid_retrieve") {
+          for (const candidate of payload.candidates || []) {
+            const path = typeof candidate === "string" ? candidate : candidate?.path;
+            if (path) state.activeScanPaths.add(path);
+          }
+        } else if (payload.tool === "read_document" && payload.path) {
+          state.activeScanPaths.add(payload.path);
+          assistantUi.evidence.readPaths.push(payload.path);
+        }
+        renderGraphPanel();
       } else if (eventType === "citations") {
         invalidated = payload.invalidated || [];
+        verifiedReceipts = payload.verified || [];
+        finishScan();
       } else if (eventType === "error") {
         throw new Error(payload.error || "응답 생성 실패");
       } else if (eventType === "done") {
         completed = true;
         state.activeConversationId = payload.conversationId || state.activeConversationId;
-        verifiedReceipts = payload.verifiedCitations || [];
+        verifiedReceipts = payload.verifiedCitations || verifiedReceipts;
+        finishScan();
         retrievalUsage = payload.retrievalUsage || null;
         warnings = payload.warnings || [];
       }
@@ -894,19 +1104,12 @@ async function sendChatMessage(query) {
     if (!accumulated) {
       assistantUi.bodyEl.textContent = "(응답이 비어 있습니다.)";
     } else {
-      assistantUi.bodyEl.appendChild(
-        renderMarkdownDom(accumulated, {
-          knownPaths: knownPathSet(),
-          citations: verifiedReceipts,
-          onOpenPath: openDocument,
-        })
-      );
+      assistantUi.bodyEl.appendChild(answerMarkdown(accumulated, verifiedReceipts));
     }
     if (verifiedReceipts.length) {
       assistantUi.box.append(citationRow(verifiedReceipts));
     }
-    assistantUi.evidence.receipts = verifiedReceipts;
-    if (assistantUi.box.classList.contains("msg-focused")) assistantUi.selectAnswer();
+
     for (const entry of invalidated) {
       const note = document.createElement("div");
       note.className = "warning-chip";
@@ -934,9 +1137,13 @@ async function sendChatMessage(query) {
     }
   } finally {
     if (!assistantUi.evidence.content) assistantUi.evidence.content = assistantUi.bodyEl.textContent;
-    state.activeAbort = null;
-    $("send-chat-btn").disabled = false;
-    $("stop-chat-btn").classList.add("hidden");
+    if (request === chatRequest && state.isStreaming) finishScan();
+    if (!completed && request === chatRequest) statusBar.classList.add("hidden");
+    if (state.activeAbort === controller) {
+      state.activeAbort = null;
+      $("send-chat-btn").disabled = false;
+      $("stop-chat-btn").classList.add("hidden");
+    }
   }
 }
 
@@ -1232,6 +1439,7 @@ function switchTab(name) {
   $("view-ingest").classList.toggle("active", !isChat);
   const actions = isChat ? document.querySelector(".composer-actions") : $("ingest-actions");
   actions.prepend($("model-control"));
+  syncTruss();
 }
 
 async function refreshFiles() {
@@ -1682,6 +1890,8 @@ $("refresh-runs-btn").addEventListener("click", () => refreshRuns().catch(report
 function newConversation() {
   ++chatRequest;
   state.activeAbort?.abort();
+  state.isStreaming = false;
+  state.activeScanPaths.clear();
   state.activeConversationId = null;
   updatePromoteButtonVisibility();
   renderConversationList();
@@ -1793,7 +2003,15 @@ $("chat-form").addEventListener("submit", (e) => {
   const query = input.value.trim();
   if (!query || state.activeAbort) return;
   input.value = "";
+  input.rows = 2;
   sendChatMessage(query);
+});
+
+$("chat-input").addEventListener("input", event => {
+  const field = event.currentTarget;
+  field.rows = 2;
+  const lineHeight = parseFloat(getComputedStyle(field).lineHeight);
+  field.rows = Math.min(6, Math.max(2, Math.ceil(field.scrollHeight / lineHeight)));
 });
 
 $("chat-input").addEventListener("keydown", (e) => {
@@ -1813,7 +2031,7 @@ $("start-ingest-btn").addEventListener("click", startIngest);
 $("approve-ingest-btn").addEventListener("click", () => resumeIngest("approve").catch(reportError));
 $("reject-ingest-btn").addEventListener("click", () => resumeIngest("reject").catch(reportError));
 
-$("inspector-tab-doc").addEventListener("click", () => switchInspectorTab("doc"));
+$("inspector-tab-doc").addEventListener("click", () => $("document-dialog").showModal());
 $("inspector-tab-graph").addEventListener("click", () => switchInspectorTab("graph"));
 $("inspector-tab-lint").addEventListener("click", () => switchInspectorTab("lint"));
 $("run-lint-btn").addEventListener("click", () => runWikiLint().catch(reportError));
@@ -1839,5 +2057,20 @@ for (const btn of document.querySelectorAll(".filter-btn")) {
 $("brand-replay").addEventListener("click", () => globalThis.DocTologyIntro?.replay?.());
 $("doc-read-btn").addEventListener("click", () => setReaderMode(false));
 $("doc-raw-btn").addEventListener("click", () => setReaderMode(true));
+let initialIntro = true;
+new MutationObserver(() => {
+  const intro = $("studio-intro");
+  if (initialIntro && (intro.inert || intro.hidden)) {
+    initialIntro = false;
+    if (document.activeElement === $("brand-replay") && $("view-chat").classList.contains("active")) {
+      $("chat-input").focus({ preventScroll: true });
+    }
+  }
+  syncTruss();
+}).observe($("studio-intro"), { attributes: true, attributeFilter: ["hidden", "inert"] });
+document.addEventListener("visibilitychange", syncTruss);
+window.addEventListener("pagehide", () => { disposeTruss?.(); disposeTruss = null; });
+window.addEventListener("pageshow", syncTruss);
+reducedMotion.addEventListener("change", syncTruss);
 renderChatOpening();
 bootstrap();

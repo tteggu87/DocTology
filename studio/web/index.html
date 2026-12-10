@@ -51,7 +51,7 @@
       <span id="health-pill" class="health-pill" role="status">연결 확인 중</span>
     </div>
   </header>
-  <nav class="mobile-nav" aria-label="작업실 영역"><a href="#workspace-main">작업</a><a href="#library">문서 목록</a><a href="#inspector">인스펙터</a></nav>
+  <nav class="mobile-nav" aria-label="작업실 영역"><a href="#workspace-main">작업</a><a href="#library">문서 목록</a><a href="#inspector">지식 맵</a></nav>
   <main class="workbench">
     <!-- Left Panel: Explorer, Conversations, Ingest Runs -->
     <aside id="library" class="panel panel-left">
@@ -96,20 +96,7 @@
         <template id="chat-opening">
           <div class="empty-state">
             <div class="opening-drawing" aria-hidden="true">
-              <svg viewBox="0 0 360 144" preserveAspectRatio="xMidYMid meet">
-                <g class="drawing-guides" fill="none">
-                  <path d="M42 91h274M146 11v119M192 11v119" stroke-dasharray="2 5"/>
-                  <path d="m47 119 90-13 145 10-64 17zM73 115l151 13m-110-19 141 13m-95-14-54 18m100-15-57 18"/>
-                </g>
-                <g class="drawing-truss" fill="none">
-                  <path d="m73 118 73-33 38 30-62 10 24-40 23 35 23-38 42 39-50-6 8-33 71 33-29 6m-112 4 47-5 15-5m-38-30 46-3M146 85l-4 31-20 9m70-43 12 34 30 5"/>
-                </g>
-                <use href="#studio-mark" x="110" y="5" width="106" height="103"/>
-                <g class="drawing-joints">
-                  <circle cx="73" cy="118" r="2.7"/><circle cx="122" cy="125" r="2.7"/><circle cx="169" cy="120" r="2.7"/>
-                  <circle cx="184" cy="115" r="2.7"/><circle cx="234" cy="121" r="2.7"/><circle cx="263" cy="115" r="2.7"/>
-                </g>
-              </svg>
+              <canvas id="empty-truss-canvas" class="empty-truss-canvas" width="380" height="156"></canvas>
             </div>
             <h1>문서에서 답을 찾으세요</h1>
             <p class="workspace-summary"></p>
@@ -206,42 +193,31 @@
     </section>
 
     <!-- Right Panel: Document & Knowledge Graph Inspector -->
-    <aside id="inspector" class="panel panel-right" aria-label="인스펙터">
-      <div class="inspector-tabs">
-        <button id="inspector-tab-doc" class="tab-btn active" type="button">문서</button>
-        <button id="inspector-tab-graph" class="tab-btn" type="button">지식 그래프</button>
-        <button id="inspector-tab-lint" class="tab-btn" type="button">건강 점검</button>
+    <aside id="inspector" class="panel panel-right" aria-label="지식 맵과 건강 점검">
+      <div class="inspector-tabs" role="group" aria-label="지식 맵 도구">
+        <button id="inspector-tab-graph" class="tab-btn active" aria-pressed="true" aria-controls="inspector-graph-view" type="button">지식 맵</button>
+        <button id="inspector-tab-lint" class="tab-btn" aria-pressed="false" aria-controls="inspector-lint-view" type="button">건강 점검</button>
+        <button id="inspector-tab-doc" class="btn-sm recent-doc" aria-haspopup="dialog" aria-controls="document-dialog" type="button" disabled>최근 문서 ↗</button>
       </div>
-
-      <div id="inspector-doc-view" class="inspector-view active">
-        <div class="reader-tools">
-          <div class="segmented" role="group" aria-label="문서 표시 방식">
-            <button id="doc-read-btn" type="button" aria-pressed="true">읽기</button>
-            <button id="doc-raw-btn" type="button" aria-pressed="false">원문</button>
+      <div id="inspector-graph-view" class="inspector-view active">
+        <section class="graph-tier" aria-labelledby="graph-title">
+          <div class="graph-toolbar">
+            <div><h2 id="graph-title">전체 지식 그래프</h2><span id="graph-meta" class="doc-meta">그래프를 불러오는 중…</span></div>
+            <div class="graph-controls">
+              <button id="graph-focus-toggle" class="btn-sm" type="button" aria-pressed="false">인용 포커스</button>
+              <button id="refresh-graph-btn" class="btn-icon" type="button" aria-label="그래프 새로고침" title="그래프 새로고침">↻</button>
+            </div>
           </div>
-          <span id="doc-sha" class="mono-badge hidden"></span>
-        </div>
-        <div class="reader-scroll">
-          <div id="doc-placeholder" class="reader-placeholder">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#page-icon"/></svg>
-            <h2>문서 미리보기</h2>
+          <div class="graph-frame"><div id="graph-canvas" class="graph-canvas"></div></div>
+        </section>
+        <section id="inspector-references-section" aria-labelledby="references-title">
+          <h2 id="references-title">참고문헌 <span id="reference-count" class="count">0</span></h2>
+          <div id="inspector-references">
+            <p id="reference-prompt" class="doc-meta">질문을 보내거나 답변을 선택하면 검증된 인용이 여기에 표시됩니다.</p>
+            <div id="receipts-panel" hidden><ol id="receipt-list"></ol></div>
+            <details id="uncited-disclosure" hidden><summary></summary><ul></ul></details>
           </div>
-          <div id="doc-meta" class="doc-meta">문서 목록이나 답변의 인용을 선택하세요.</div>
-          <div id="doc-relations"></div>
-          <article id="doc-rendered" class="doc-rendered"></article>
-          <pre id="doc-viewer" class="doc-viewer" hidden></pre>
-        </div>
-      </div>
-
-      <div id="inspector-graph-view" class="inspector-view">
-        <div class="graph-toolbar">
-          <span id="graph-meta" class="doc-meta">그래프 로딩 중...</span>
-          <div class="graph-controls">
-            <button id="graph-focus-toggle" class="btn-sm" type="button">인용 포커스</button>
-            <button id="refresh-graph-btn" class="btn-icon" type="button" aria-label="새로고침" title="새로고침">↻</button>
-          </div>
-        </div>
-        <div id="graph-canvas" class="graph-canvas"></div>
+        </section>
       </div>
 
       <div id="inspector-lint-view" class="inspector-view">
@@ -253,12 +229,33 @@
         <ul id="lint-issue-list" class="lint-issue-list"></ul>
       </div>
 
-      <div id="receipts-panel" class="receipts-panel hidden">
-        <h3>검증된 인용 영수증</h3>
-        <ul id="receipt-list" class="item-list"></ul>
-      </div>
     </aside>
   </main>
+
+  <dialog id="document-dialog" class="document-dialog" aria-labelledby="doc-title">
+    <div id="inspector-doc-view">
+      <header class="reader-header">
+        <div class="reader-heading">
+          <h2 id="doc-title">문서</h2>
+          <form method="dialog"><button class="reader-close" aria-label="문서 닫기" autofocus>×</button></form>
+        </div>
+        <div id="doc-meta" class="doc-meta" role="status"></div>
+        <div class="reader-tools">
+          <div class="segmented" role="group" aria-label="문서 표시 방식">
+            <button id="doc-read-btn" type="button" aria-pressed="true">읽기</button>
+            <button id="doc-raw-btn" type="button" aria-pressed="false">원문</button>
+          </div>
+          <span id="doc-sha" class="mono-badge hidden"></span>
+        </div>
+      </header>
+      <div class="reader-scroll">
+        <div id="doc-placeholder" class="doc-meta">문서를 불러오는 중…</div>
+        <article id="doc-rendered" class="doc-rendered"></article>
+        <pre id="doc-viewer" class="doc-viewer" hidden></pre>
+        <div id="doc-relations"></div>
+      </div>
+    </div>
+  </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <dialog id="status-dialog" class="studio-dialog" aria-labelledby="status-title">
