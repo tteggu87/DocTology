@@ -77,6 +77,7 @@ class _IngestLGState(TypedDict, total=False):
     workspace_root: str
     mode: str
     model: str
+    reasoning_effort: str
     require_review: bool
     max_retries: int
     source_paths: list[str]
@@ -186,6 +187,7 @@ class WikiIngestGraph:
             mode=str(lg.get("mode") or "wiki"),
             source_paths=list(lg.get("source_paths") or []),
             model=str(lg.get("model") or ""),
+            reasoning_effort=str(lg.get("reasoning_effort") or ""),
             require_review=bool(lg.get("require_review", False)),
             status=str(lg.get("status") or "pending"),
             current_node=str(lg.get("current_node") or "preflight_and_plan"),
@@ -224,7 +226,7 @@ class WikiIngestGraph:
         except (KeyError, ValueError, FileNotFoundError):
             return ""
 
-    def _draft_single_unit(self, run_id: str, model: str, unit: SourceUnit) -> tuple[UnitMapping, str]:
+    def _draft_single_unit(self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str = "") -> tuple[UnitMapping, str]:
         """Worker function: reads only its own byte range and writes an isolated draft file."""
         unit_text = read_unit_text(self.workspace_root, unit)
         default_target = f"wiki/sources/{_slugify(Path(unit.source_path).stem)}.md"
@@ -254,6 +256,7 @@ class WikiIngestGraph:
                     LLMMessage(role="user", content=user_prompt),
                 ],
                 model=model,
+                reasoning_effort=reasoning_effort,
                 temperature=0.0,
             )
         )
@@ -360,6 +363,7 @@ class WikiIngestGraph:
                     LLMMessage(role="user", content=user_prompt),
                 ],
                 model=state.model,
+                reasoning_effort=state.reasoning_effort,
                 temperature=0.0,
             )
         )
@@ -490,6 +494,7 @@ class WikiIngestGraph:
                 {
                     "run_id": lg["run_id"],
                     "model": lg.get("model", ""),
+                    "reasoning_effort": lg.get("reasoning_effort", ""),
                     "unit": u,
                 },
             )
@@ -501,7 +506,7 @@ class WikiIngestGraph:
         model = str(payload.get("model") or "")
         unit = SourceUnit.from_dict(payload["unit"])
         try:
-            mapping, _ = self._draft_single_unit(run_id, model, unit)
+            mapping, _ = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort", ""))
             return {"draft_results": [mapping.to_dict()], "draft_errors": []}
         except Exception as exc:
             return {"draft_results": [], "draft_errors": [f"draft_worker_failed: {exc}"]}
@@ -583,6 +588,7 @@ class WikiIngestGraph:
         decision = lg.get("review_decision")
         feedback = str(lg.get("review_feedback") or "")
         model = str(lg.get("model") or "")
+        reasoning_effort = lg.get("reasoning_effort", "")
 
         needs_interrupt = (bool(lg.get("require_review")) or len(conflicts) > 0) and decision is None
         if needs_interrupt:
@@ -613,6 +619,8 @@ class WikiIngestGraph:
                 feedback = str(resumed.get("feedback") or feedback)
                 if resumed.get("model"):
                     model = str(resumed["model"])
+                if resumed.get("reasoning_effort") is not None:
+                    reasoning_effort = str(resumed["reasoning_effort"])
             elif isinstance(resumed, str):
                 decision = resumed
 
@@ -623,6 +631,7 @@ class WikiIngestGraph:
                 "review_feedback": feedback,
                 "interrupt_payload": None,
                 "model": model,
+                "reasoning_effort": reasoning_effort,
             }
             self._checkpoint_store(self._to_ingest_state({**lg, **update}))
             self._emit(GraphEvent("rejected", {"runId": run_id, "feedback": feedback}))
@@ -634,6 +643,7 @@ class WikiIngestGraph:
             "review_feedback": feedback,
             "interrupt_payload": None,
             "model": model,
+            "reasoning_effort": reasoning_effort,
             "current_node": "single_writer_apply",
         }
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
@@ -791,6 +801,7 @@ class WikiIngestGraph:
         *,
         require_review: bool = False,
         model: str = "",
+        reasoning_effort: str = "",
         run_id: str | None = None,
     ) -> Iterator[tuple[GraphEvent, IngestState]]:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"
@@ -800,6 +811,7 @@ class WikiIngestGraph:
             "mode": self.mode,
             "source_paths": list(source_paths),
             "model": model,
+            "reasoning_effort": reasoning_effort,
             "require_review": bool(require_review),
             "max_retries": self.max_retries,
             "source_hashes": {},
@@ -834,6 +846,7 @@ class WikiIngestGraph:
         *,
         require_review: bool = False,
         model: str = "",
+        reasoning_effort: str = "",
         run_id: str | None = None,
     ) -> IngestState:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"
@@ -842,6 +855,7 @@ class WikiIngestGraph:
             source_paths,
             require_review=require_review,
             model=model,
+            reasoning_effort=reasoning_effort,
             run_id=rid,
         ):
             final_state = state
@@ -858,6 +872,7 @@ class WikiIngestGraph:
         decision: str | None = None,
         feedback: str = "",
         model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> Iterator[tuple[GraphEvent, IngestState]]:
         saved = self.store.get_graph_run(run_id)
         if saved is None or saved.get("graphId") != "wiki_ingest":
@@ -877,6 +892,7 @@ class WikiIngestGraph:
                     "decision": decision,
                     "feedback": feedback,
                     "model": model,
+                    "reasoning_effort": reasoning_effort,
                 }
             )
             for event in self.compiled_graph.stream(cmd, config=config, stream_mode="custom"):
@@ -887,6 +903,8 @@ class WikiIngestGraph:
         # Unit-boundary recovery for runs seeded directly in StudioStore without a LangGraph thread
         if model is not None:
             state.model = model
+        if reasoning_effort is not None:
+            state.reasoning_effort = reasoning_effort
         if decision is not None:
             state.review_decision = decision
         if feedback:
@@ -897,6 +915,7 @@ class WikiIngestGraph:
             "mode": state.mode,
             "source_paths": list(state.source_paths),
             "model": state.model,
+            "reasoning_effort": state.reasoning_effort,
             "require_review": state.require_review,
             "max_retries": state.max_retries,
             "source_hashes": dict(state.source_hashes),
@@ -930,6 +949,7 @@ class WikiIngestGraph:
         decision: str | None = None,
         feedback: str = "",
         model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> IngestState:
         final_state: IngestState | None = None
         for _, state in self.resume_stream(
@@ -937,6 +957,7 @@ class WikiIngestGraph:
             decision=decision,
             feedback=feedback,
             model=model,
+            reasoning_effort=reasoning_effort,
         ):
             final_state = state
         if final_state is None:

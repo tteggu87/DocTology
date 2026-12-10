@@ -272,13 +272,14 @@ class TestStudioPowerups(unittest.TestCase):
         self.assertEqual(health, {
             "status": "ok", "mode": "wiki", "workspaceRoot": str(self.root), "tokenRequired": True,
             "llm": {"provider": "openai-compatible", "defaultModel": "model-a", "baseUrl": "https://example.org",
-                    "configured": True}})
+                    "configured": True, "defaultReasoningEffort": "", "hasApiKey": True}})
         self.app.llm = OpenAICompatibleClient("https://api.openai.com/v1", default_model="model-a")
         self.assertFalse(self.request("health")[1]["llm"]["configured"])
         self.app.llm = OpenAICompatibleClient("http://localhost:11434/v1", default_model="local")
         self.assertTrue(self.request("health")[1]["llm"]["configured"])
         self.app.llm = CallableLLMClient(lambda req: "text", model="offline")
         self.assertEqual(self.request("health")[1]["llm"],
-                         {"provider": "callable", "defaultModel": "offline", "baseUrl": "", "configured": True})
+                         {"provider": "callable", "defaultModel": "offline", "baseUrl": "", "configured": True,
+                          "defaultReasoningEffort": "", "hasApiKey": False})
         self.app.llm = object()
         self.assertFalse(self.request("health")[1]["llm"]["configured"])

@@ -114,7 +114,8 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "synthesize_answer"}))
-        for ev in self.synthesize_answer(state, ctx["excerpts"], cancel_event=ctx["cancel_event"]):
+        for ev in self.synthesize_answer(state, ctx["excerpts"], cancel_event=ctx["cancel_event"],
+                                         reasoning_effort=ctx["reasoning_effort"]):
             self._emit(ev)
         self._emit(GraphEvent("node_end", {"node": "synthesize_answer"}))
         return {"draft_answer": state.draft_answer}
@@ -294,10 +295,11 @@ class WikiChatGraph:
         state: ChatState,
         excerpts: dict[str, ReadReceipt],
         *,
+        reasoning_effort: str = "",
         cancel_event: threading.Event | None = None,
     ) -> Iterator[GraphEvent]:
         messages = self._build_messages(state, excerpts)
-        request = LLMRequest(messages=messages, model=state.model)
+        request = LLMRequest(messages=messages, model=state.model, reasoning_effort=reasoning_effort)
         chunks: list[str] = []
         for token in self.llm.stream(request):
             self._check_cancel(cancel_event)
@@ -355,6 +357,7 @@ class WikiChatGraph:
         query: str,
         conversation_id: str,
         model: str = "",
+        reasoning_effort: str = "",
         cancel_event: threading.Event | None = None,
     ) -> Iterator[tuple[GraphEvent, ChatState]]:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
@@ -367,7 +370,8 @@ class WikiChatGraph:
             model=model,
             status="running",
         )
-        self._active_runs[run_id] = {"state": state, "excerpts": {}, "cancel_event": cancel_event}
+        self._active_runs[run_id] = {"state": state, "excerpts": {}, "cancel_event": cancel_event,
+                                     "reasoning_effort": reasoning_effort}
         try:
             for event in self.compiled_graph.stream({"run_id": run_id}, stream_mode="custom"):
                 if isinstance(event, GraphEvent):
