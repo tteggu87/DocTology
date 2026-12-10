@@ -73,9 +73,7 @@ export function renderKnowledgeGraph(
   container,
   { nodes = [], edges = [], citedPaths = [], focusOnly = true, activePath = null, onSelectNode = () => {} } = {}
 ) {
-  while (container.firstChild) {
-    container.removeChild(container.firstChild);
-  }
+  container.replaceChildren();
 
   if (!nodes.length) {
     const empty = document.createElement("div");
@@ -91,11 +89,12 @@ export function renderKnowledgeGraph(
   const visibleIds = new Set(visibleNodes.map((n) => n.id));
   const visibleEdges = edges.filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target));
 
-  const width = 330;
-  const height = 320;
+  const width = container.clientWidth || 330;
+  const height = Math.min(430, Math.max(270, width));
+
   const cx = width / 2;
   const cy = height / 2;
-  const radius = Math.min(width, height) * 0.36;
+  const radius = Math.min(width, height) * 0.38;
 
   // Deterministic circular/concentric layout (cited nodes on inner ring)
   const inner = visibleNodes.filter((n) => cited.has(n.id));
@@ -122,7 +121,7 @@ export function renderKnowledgeGraph(
   const svg = svgEl("svg", {
     viewBox: `0 0 ${width} ${height}`,
     class: "kg-svg",
-    role: "img",
+    role: "group",
     "aria-label": "지식 그래프",
   });
 
@@ -143,36 +142,41 @@ export function renderKnowledgeGraph(
     );
   }
 
-  // Nodes
-  for (const node of visibleNodes) {
+  const labels = [];
+  // Reserve labels for cited and selected nodes first. Crowded labels appear on focus.
+  const priority = n => n.id === activePath ? 2 : cited.has(n.id) ? 1 : 0;
+  const ordered = [...visibleNodes].sort((a, b) => priority(b) - priority(a));
+  for (const node of ordered) {
     const pos = positions.get(node.id);
-    if (!pos) continue;
-    const g = svgEl("g", { class: "kg-node", tabindex: "0" });
     const isCited = cited.has(node.id);
     const isActive = activePath === node.id;
-
-    const circle = svgEl("circle", {
-      cx: pos.x.toFixed(1),
-      cy: pos.y.toFixed(1),
-      r: isCited ? "8" : "5.5",
-      class: `kg-dot${isCited ? " cited" : ""}${isActive ? " active" : ""}`,
+    const title = node.title || node.id;
+    const classes = ["kg-node", isCited && "cited", isActive && "selected"].filter(Boolean);
+    const g = svgEl("g", {
+      class: classes.join(" "), tabindex: 0, role: "button", "aria-label": title + " 문서 열기"
     });
     const titleEl = svgEl("title");
-    titleEl.textContent = `${node.title} (${node.id})`;
-    g.appendChild(titleEl);
-    g.appendChild(circle);
+    titleEl.textContent = title + " (" + node.id + ")";
+    const center = { cx: pos.x, cy: pos.y };
+    g.append(titleEl,
+      svgEl("circle", { ...center, r: 13, fill: "transparent" }),
+      svgEl("circle", { ...center, r: 10, class: "kg-halo" }),
+      svgEl("circle", { ...center, r: isCited ? 7 : 5.5, class: "kg-dot" })
+    );
 
-    if (visibleNodes.length <= 24 || isCited || isActive) {
-      const label = svgEl("text", {
-        x: pos.x.toFixed(1),
-        y: (pos.y + (isCited ? 18 : 14)).toFixed(1),
-        "text-anchor": "middle",
-        class: isCited ? "kg-label cited" : "kg-label",
-      });
-      const shortTitle = node.title.length > 14 ? `${node.title.slice(0, 13)}…` : node.title;
-      label.textContent = shortTitle;
-      g.appendChild(label);
-    }
+    const chars = Array.from(title);
+    const caption = chars.length > 13 ? chars.slice(0, 12).join("") + "…" : title;
+    const half = Array.from(caption).reduce((sum, ch) => sum + (ch.codePointAt(0) > 255 ? 13 : 8), 0) / 2;
+    const x = Math.max(half + 4, Math.min(width - half - 4, pos.x));
+    const y = pos.y + 22;
+    const crowded = labels.some(rect => Math.abs(rect.y - y) < 18 && Math.abs(rect.x - x) < rect.half + half + 4);
+    const label = svgEl("text", {
+      x, y, "text-anchor": "middle",
+      class: ["kg-label", isCited && "cited", crowded && "kg-hover-label"].filter(Boolean).join(" ")
+    });
+    label.textContent = caption;
+    g.append(label);
+    if (!crowded) labels.push({ x, y, half });
 
     g.addEventListener("click", () => onSelectNode(node.id));
     g.addEventListener("keydown", (e) => {

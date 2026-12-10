@@ -5,33 +5,61 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DocTology Studio v2</title>
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/intro.css" />
 </head>
 <body>
+<div id="studio-intro" class="studio-intro" role="dialog" aria-modal="true" aria-label="DocTology 시작 화면">
+  <canvas id="intro-canvas" class="intro-canvas" aria-hidden="true"></canvas>
+  <div class="intro-stage">
+    <div class="intro-wordmark" aria-label="doctology">
+      <span class="intro-char has-node char-d">d</span><span class="intro-char has-node char-o1">o</span><span class="intro-char has-node char-c">c</span><span class="intro-char char-t">t</span><span class="intro-char has-node char-o2">o</span><span class="intro-char char-l">l</span><span class="intro-char has-node char-o3">o</span><span class="intro-char has-node char-g">g</span><span class="intro-char char-y">y</span>
+    </div>
+    <div class="intro-truss-spacer" aria-hidden="true"></div>
+    <p class="intro-tagline">흩어진 원문에서 지식 그래프가 자라는 로컬 작업실</p>
+    <div class="intro-actions">
+      <button id="intro-enter" class="intro-enter" type="button">작업실 열기 <span aria-hidden="true">→</span></button>
+    </div>
+  </div>
+</div>
+  <svg class="svg-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <symbol id="studio-mark" viewBox="0 0 64 72">
+        <g fill="none" stroke="currentColor">
+          <path d="M49 7v51" stroke-width="10" stroke-linecap="round"/>
+          <circle cx="30" cy="42" r="19" stroke-width="9"/>
+          <path d="M49 7 30 42 11 42m19-19v38m0-19h19" stroke-width="1.1"/>
+        </g>
+        <circle cx="30" cy="42" r="3.5" fill="currentColor"/>
+      </symbol>
+      <symbol id="page-icon" viewBox="0 0 24 24">
+        <path d="M5.5 2.5h9l4 4v15h-13zM14 3v5h4m-10 4h7m-7 4h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+      </symbol>
+    </defs>
+  </svg>
   <header class="topbar">
-    <div class="topbar-left">
-      <span class="brand">DocTology Studio</span>
-      <span class="badge badge-version">v2</span>
-      <span id="mode-badge" class="badge badge-mode">WIKI</span>
-      <span id="workspace-root" class="workspace-path" title="">로딩 중...</span>
+    <button id="brand-replay" class="brand" type="button" aria-label="DocTology Studio 시작 화면 다시 보기" title="시작 화면 다시 보기">
+      <svg viewBox="0 0 64 72" aria-hidden="true"><use href="#studio-mark"/></svg>
+      <strong>doctology</strong><span>Studio</span>
+    </button>
+    <div class="workspace-identity">
+      <span id="mode-badge">위키</span><span id="workspace-root" class="workspace-path">연결 확인 중</span>
     </div>
     <div class="topbar-right">
-      <label class="model-label" for="model-input">모델</label>
-      <input id="model-input" class="model-input" type="text" placeholder="기본 모델" autocomplete="off" />
-      <span id="retrieval-badge" class="badge" title="검색 인덱스 상태">검색 확인 중</span>
+      <span id="retrieval-badge" title="검색 인덱스 상태">검색 확인 중</span>
       <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
-      <span id="health-pill" class="health-pill">연결 확인 중</span>
+      <span id="health-pill" class="health-pill" role="status">연결 확인 중</span>
     </div>
   </header>
-
+  <nav class="mobile-nav" aria-label="작업실 영역"><a href="#workspace-main">작업</a><a href="#library">문서 목록</a><a href="#inspector">인스펙터</a></nav>
   <main class="workbench">
     <!-- Left Panel: Explorer, Conversations, Ingest Runs -->
-    <aside class="panel panel-left">
+    <aside id="library" class="panel panel-left">
       <section class="sidebar-section">
         <div class="section-header">
-          <h2>워크스페이스 문서</h2>
-          <button id="refresh-files-btn" class="btn-icon" type="button" title="새로고침">↻</button>
+          <h2>문서 목록 <span id="file-count" class="count"></span></h2>
+          <button id="refresh-files-btn" class="btn-icon" type="button" aria-label="새로고침" title="새로고침">↻</button>
         </div>
-        <input id="file-filter" class="search-input" type="search" placeholder="경로 필터..." autocomplete="off" />
+        <input id="file-filter" class="search-input" type="search" aria-label="문서 경로 검색" placeholder="문서 경로 검색" autocomplete="off" />
         <ul id="file-list" class="item-list"></ul>
       </section>
 
@@ -49,43 +77,62 @@
       <section id="runs-section" class="sidebar-section">
         <div class="section-header">
           <h2>인제스트 실행</h2>
-          <button id="refresh-runs-btn" class="btn-icon" type="button" title="새로고침">↻</button>
+          <button id="refresh-runs-btn" class="btn-icon" type="button" aria-label="새로고침" title="새로고침">↻</button>
         </div>
         <ul id="run-list" class="item-list"></ul>
       </section>
     </aside>
 
     <!-- Center Panel: Chat & Ingest -->
-    <section class="panel panel-center">
-      <nav class="tab-bar" role="tablist">
-        <button id="tab-chat" class="tab-btn active" type="button" role="tab" aria-selected="true">위키 Q&amp;A</button>
-        <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">위키 인제스트</button>
+    <section id="workspace-main" class="panel panel-center">
+      <nav class="tab-bar" role="tablist" aria-label="작업 모드">
+        <button id="tab-chat" class="tab-btn active" type="button" role="tab" aria-selected="true">문서 대화</button>
+        <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">인제스트</button>
       </nav>
 
       <!-- Wiki Q&A View -->
-      <div id="view-chat" class="tab-view active">
-        <div id="chat-messages" class="chat-messages">
+      <div id="view-chat" class="tab-view active" role="tabpanel" aria-labelledby="tab-chat">
+        <template id="chat-opening">
           <div class="empty-state">
-            <h3>위키 기반 질문하기</h3>
-            <p>질문을 입력하면 로컬 위키와 문서를 검색·읽기 검증한 뒤 근거 인용과 함께 답변합니다.</p>
+            <div class="opening-drawing" aria-hidden="true">
+              <svg viewBox="0 0 360 144" preserveAspectRatio="xMidYMid meet">
+                <g class="drawing-guides" fill="none">
+                  <path d="M42 91h274M146 11v119M192 11v119" stroke-dasharray="2 5"/>
+                  <path d="m47 119 90-13 145 10-64 17zM73 115l151 13m-110-19 141 13m-95-14-54 18m100-15-57 18"/>
+                </g>
+                <g class="drawing-truss" fill="none">
+                  <path d="m73 118 73-33 38 30-62 10 24-40 23 35 23-38 42 39-50-6 8-33 71 33-29 6m-112 4 47-5 15-5m-38-30 46-3M146 85l-4 31-20 9m70-43 12 34 30 5"/>
+                </g>
+                <use href="#studio-mark" x="110" y="5" width="106" height="103"/>
+                <g class="drawing-joints">
+                  <circle cx="73" cy="118" r="2.7"/><circle cx="122" cy="125" r="2.7"/><circle cx="169" cy="120" r="2.7"/>
+                  <circle cx="184" cy="115" r="2.7"/><circle cx="234" cy="121" r="2.7"/><circle cx="263" cy="115" r="2.7"/>
+                </g>
+              </svg>
+            </div>
+            <h1>문서에서 답을 찾으세요</h1>
+            <p class="workspace-summary"></p>
+            <div class="suggestions" aria-label="문서 기반 추천 질문"></div>
           </div>
-        </div>
+        </template>
+        <div id="chat-messages" class="chat-messages"></div>
 
         <div id="stream-status" class="stream-status hidden">
-          <div id="node-pills" class="node-pills"></div>
+          <div id="node-pills" class="node-pills" aria-label="답변 생성 단계"></div>
         </div>
 
         <form id="chat-form" class="chat-composer">
-          <textarea id="chat-input" rows="2" placeholder="위키에 대해 질문하세요... (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+          <textarea id="chat-input" rows="2" aria-label="질문" placeholder="문서를 바탕으로 질문하세요"></textarea>
           <div class="composer-actions">
+            <label id="model-control" class="model-control" for="model-input">모델 <input id="model-input" type="text" placeholder="기본 모델" autocomplete="off" /></label>
             <button id="stop-chat-btn" class="btn-secondary hidden" type="button">중지</button>
-            <button id="send-chat-btn" class="btn-primary" type="submit">전송</button>
+            <button id="send-chat-btn" class="btn-primary" type="submit">전송 <span aria-hidden="true">↑</span></button>
           </div>
         </form>
       </div>
 
       <!-- Wiki Ingest View -->
-      <div id="view-ingest" class="tab-view">
+      <div id="view-ingest" class="tab-view" role="tabpanel" aria-labelledby="tab-ingest">
         <div class="ingest-layout">
           <div class="card">
             <div class="card-header">
@@ -94,7 +141,7 @@
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
                 <label class="checkbox-label">
                   <input id="require-review-checkbox" type="checkbox" checked />
-                  반영 전 검토(interrupt)
+                  반영 전 검토
                 </label>
               </div>
             </div>
@@ -107,24 +154,22 @@
                   <button class="filter-btn" data-filter="certified" type="button">완료</button>
                 </div>
               </div>
-              <div class="progress-track">
-                <div id="board-progress-fill" class="progress-fill"></div>
-              </div>
+              <progress id="board-progress-fill" max="100" value="0" aria-labelledby="board-progress-label"></progress>
             </div>
             <div id="raw-source-list" class="source-checklist"></div>
-            <div class="card-actions">
+            <div id="ingest-actions" class="card-actions">
               <button id="start-ingest-btn" class="btn-primary" type="button">선택 원문 인제스트</button>
             </div>
           </div>
 
           <div id="review-card" class="card card-warning hidden">
             <div class="card-header">
-              <h3>사람 검토 필요 (Interrupt)</h3>
+              <h3>위키 반영 전 검토</h3>
               <span id="review-reason-badge" class="badge badge-warn">review_required</span>
             </div>
             <div id="review-summary" class="review-summary"></div>
             <div id="review-conflicts" class="conflict-list"></div>
-            <textarea id="review-feedback" rows="2" placeholder="검토 의견 (선택 사항)"></textarea>
+            <textarea id="review-feedback" rows="2" aria-label="검토 의견" placeholder="검토 의견 (선택 사항)"></textarea>
             <div class="card-actions">
               <button id="reject-ingest-btn" class="btn-danger" type="button">거절 (위키 미반영)</button>
               <button id="approve-ingest-btn" class="btn-success" type="button">승인 및 위키 반영</button>
@@ -146,17 +191,30 @@
     </section>
 
     <!-- Right Panel: Document & Knowledge Graph Inspector -->
-    <aside class="panel panel-right">
+    <aside id="inspector" class="panel panel-right" aria-label="인스펙터">
       <div class="inspector-tabs">
-        <button id="inspector-tab-doc" class="tab-btn active" type="button">문서 뷰어</button>
+        <button id="inspector-tab-doc" class="tab-btn active" type="button">문서</button>
         <button id="inspector-tab-graph" class="tab-btn" type="button">지식 그래프</button>
         <button id="inspector-tab-lint" class="tab-btn" type="button">건강 점검</button>
-        <span id="doc-sha" class="mono-badge hidden"></span>
       </div>
 
       <div id="inspector-doc-view" class="inspector-view active">
-        <div id="doc-meta" class="doc-meta">왼쪽 문서나 답변의 인용 칩을 클릭하면 원문과 해시를 확인합니다.</div>
-        <pre id="doc-viewer" class="doc-viewer"></pre>
+        <div class="reader-tools">
+          <div class="segmented" role="group" aria-label="문서 표시 방식">
+            <button id="doc-read-btn" type="button" aria-pressed="true">읽기</button>
+            <button id="doc-raw-btn" type="button" aria-pressed="false">원문</button>
+          </div>
+          <span id="doc-sha" class="mono-badge hidden"></span>
+        </div>
+        <div class="reader-scroll">
+          <div id="doc-placeholder" class="reader-placeholder">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#page-icon"/></svg>
+            <h2>문서 미리보기</h2>
+          </div>
+          <div id="doc-meta" class="doc-meta">문서 목록이나 답변의 인용을 선택하세요.</div>
+          <article id="doc-rendered" class="doc-rendered"></article>
+          <pre id="doc-viewer" class="doc-viewer" hidden></pre>
+        </div>
       </div>
 
       <div id="inspector-graph-view" class="inspector-view">
@@ -164,7 +222,7 @@
           <span id="graph-meta" class="doc-meta">그래프 로딩 중...</span>
           <div class="graph-controls">
             <button id="graph-focus-toggle" class="btn-sm" type="button">인용 포커스</button>
-            <button id="refresh-graph-btn" class="btn-icon" type="button" title="새로고침">↻</button>
+            <button id="refresh-graph-btn" class="btn-icon" type="button" aria-label="새로고침" title="새로고침">↻</button>
           </div>
         </div>
         <div id="graph-canvas" class="graph-canvas"></div>
@@ -186,6 +244,9 @@
     </aside>
   </main>
 
+  <script src="/intro.js" defer></script>
+  <script type="module" src="/markdown.js"></script>
+  <script type="module" src="/graph.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>
