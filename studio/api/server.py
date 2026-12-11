@@ -1117,6 +1117,9 @@ def _make_handler(app: StudioServerApp):
                 isinstance(item, str) and item.strip() for item in raw_sources
             ):
                 return self._send_json({"error": "sourcePaths must be a non-empty list of strings"}, code=400)
+            parallelism = body.get("parallelism")
+            if parallelism is not None and (type(parallelism) is not int or not 1 <= parallelism <= 8):
+                return self._send_json({"error": "parallelism must be an integer from 1 to 8"}, code=400)
             options = dict(
                 require_review=bool(body.get("requireReview", False)),
                 autonomous=bool(body.get("autonomous", False)),
@@ -1134,10 +1137,10 @@ def _make_handler(app: StudioServerApp):
                 state = IngestState(run_id=rid, workspace_root=str(app.workspace_root), mode=app.mode,
                                     source_paths=raw_sources, **options)
                 graph = app.create_ingest_graph()
-                events = graph.start_stream(raw_sources, run_id=rid, **options)
+                events = graph.start_stream(raw_sources, run_id=rid, parallelism=parallelism, **options)
                 return self._stream_ingest(events, state, fill_missing_drafts=True)
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
-            state = graph.start(raw_sources, **options)
+            state = graph.start(raw_sources, parallelism=parallelism, **options)
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 

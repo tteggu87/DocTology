@@ -7,14 +7,20 @@ import json
 import operator
 import os
 from pathlib import Path
+import queue
 import re
+import threading
+import time
 from typing import Annotated, Any, Iterator, TypedDict
 import uuid
+import weakref
 
+from langgraph._internal._constants import CONFIG_KEY_RUNNER_SUBMIT
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
 from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
+from langgraph.pregel._executor import BackgroundExecutor
 from langgraph.types import Command, Send, interrupt
 
 from studio.core.checkpoint import StudioSqliteSaver, create_checkpointer
@@ -46,13 +52,21 @@ def _slugify(text: str) -> str:
     return cleaned[:64] or "untitled"
 
 
+def _unit_title(path: str, heading: str) -> str:
+    return heading if heading and heading != "(root)" else Path(path).stem
+
+
+def _elapsed_ms(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
+
+
 def unit_drafted_event(run_id: str, mapping: dict[str, Any], heading: str) -> GraphEvent:
     raw_path = mapping["sourcePath"]
     return GraphEvent("unit_drafted", {
         **mapping,
         "runId": run_id,
         "rawPath": raw_path,
-        "title": heading if heading and heading != "(root)" else Path(raw_path).stem,
+        "title": _unit_title(raw_path, heading),
         "action": "omit" if mapping["status"] == "omitted" else "project",
         "status": "drafted",
     })
@@ -102,6 +116,7 @@ class _IngestLGState(TypedDict, total=False):
     autonomous: bool
     incremental: bool
     max_retries: int
+    parallelism: int
     source_paths: list[str]
     source_hashes: dict[str, str]
     skipped_sources: list[str]
@@ -154,7 +169,9 @@ class WikiIngestGraph:
         self.mode = mode
         self.skills = skills
         self.max_unit_bytes = max(64, int(max_unit_bytes))
-        self.parallelism = max(1, int(parallelism))
+        self.parallelism = max(1, min(8, int(parallelism)))
+        self._slot_pools: dict[str, queue.Queue[int]] = {}
+        self._slot_lock = threading.Lock()
         self.max_retries = max(0, int(max_retries))
         self.autonomous = bool(autonomous)
         self.incremental = bool(incremental)
@@ -640,48 +657,44 @@ class WikiIngestGraph:
     # ---------- LangGraph Nodes & Routing ----------
 
     def _node_preflight_and_plan(self, lg: _IngestLGState) -> dict[str, Any]:
+        t0 = time.monotonic()
         run_id = lg["run_id"]
-        # If resuming a partially-completed store state that already passed preflight, keep hashes
+        source_paths = list(lg.get("source_paths") or [])
+        node = {"node": "preflight_and_plan", "runId": run_id,
+                "parallelism": lg.get("parallelism", self.parallelism)}
+        # A seeded run has already passed preflight. Keep its original hashes for the apply gate.
         if lg.get("source_hashes"):
             return {"status": "running", "current_node": "plan_units"}
-
-        self._emit(GraphEvent("node_start", {"node": "preflight_and_plan", "runId": run_id}))
-        if lg.get("mode") != "wiki":
-            errors = ["ingest_forbidden_in_mode: wiki mode is required"]
-            st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": errors})
-            self._checkpoint_store(st)
-            self._emit(GraphEvent("error", {"runId": run_id, "errors": errors}))
-            return {"status": "failed", "gate_errors": errors}
-
-        source_paths = list(lg.get("source_paths") or [])
-        if not source_paths:
-            errors = ["no_sources: at least one source path is required"]
-            st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": errors})
-            self._checkpoint_store(st)
-            self._emit(GraphEvent("error", {"runId": run_id, "errors": errors}))
-            return {"status": "failed", "gate_errors": errors}
 
         normalized_sources: list[str] = []
         source_hashes: dict[str, str] = {}
         skipped_sources: list[str] = []
-        certified_index = (
-            self._previously_certified_source_hashes() if bool(lg.get("incremental", False)) else {}
-        )
-        try:
-            for raw_src in source_paths:
-                abs_path, rel_posix = validate_source_path(self.workspace_root, raw_src)
-                if rel_posix in source_hashes or rel_posix in skipped_sources:
-                    continue
-                digest = file_digest(abs_path)
-                if rel_posix in certified_index and digest in certified_index[rel_posix]:
-                    skipped_sources.append(rel_posix)
-                    continue
-                normalized_sources.append(rel_posix)
-                source_hashes[rel_posix] = digest
-        except (OSError, ValueError) as exc:
-            errors = [f"preflight_failed: {exc}"]
-            st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": errors})
-            self._checkpoint_store(st)
+        errors = []
+        if lg.get("mode") != "wiki":
+            errors = ["ingest_forbidden_in_mode: wiki mode is required"]
+        elif not source_paths:
+            errors = ["no_sources: at least one source path is required"]
+        else:
+            certified_index = self._previously_certified_source_hashes() if lg.get("incremental") else {}
+            try:
+                for raw_src in source_paths:
+                    abs_path, rel_posix = validate_source_path(self.workspace_root, raw_src)
+                    if rel_posix in source_hashes or rel_posix in skipped_sources:
+                        continue
+                    digest = file_digest(abs_path)
+                    if rel_posix in certified_index and digest in certified_index[rel_posix]:
+                        skipped_sources.append(rel_posix)
+                        continue
+                    normalized_sources.append(rel_posix)
+                    source_hashes[rel_posix] = digest
+            except (OSError, ValueError) as exc:
+                errors = [f"preflight_failed: {exc}"]
+
+        node["activeSourceCount"] = len(normalized_sources)
+        self._emit(GraphEvent("node_start", node))
+        if errors:
+            self._checkpoint_store(self._to_ingest_state({**lg, "status": "failed", "gate_errors": errors}))
+            self._emit(GraphEvent("node_end", {**node, "status": "failed", "durationMs": _elapsed_ms(t0)}))
             self._emit(GraphEvent("error", {"runId": run_id, "errors": errors}))
             return {"status": "failed", "gate_errors": errors}
 
@@ -701,8 +714,8 @@ class WikiIngestGraph:
             GraphEvent(
                 "node_end",
                 {
-                    "node": "preflight_and_plan",
-                    "runId": run_id,
+                    **node,
+                    "durationMs": _elapsed_ms(t0),
                     "sourceCount": len(normalized_sources),
                     "skippedCount": len(skipped_sources),
                     "sourcePaths": list(normalized_sources),
@@ -726,6 +739,7 @@ class WikiIngestGraph:
         return END if lg.get("status") in {"failed", "certified"} else "plan_units"
 
     def _node_plan_units(self, lg: _IngestLGState) -> dict[str, Any]:
+        t0 = time.monotonic()
         run_id = lg["run_id"]
         self._emit(GraphEvent("node_start", {"node": "plan_units", "runId": run_id}))
         planned = list(lg.get("planned_units") or [])
@@ -747,12 +761,19 @@ class WikiIngestGraph:
             GraphEvent("node_end", {
                 "node": "plan_units", "runId": run_id,
                 "unitCount": len(planned), "unitCountsBySource": counts,
+                "parallelism": lg.get("parallelism", self.parallelism),
+                "units": [
+                    {"unitId": u["unitId"], "sourcePath": u["sourcePath"],
+                     "headingPath": u.get("headingPath", ""),
+                     "title": _unit_title(u["sourcePath"], u.get("headingPath", ""))}
+                    for u in planned[:200]
+                ],
+                "durationMs": _elapsed_ms(t0),
             })
         )
         return update
 
-    @staticmethod
-    def _route_fan_out_drafts(lg: _IngestLGState) -> list[Send] | str:
+    def _route_fan_out_drafts(self, lg: _IngestLGState) -> list[Send] | str:
         completed = set(lg.get("completed_unit_ids") or [])
         pending = [u for u in (lg.get("planned_units") or []) if str(u["unitId"]) not in completed]
         if not pending:
@@ -762,6 +783,7 @@ class WikiIngestGraph:
                 "draft_unit",
                 {
                     "run_id": lg["run_id"],
+                    "parallelism": lg.get("parallelism", self.parallelism),
                     "model": lg.get("model", ""),
                     "reasoning_effort": lg.get("reasoning_effort"),
                     "unit": u,
@@ -774,24 +796,48 @@ class WikiIngestGraph:
         run_id = str(payload["run_id"])
         model = str(payload.get("model") or "")
         unit = SourceUnit.from_dict(payload["unit"])
+        with self._slot_lock:
+            pool = self._slot_pools.get(run_id)
         try:
+            slot = pool.get_nowait() if pool is not None else 1
+        except queue.Empty:
+            pool = None
+            slot = 1
+
+        t0 = time.monotonic()
+        lane = {"workerSlot": slot, "parallelism": payload.get("parallelism", self.parallelism),
+                "headingPath": unit.heading_path}
+        started = {"runId": run_id, "unitId": unit.unit_id, "sourcePath": unit.source_path,
+                   "rawPath": unit.source_path, "title": _unit_title(unit.source_path, unit.heading_path),
+                   **lane}
+        try:
+            self._emit(GraphEvent("unit_started", started))
             mapping, _ = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort"))
             result = mapping.to_dict()
-            self._emit(unit_drafted_event(run_id, result, unit.heading_path))
+            event = unit_drafted_event(run_id, result, unit.heading_path)
+            event.data.update(lane, durationMs=_elapsed_ms(t0))
+            self._emit(event)
             return {"draft_results": [result], "draft_errors": []}
         except Exception as exc:
+            self._emit(GraphEvent("unit_failed", {**started, "durationMs": _elapsed_ms(t0), "error": str(exc)}))
             return {"draft_results": [], "draft_errors": [f"draft_worker_failed: {exc}"]}
+        finally:
+            if pool is not None:
+                pool.put_nowait(slot)
 
     def _node_reconcile_conflicts(self, lg: _IngestLGState) -> dict[str, Any]:
+        t0 = time.monotonic()
         run_id = lg["run_id"]
+        self._emit(GraphEvent("node_start", {"node": "reconcile_conflicts", "runId": run_id}))
         draft_errors = list(lg.get("draft_errors") or [])
         if draft_errors:
             st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": draft_errors})
             self._checkpoint_store(st)
+            self._emit(GraphEvent("node_end", {"node": "reconcile_conflicts", "runId": run_id,
+                                               "status": "failed", "durationMs": _elapsed_ms(t0)}))
             self._emit(GraphEvent("error", {"runId": run_id, "errors": draft_errors}))
             return {"status": "failed", "gate_errors": draft_errors}
 
-        self._emit(GraphEvent("node_start", {"node": "reconcile_conflicts", "runId": run_id}))
         by_uid: dict[str, dict[str, Any]] = {}
         for m in lg.get("unit_mappings") or []:
             by_uid[str(m["unitId"])] = m
@@ -868,6 +914,7 @@ class WikiIngestGraph:
                     "conflictCount": len(conflicts),
                     "conflicts": list(conflicts),
                     "mergedTargets": list(draft_manifest),
+                    "durationMs": _elapsed_ms(t0),
                 },
             )
         )
@@ -878,6 +925,7 @@ class WikiIngestGraph:
         return END if lg.get("status") == "failed" else "review_gate"
 
     def _node_review_gate(self, lg: _IngestLGState) -> dict[str, Any]:
+        t0 = time.monotonic()
         run_id = lg["run_id"]
         self._emit(GraphEvent("node_start", {"node": "review_gate", "runId": run_id}))
         conflicts = list(lg.get("conflicts") or [])
@@ -935,6 +983,8 @@ class WikiIngestGraph:
                 "reasoning_effort": reasoning_effort,
             }
             self._checkpoint_store(self._to_ingest_state({**lg, **update}))
+            self._emit(GraphEvent("node_end", {"node": "review_gate", "runId": run_id,
+                                               "decision": decision, "durationMs": _elapsed_ms(t0)}))
             self._emit(GraphEvent("rejected", {"runId": run_id, "feedback": feedback}))
             return update
 
@@ -948,7 +998,8 @@ class WikiIngestGraph:
             "current_node": "single_writer_apply",
         }
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
-        self._emit(GraphEvent("node_end", {"node": "review_gate", "runId": run_id}))
+        self._emit(GraphEvent("node_end", {"node": "review_gate", "runId": run_id,
+                                           "decision": decision or "pass", "durationMs": _elapsed_ms(t0)}))
         return update
 
     @staticmethod
@@ -956,8 +1007,22 @@ class WikiIngestGraph:
         return END if lg.get("status") == "rejected" else "apply_and_gate"
 
     def _node_apply_and_gate(self, lg: _IngestLGState) -> dict[str, Any]:
+        t0 = time.monotonic()
         state = self._to_ingest_state(lg)
+        node = {"node": "apply_and_gate", "runId": state.run_id}
+        self._emit(GraphEvent("node_start", node))
+        update = self._apply_and_gate(state)
+        self._emit(GraphEvent("node_end", {
+            **node, "writtenTargets": state.written_targets,
+            "quarantinedTargets": state.quarantined_targets,
+            "repairAttempts": state.repair_attempts, "gateErrors": state.gate_errors,
+            "status": state.status, "durationMs": _elapsed_ms(t0),
+        }))
+        return update
+
+    def _apply_and_gate(self, state: IngestState) -> dict[str, Any]:
         with WriterLock(self.workspace_root):
+            write_started = time.monotonic()
             self._emit(GraphEvent("node_start", {"node": "single_writer_apply", "runId": state.run_id}))
             stale_errors: list[str] = []
             for src_rel, expected_hash in sorted(state.source_hashes.items()):
@@ -998,7 +1063,8 @@ class WikiIngestGraph:
             state.current_node = "run_loop_gates"
             self._checkpoint_store(state)
             self._emit(
-                GraphEvent("node_end", {"node": "single_writer_apply", "runId": state.run_id, "writtenTargets": written})
+                GraphEvent("node_end", {"node": "single_writer_apply", "runId": state.run_id,
+                                        "writtenTargets": written, "durationMs": _elapsed_ms(write_started)})
             )
 
             quarantine_applied = False
@@ -1082,6 +1148,7 @@ class WikiIngestGraph:
                     }
 
                 state.repair_attempts += 1
+                repair_started = time.monotonic()
                 self._emit(
                     GraphEvent("node_start", {"node": "repair_node", "runId": state.run_id, "attempt": state.repair_attempts})
                 )
@@ -1095,6 +1162,7 @@ class WikiIngestGraph:
                             "runId": state.run_id,
                             "attempt": state.repair_attempts,
                             "repairedTargets": repaired,
+                            "durationMs": _elapsed_ms(repair_started),
                         },
                     )
                 )
@@ -1179,6 +1247,7 @@ class WikiIngestGraph:
         return END
 
     def _node_refresh_retrieval(self, lg: _IngestLGState) -> dict[str, Any]:
+        t0 = time.monotonic()
         run_id = lg["run_id"]
         self._emit(GraphEvent("node_start", {"node": "refresh_retrieval", "runId": run_id}))
         refresh_info = refresh_wiki_retrieval_index(self.workspace_root)
@@ -1194,7 +1263,8 @@ class WikiIngestGraph:
         self._emit(
             GraphEvent(
                 "node_end",
-                {"node": "refresh_retrieval", "runId": run_id, "retrievalRefresh": refresh_info},
+                {"node": "refresh_retrieval", "runId": run_id, "retrievalRefresh": refresh_info,
+                 "durationMs": _elapsed_ms(t0)},
             )
         )
         return update
@@ -1207,6 +1277,34 @@ class WikiIngestGraph:
             return IngestState.from_record(saved["state"])
         return fallback
 
+    def _effective_parallelism(self, parallelism: int | None) -> int:
+        return max(1, min(8, self.parallelism if parallelism is None else parallelism))
+
+    def _stream_run(
+        self, graph_input: _IngestLGState | Command, fallback: IngestState, parallelism: int,
+    ) -> Iterator[tuple[GraphEvent, IngestState]]:
+        rid = fallback.run_id
+        config = {"configurable": {"thread_id": rid}, "max_concurrency": parallelism}
+        pool: queue.Queue[int] = queue.Queue()
+        for slot in range(1, parallelism + 1):
+            pool.put_nowait(slot)
+        with self._slot_lock:
+            if rid in self._slot_pools:
+                raise ValueError(f"Ingest run {rid} is already streaming")
+            self._slot_pools[rid] = pool
+        try:
+            # LangGraph's synchronous custom stream consumes an executor thread waiting
+            # for events. Give the node runner its own bounded executor so a single
+            # worker can make progress and all requested lanes are available.
+            with BackgroundExecutor(config) as submit:
+                config["configurable"][CONFIG_KEY_RUNNER_SUBMIT] = weakref.WeakMethod(submit)
+                for event in self.compiled_graph.stream(graph_input, config=config, stream_mode="custom"):
+                    if isinstance(event, GraphEvent):
+                        yield event, self._latest_store_state(rid, fallback)
+        finally:
+            with self._slot_lock:
+                self._slot_pools.pop(rid)
+
     def start_stream(
         self,
         source_paths: list[str],
@@ -1217,12 +1315,15 @@ class WikiIngestGraph:
         model: str = "",
         reasoning_effort: str | None = None,
         run_id: str | None = None,
+        parallelism: int | None = None,
     ) -> Iterator[tuple[GraphEvent, IngestState]]:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"
+        effective_parallelism = self._effective_parallelism(parallelism)
         use_autonomous = self.autonomous if autonomous is None else bool(autonomous)
         use_incremental = self.incremental if incremental is None else bool(incremental)
         initial: _IngestLGState = {
             "run_id": rid,
+            "parallelism": effective_parallelism,
             "workspace_root": str(self.workspace_root),
             "mode": self.mode,
             "source_paths": list(source_paths),
@@ -1258,11 +1359,7 @@ class WikiIngestGraph:
             "status": "pending",
             "current_node": "preflight_and_plan",
         }
-        fallback = self._to_ingest_state(initial)
-        config = {"configurable": {"thread_id": rid}}
-        for event in self.compiled_graph.stream(initial, config=config, stream_mode="custom"):
-            if isinstance(event, GraphEvent):
-                yield event, self._latest_store_state(rid, fallback)
+        yield from self._stream_run(initial, self._to_ingest_state(initial), effective_parallelism)
 
     def start(
         self,
@@ -1274,6 +1371,7 @@ class WikiIngestGraph:
         model: str = "",
         reasoning_effort: str | None = None,
         run_id: str | None = None,
+        parallelism: int | None = None,
     ) -> IngestState:
         rid = run_id or f"ing_{uuid.uuid4().hex[:12]}"
         final_state: IngestState | None = None
@@ -1285,6 +1383,7 @@ class WikiIngestGraph:
             model=model,
             reasoning_effort=reasoning_effort,
             run_id=rid,
+            parallelism=parallelism,
         ):
             final_state = state
         if final_state is None:
@@ -1314,6 +1413,7 @@ class WikiIngestGraph:
         config = {"configurable": {"thread_id": run_id}}
         snapshot = self.compiled_graph.get_state(config)
         if snapshot is not None and snapshot.next:
+            parallelism = self._effective_parallelism(snapshot.values.get("parallelism"))
             # Native LangGraph Command(resume=...) from persistent StudioSqliteSaver checkpoint
             cmd = Command(
                 resume={
@@ -1323,9 +1423,7 @@ class WikiIngestGraph:
                     "reasoning_effort": reasoning_effort,
                 }
             )
-            for event in self.compiled_graph.stream(cmd, config=config, stream_mode="custom"):
-                if isinstance(event, GraphEvent):
-                    yield event, self._latest_store_state(run_id, state)
+            yield from self._stream_run(cmd, state, parallelism)
             return
 
         # Unit-boundary recovery for runs seeded directly in StudioStore without a LangGraph thread
@@ -1337,8 +1435,10 @@ class WikiIngestGraph:
             state.review_decision = decision
         if feedback:
             state.review_feedback = feedback
+        parallelism = self._effective_parallelism(None)
         seeded: _IngestLGState = {
             "run_id": state.run_id,
+            "parallelism": parallelism,
             "workspace_root": state.workspace_root,
             "mode": state.mode,
             "source_paths": list(state.source_paths),
@@ -1374,9 +1474,7 @@ class WikiIngestGraph:
             "status": "running",
             "current_node": state.current_node,
         }
-        for event in self.compiled_graph.stream(seeded, config=config, stream_mode="custom"):
-            if isinstance(event, GraphEvent):
-                yield event, self._latest_store_state(run_id, state)
+        yield from self._stream_run(seeded, state, parallelism)
 
     def resume(
         self,
