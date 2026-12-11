@@ -711,6 +711,63 @@ body {
 .llm-settings button:disabled { cursor: wait; opacity: .65; }
 #llm-models-status[data-tone="error"], #llm-save-status { color: var(--rust); }
 #llm-save-status:not(:empty) { margin-top: 10px; }
+#onnx-settings-dialog {
+  width: min(94vw, 640px); max-height: 92dvh; padding: 0;
+  box-shadow: 0 16px 64px #1b202633;
+}
+#onnx-settings-dialog header {
+  padding: 14px 20px; background: var(--ink); color: var(--white);
+}
+#onnx-close-btn { background: transparent; border-color: #69717d; color: var(--white); }
+#onnx-close-btn:hover { background: var(--slate); }
+.onnx-status-strip {
+  display: grid; gap: 6px; padding: 12px 20px; background: var(--paper);
+  border-bottom: 1px solid var(--wire); font-size: var(--meta); overflow-wrap: anywhere;
+}
+.onnx-package-list, .onnx-model-meta, .onnx-current { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.onnx-current strong { padding: 1px 6px; border-radius: 3px; background: var(--slate); color: var(--white); }
+.onnx-pkg-badge, .onnx-model-tag { padding: 1px 6px; border: 1px solid var(--wire); border-radius: 3px; }
+.onnx-pkg-badge.is-ok { color: #185941; background: #e8f3ed; border-color: #b9d6c6; }
+.onnx-pkg-badge.is-missing { color: #862941; background: #fbeef0; border-color: #e6c2ca; }
+#onnx-settings-form { padding: 0 20px 16px; }
+#onnx-fields { min-width: 0; border: 0; margin: 0; padding: 0; }
+#onnx-fields section + section { border-top: 1px solid var(--rule); margin-top: 16px; }
+#onnx-fields h3 { color: var(--ink); margin: 14px 0 6px; }
+#onnx-fields label { margin: 8px 0 3px; color: var(--slate); font-size: var(--meta); }
+#onnx-fields :is(input,select) {
+  width: 100%; min-width: 0; min-height: 36px; padding: 5px 8px; font: inherit;
+  border: 1px solid var(--wire); border-radius: 4px; background: var(--white); color: var(--ink);
+}
+.onnx-picker-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+#onnx-settings-dialog p { font-size: var(--meta); margin: 0; color: var(--slate); overflow-wrap: anywhere; }
+#onnx-settings-dialog form p:not(:empty) { margin-top: 8px; }
+.onnx-model-list { display: grid; gap: 5px; max-height: 220px; overflow-y: auto; }
+.onnx-model-list:not(:empty) { margin-top: 6px; padding: 3px; }
+#onnx-settings-dialog .onnx-model-card {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 12px;
+  padding: 8px 10px; background: var(--white); text-align: left; overflow-wrap: anywhere;
+  transition: background-color var(--ease), border-color var(--ease);
+}
+#onnx-settings-dialog .onnx-model-card:hover { background: var(--paper); border-color: var(--slate); }
+#onnx-settings-dialog .onnx-model-card.is-selected { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); }
+.onnx-model-meta { font-size: var(--meta); color: var(--muted); font-variant-numeric: tabular-nums; }
+#onnx-advanced-details { margin-top: 14px; }
+#onnx-advanced-details summary { cursor: pointer; color: var(--slate); }
+.onnx-advanced-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 12px; }
+.onnx-prefix-field { grid-column-start: 1; }
+.onnx-advanced-grid :is(input,select) { display: block; margin-top: 3px; }
+.onnx-dialog-footer { border-top: 1px solid var(--wire); padding-top: 12px; }
+#onnx-clear-btn { margin-right: auto; color: #862941; background: transparent; border-color: transparent; }
+#onnx-clear-btn:hover { background: #fbeef0; }
+#onnx-save-btn { background: var(--ink); color: var(--white); border-color: var(--ink); }
+#onnx-save-btn:hover { background: var(--slate); }
+#onnx-settings-dialog button:disabled { color: var(--muted); background: var(--gallery); border-color: var(--rule); cursor: default; }
+@media (max-width: 600px) {
+  #onnx-settings-form, #onnx-settings-dialog header, .onnx-status-strip { padding-inline: 14px; }
+  .onnx-picker-row { grid-template-columns: 1fr 1fr; }
+  #onnx-folder-input { grid-column: 1 / -1; }
+  #onnx-settings-dialog .onnx-dialog-footer { gap: 5px; flex-wrap: wrap; }
+}
 #copy-fallback-text { width: 100%; resize: vertical; font: inherit; }
 .ingest-progress { margin-top: 12px; border-left: 2px solid var(--pine); padding: 5px 10px; color: var(--slate); background: var(--paper); }
 #review-drafts { margin-top: 12px; }
