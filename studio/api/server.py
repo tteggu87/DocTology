@@ -12,7 +12,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
+import subprocess
+import sys
 import threading
 from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
@@ -44,6 +47,8 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
 }
 _IGNORED_DIRS = frozenset({".git", "state", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})
 _ALLOWED_EXTS = frozenset({".md", ".markdown", ".txt", ".json", ".yaml", ".yml"})
+_MAX_FILE_BYTES = 2_000_000
+_PICKER_UNAVAILABLE = "이 환경에서는 기본 폴더 선택 창을 사용할 수 없습니다. 경로를 직접 입력해 주세요."
 _STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
@@ -111,6 +116,8 @@ def _open_directory(root: Path, relative: Path, *, create: bool = False):
             flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
             fd = os.open(directory, flags)
             stack.callback(os.close, fd)
+        elif root.resolve(strict=True) != root:
+            raise ValueError("Symlinked directory is forbidden")
         for part in relative.parts:
             directory = directory / part
             name = directory if fd is None else part
@@ -213,48 +220,222 @@ def _draft_previews(root: Path, run: dict[str, Any]) -> list[dict[str, Any]]:
     return drafts
 
 
-def _upload_markdown(root: Path, body: dict[str, Any]) -> dict[str, Any]:
-    name = body.get("name")
-    if not isinstance(name, str):
-        raise ValueError("Markdown filename required")
-    name = name.strip()
-    filename = _relative_path(name)
-    if (
-        len(filename.parts) != 1
-        or filename.suffix.lower() not in {".md", ".markdown"}
-        or name.startswith(".")
-        or re.search(r'[<>"|?*\x00-\x1f\x7f]', name)
-        or name.split(".")[0].rstrip().upper() in _RESERVED_FILENAMES
-    ):
-        raise ValueError("Invalid Markdown filename")
-    content = body.get("content")
-    if not isinstance(content, str):
-        raise ValueError("Markdown content must be a string")
-    data = content.encode("utf-8")
-    if len(data) > 2_000_000:
-        raise ValueError("Markdown content exceeds 2,000,000 bytes")
-    inbox = Path("raw/inbox")
-    with _open_directory(root, inbox, create=True) as parent:
-        base = root / inbox if parent is None else Path()
+def _intake_segment(value: str) -> str:
+    segment = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", value).strip()
+    if (not segment or segment.startswith(".") or segment.endswith(".")
+            or re.search(r'[/\\:<>"|?*]', segment)
+            or segment.split(".")[0].rstrip().upper() in _RESERVED_FILENAMES):
+        raise ValueError("Unsafe file or directory name")
+    return segment
+
+
+def _bool_option(body: dict[str, Any], key: str, *, default: bool) -> bool:
+    value = body.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean")
+    return value
+
+
+def _read_intake_file(path: Path, parent: int | None) -> bytes:
+    """Bound the actual read and verify the opened file before copying bytes."""
+    before = os.stat(path, dir_fd=parent, follow_symlinks=False)
+    if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_FILE_BYTES:
+        raise ValueError("Expected a regular file of at most 2,000,000 bytes")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, dir_fd=parent), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError("File changed during intake")
+        data = handle.read(_MAX_FILE_BYTES + 1)
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError("File exceeds 2,000,000 bytes")
+    return data
+
+
+def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) -> dict[str, Any]:
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    with _open_directory(root, relative.parent, create=True) as parent:
+        base = root / relative.parent if parent is None else Path()
         temp = base / f".{uuid.uuid4().hex}.tmp"
         fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
             for number in count(1):
-                candidate = name if number == 1 else f"{filename.stem}-{number}{filename.suffix}"
+                candidate = relative.name if number == 1 else f"{relative.stem}-{number}{relative.suffix}"
+                result = {"path": relative.with_name(candidate).as_posix(), "size": len(data), "sha256": digest}
                 try:
                     os.link(temp, base / candidate, src_dir_fd=parent, dst_dir_fd=parent)
                 except FileExistsError:
+                    if dedupe:
+                        try:
+                            existing = _read_intake_file(base / candidate, parent)
+                        except (FileNotFoundError, ValueError):
+                            continue
+                        if existing == data:
+                            return {**result, "skipped": True}
                     continue
-                break
+                return result
         finally:
             os.unlink(temp, dir_fd=parent)
-    return {
-        "path": (inbox / candidate).as_posix(),
-        "size": len(data),
-        "sha256": "sha256:" + hashlib.sha256(data).hexdigest(),
+
+
+def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, Any]:
+    name = body.get("name")
+    if not isinstance(name, str) or ("relativePath" not in body and re.search(r"[\x00-\x1f\x7f]", name.strip())):
+        raise ValueError("Invalid filename")
+    name = _intake_segment(name)
+    if Path(name).suffix.lower() not in _ALLOWED_EXTS:
+        raise ValueError("Unsupported extension")
+    path = body.get("relativePath", name)
+    if not isinstance(path, str):
+        raise ValueError("relativePath must be a string")
+    parts = path.replace("\\", "/").split("/")
+    if len(parts) > 8:
+        raise ValueError("relativePath exceeds 8 segments")
+    relative = Path(*(_intake_segment(part) for part in parts))
+    if relative.name != name:
+        raise ValueError("relativePath must end with the supplied filename")
+    content = body.get("content")
+    if not isinstance(content, str):
+        raise ValueError("File content must be a string")
+    data = content.encode("utf-8")
+    if len(data) > _MAX_FILE_BYTES:
+        raise ValueError("File exceeds 2,000,000 bytes")
+    return _store_intake_file(root, Path("raw/inbox") / relative, data, dedupe)
+
+
+def _record_intake(report: dict, category: str, entry: dict) -> None:
+    if entry.get("skipped"):
+        report["skipped"].append({"path": entry["path"], "sha256": entry["sha256"], "reason": "duplicate_hash"})
+    else:
+        report[category].append(entry)
+
+
+def _upload_batch(root: Path, body: dict) -> dict:
+    files = body.get("files")
+    if not isinstance(files, list) or not 1 <= len(files) <= 200 or not all(isinstance(f, dict) for f in files):
+        raise ValueError("files must contain between 1 and 200 objects")
+    dedupe = _bool_option(body, "dedupeByHash", default=True)
+    report = {"uploaded": [], "skipped": [], "failed": []}
+    for item in files:
+        try:
+            _record_intake(report, "uploaded", _upload_file(root, item, dedupe))
+        except (OSError, ValueError) as exc:
+            name = item.get("name")
+            report["failed"].append({"name": name if isinstance(name, str) else "", "error": str(exc)})
+    return {**report, "summary": {k: len(v) for k, v in report.items()}}
+
+
+def _linked_directory(path: Path) -> bool:
+    # On Python 3.11 a Windows junction need not report itself as a symlink.
+    return path.is_symlink() or (os.name == "nt" and path.resolve() != path.absolute())
+
+
+def _directory_contains(parent: Path, child: Path) -> bool:
+    if child.is_relative_to(parent):
+        return True
+    # Case and Unicode aliases on macOS can name the same directory.
+    try:
+        parent_stat = parent.stat()
+    except FileNotFoundError:
+        return False
+    for ancestor in (child, *child.parents):
+        try:
+            if os.path.samestat(parent_stat, ancestor.stat()):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def _import_folder(root: Path, body: dict) -> dict:
+    folder = body.get("folderPath")
+    if not isinstance(folder, str) or not Path(folder).is_absolute():
+        raise ValueError("An absolute folderPath is required")
+    source = Path(folder)
+    if _linked_directory(source) or not source.is_dir():
+        raise ValueError("folderPath must be an existing non-symlink directory")
+    source = source.resolve(strict=True)
+    if source.parent == source or source.samefile(root) or any(_directory_contains(root / d, source) for d in ("wiki", "state")):
+        raise ValueError("Cannot import this directory")
+    slug = _SLUG_RE.sub("-", source.name.lower()).strip("-")[:80] or "folder"
+    if slug.upper() in _RESERVED_FILENAMES:
+        slug = "folder-" + slug
+    import_root = Path("raw/imports") / slug
+    destination = root / import_root
+    if _directory_contains(source, destination) or _directory_contains(destination, source):
+        raise ValueError("Source and destination must not overlap")
+    recursive = _bool_option(body, "recursive", default=True)
+    dedupe = _bool_option(body, "dedupeByHash", default=True)
+    try:
+        limit = min(max(1, int(body.get("maxFiles", 500))), 500)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Invalid maxFiles") from None
+    report = {"imported": [], "skipped": [], "failed": []}
+    matched = 0
+    truncated = False
+
+    def walk_error(exc: OSError) -> None:
+        report["failed"].append({"name": os.path.relpath(exc.filename, source), "error": str(exc)})
+
+    for directory, dirs, files in os.walk(source, followlinks=False, onerror=walk_error):
+        current = Path(directory)
+        dirs[:] = sorted(d for d in dirs if recursive and not d.startswith(".") and d not in _IGNORED_DIRS
+                         and not _linked_directory(current / d))
+        for name in sorted(files):
+            path = current / name
+            if name.startswith(".") or path.suffix.lower() not in _ALLOWED_EXTS:
+                continue
+            relative = path.relative_to(source)
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+                    continue
+                if matched == limit:
+                    truncated = True
+                    break
+                matched += 1
+                target = import_root.joinpath(*(_intake_segment(p) for p in relative.parts))
+                with _open_directory(source, relative.parent) as parent:
+                    data = _read_intake_file(path if parent is None else Path(name), parent)
+                _record_intake(report, "imported", _store_intake_file(root, target, data, dedupe))
+            except (OSError, ValueError) as exc:
+                report["failed"].append({"name": relative.as_posix(), "error": str(exc)})
+        if truncated:
+            break
+    return {**report, "importRoot": import_root.as_posix(), "truncated": truncated,
+            "summary": {k: len(v) for k, v in report.items()}}
+
+
+def _pick_native_folder() -> str:
+    if sys.platform == "darwin":
+        command = ["/usr/bin/osascript", "-e", '''activate
+try
+    return POSIX path of (choose folder with prompt "가져올 폴더를 선택하세요")
+on error number -128
+    return ""
+end try''']
+    elif sys.platform == "win32" and (powershell := shutil.which("powershell.exe")):
+        command = [powershell, "-NoProfile", "-NonInteractive", "-STA", "-Command", '''
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.RootFolder = [System.Environment+SpecialFolder]::MyComputer
+$dialog.ShowNewFolderButton = $false
+try {
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Write($dialog.SelectedPath)
     }
+} finally { $dialog.Dispose() }''']
+    else:
+        raise NotImplementedError(_PICKER_UNAVAILABLE)
+    try:
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=120, check=True)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise NotImplementedError(_PICKER_UNAVAILABLE) from None
+    return result.stdout.rstrip("\r\n")
 
 
 def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
@@ -577,7 +758,7 @@ def _make_handler(app: StudioServerApp):
             return bool(supplied) and secrets.compare_digest(supplied, app.token)
 
         def _send_json(self, payload: Any, *, code: int = 200) -> None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -902,20 +1083,32 @@ def _make_handler(app: StudioServerApp):
                 if not deleted:
                     return self._send_json({"error": "Conversation not found"}, code=404)
                 return self._send_json({"deleted": True, "id": conv_id})
-            if route == "/api/v2/files/upload":
+            if route == "/api/v2/folders/pick":
+                if self._read_json_body(allow_empty=True) is None:
+                    return
+                try:
+                    selected = _pick_native_folder()
+                except NotImplementedError:
+                    return self._send_json({"error": _PICKER_UNAVAILABLE}, code=501)
+                return self._send_json({"cancelled": not selected, "path": selected})
+            if route in {"/api/v2/files/upload", "/api/v2/files/upload-batch", "/api/v2/files/import-folder"}:
                 if app.mode != "wiki":
                     self.close_connection = True
                     return self._send_json({"error": "Upload is disabled in read-only/project mode"}, code=403)
-                body = self._read_json_body(limit=2_100_000)
+                limit = {"/api/v2/files/upload": 2_100_000, "/api/v2/files/upload-batch": 12_000_000}.get(route, 200_000)
+                body = self._read_json_body(limit=limit)
                 if body is None:
                     return
                 try:
-                    result = _upload_markdown(app.workspace_root, body)
-                except (ValueError, NotADirectoryError, FileExistsError) as exc:
+                    if route.endswith("/upload-batch"):
+                        return self._send_json(_upload_batch(app.workspace_root, body))
+                    if route.endswith("/import-folder"):
+                        return self._send_json(_import_folder(app.workspace_root, body))
+                    dedupe = _bool_option(body, "dedupeByHash", default=False)
+                    result = _upload_file(app.workspace_root, body, dedupe)
+                except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
-                except OSError:
-                    return self._send_json({"error": "Cannot write to raw/inbox"}, code=400)
-                return self._send_json(result, code=201)
+                return self._send_json(result, code=200 if result.get("skipped") else 201)
             if route.startswith("/api/v2/conversations/") and route.endswith("/promote"):
                 conv_id = route.removeprefix("/api/v2/conversations/").removesuffix("/promote").strip("/")
                 if not conv_id:
