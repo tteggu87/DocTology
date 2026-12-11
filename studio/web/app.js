@@ -62,6 +62,8 @@ function reportError(err) {
 let toastTimer;
 function showToast(message, tone = "info") {
   const toast = $("toast");
+  const host = $("document-dialog").open ? $("document-dialog") : document.body;
+  if (toast.parentElement !== host) host.append(toast);
   clearTimeout(toastTimer);
   toast.textContent = message;
   toast.dataset.tone = tone;
@@ -266,11 +268,20 @@ function renderRawSourceChecklist() {
       input.value = src.path;
       input.addEventListener("change", () => selectSources([src], input.checked));
       left.append(input, element("span", src.path.slice(dir.length + 1)));
+      if (src.sourceFormat) left.append(element("span", src.sourceFormat.toUpperCase(), "source-format-tag"));
       const right = element("div", null, "source-row-right");
       const [label, cls] = BOARD_STATUS_LABELS[src.status] || [src.status, ""];
       const view = actionButton("보기", () => openDocument(src.path));
       view.setAttribute("aria-label", src.path + " 보기");
       right.append(element("span", label, "badge " + cls), view);
+      if (src.originalPath) {
+        const original = actionButton("원본", () => {
+          if (/\.pdf$/i.test(src.originalPath)) openDocument(src.path, "", "", "", true);
+          else openNative(src.originalPath).catch(reportError);
+        });
+        original.setAttribute("aria-label", src.originalPath + " 원본 열기");
+        right.append(original);
+      }
       row.append(left, right);
       group.append(row);
     }
@@ -527,15 +538,83 @@ function buildCitationChip(receipt) {
     chip.appendChild(tag);
   }
   chip.title = "검증된 인용 · " + receipt.path;
-  chip.addEventListener("click", () => openDocument(receipt.path, "", receipt.sha256));
+  chip.addEventListener("click", () => openDocument(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt));
   return chip;
 }
 
-function setReaderMode(raw) {
+let originalFile = null;
+let pdfLocation = "";
+let citationTarget = null;
+
+function rawFileUrl(value, path) {
+  if (!value || !path) return "";
+  try {
+    const url = new URL(value, location.origin);
+    if (url.origin === location.origin && url.pathname === "/api/v2/files/raw" &&
+        url.searchParams.get("path") === path) return url.pathname + url.search;
+  } catch { /* Incomplete metadata leaves the action unavailable. */ }
+  return "";
+}
+
+async function openNative(path) {
+  const res = await apiPost("/api/v2/files/open-native", { path });
+  if (!res.ok || !res.body.opened) throw new Error(res.body.error || "기본 앱을 열 수 없습니다.");
+  showToast("기본 앱에서 열었습니다.");
+}
+
+function configureOriginal(file, page) {
+  originalFile = file;
+  const view = file?.inlinePreview === true && rawFileUrl(file.viewUrl, file.path);
+  pdfLocation = view ? view + (page ? "#page=" + page : "") : "";
+  $("doc-original-actions").hidden = !file?.path;
+  $("doc-original-btn").hidden = $("doc-excerpt-pdf").hidden = !pdfLocation;
+  const download = $("doc-download-link");
+  const url = rawFileUrl(file?.downloadUrl, file?.path);
+  download.hidden = !url;
+  if (url) download.href = url;
+  else download.removeAttribute("href");
+}
+
+function setReaderMode(mode) {
+  const pdf = mode === "original" && Boolean(pdfLocation);
+  const raw = mode === "raw";
+  const reading = !pdf && !raw;
   $("doc-viewer").hidden = !raw;
-  $("doc-rendered").hidden = raw;
+  $("doc-rendered").hidden = !reading;
+  $("doc-rendered").parentElement.hidden = pdf;
+  $("doc-original-view").classList.toggle("hidden", !pdf);
   $("doc-raw-btn").setAttribute("aria-pressed", String(raw));
-  $("doc-read-btn").setAttribute("aria-pressed", String(!raw));
+  $("doc-read-btn").setAttribute("aria-pressed", String(reading));
+  $("doc-original-btn").setAttribute("aria-pressed", String(pdf));
+  $("doc-excerpt-banner").hidden = !reading || !citationTarget?.classList.contains("md-quote-highlight");
+  if (pdf && $("doc-pdf-frame").getAttribute("src") !== pdfLocation) $("doc-pdf-frame").src = pdfLocation;
+  if (reading && citationTarget && $("document-dialog").open) {
+    citationTarget.scrollIntoView({ block: "center", behavior: reducedMotion.matches ? "instant" : "smooth" });
+  }
+}
+
+function locateCitation(heading, excerpt, path) {
+  const reader = $("doc-rendered");
+  const slug = markdown.headingSlug(heading || "");
+  const anchor = slug ? [...reader.querySelectorAll("[data-heading-slug]")].find(el => el.dataset.headingSlug === slug) : null;
+  if (anchor) {
+    anchor.classList.add("md-heading-target");
+    setTimeout(() => anchor.classList.remove("md-heading-target"), 1600);
+  }
+  if (!excerpt) return anchor;
+  const normalize = text => text.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  const content = excerpt.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+  const line = content.split(/\r?\n/).map(s => s.trim()).find(s =>
+    s && !/^(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-_*]{3,}$)/.test(s));
+  if (!line) return anchor;
+  const phrase = normalize(renderMarkdownDom(line, { sourcePath: path }).textContent).slice(0, 80).trim();
+  if (!phrase) return anchor;
+  const blocks = [...reader.querySelectorAll("p, li, td, blockquote, pre")];
+  const matches = blocks.filter(el => !el.closest(".md-properties") &&
+    normalize(el.textContent).includes(phrase));
+  const match = (anchor && matches.find(el => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) || matches[0];
+  if (match) match.classList.add("md-quote-highlight");
+  return match || anchor;
 }
 
 let documentRequest = 0;
@@ -556,7 +635,7 @@ function renderRelations(relations) {
   }
 }
 
-async function openDocument(relPath, heading = "", expectedHash = "") {
+async function openDocument(relPath, heading = "", expectedHash = "", highlightExcerpt = "", preferOriginal = false) {
   const request = ++documentRequest;
   state.activeDocPath = relPath;
   const dialog = $("document-dialog");
@@ -570,7 +649,10 @@ async function openDocument(relPath, heading = "", expectedHash = "") {
   for (const node of $("graph-canvas").querySelectorAll("[data-node-id]")) {
     node.classList.toggle("selected", node.dataset.nodeId === relPath);
   }
-  setReaderMode(false);
+  citationTarget = null;
+  configureOriginal(null);
+  setReaderMode("read");
+  $("doc-pdf-frame").removeAttribute("src");
   $("doc-meta").classList.remove("warning-chip");
   $("doc-meta").textContent = relPath + " 불러오는 중…";
   $("doc-viewer").textContent = "";
@@ -597,17 +679,12 @@ async function openDocument(relPath, heading = "", expectedHash = "") {
     $("doc-rendered").replaceChildren(renderMarkdownDom(doc.content, {
       knownPaths: knownPathSet(), sourcePath: doc.path, onOpenPath: openDocument
     }));
-    if (heading && dialog.open) {
-      const slugify = markdown.headingSlug || (text => text.trim().toLowerCase().replace(/\s+/g, "-"));
-      const slug = slugify(heading);
-      const headings = $("doc-rendered").querySelectorAll("[data-heading-slug], .md-heading");
-      const target = [...headings].find(el => (el.dataset.headingSlug || slugify(el.textContent)) === slug);
-      if (target) {
-        target.scrollIntoView({ block: "start", behavior: reducedMotion.matches ? "instant" : "smooth" });
-        target.classList.add("md-heading-target");
-        setTimeout(() => target.classList.remove("md-heading-target"), 1600);
-      }
-    }
+    const page = Number(/page[-_\s]?(\d+)/i.exec(heading)?.[1] ||
+      /^\s*##\s+Page\s+(\d+)\b/im.exec(highlightExcerpt)?.[1]);
+    const pageNumber = Number.isSafeInteger(page) && page > 0 ? page : null;
+    configureOriginal(doc.originalFile, pageNumber);
+    citationTarget = locateCitation(heading, highlightExcerpt, doc.path);
+    setReaderMode(dialog.open && (preferOriginal || pageNumber) ? "original" : "read");
   } catch (err) {
     if (request === documentRequest) {
       $("doc-placeholder").hidden = true;
@@ -630,9 +707,12 @@ function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
     : "질문을 보내거나 답변을 선택하면 검증된 인용이 여기에 표시됩니다.";
   receipts.forEach((receipt, index) => {
     const row = element("li");
-    const button = actionButton("", () => openDocument(receipt.path, receipt.heading, receipt.sha256), "reference-card");
+    const button = actionButton("", () => openDocument(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt), "reference-card");
+    const title = element("strong", receipt.title || receipt.path.split("/").pop(), "reference-title");
+    const format = /\.(pdf|pptx|docx|doc|rtf|csv|html?)\.extracted\.md$/i.exec(receipt.path)?.[1];
+    if (format) title.append(element("span", format.toUpperCase(), "source-format-tag"));
     button.append(element("span", `[${index + 1}]`, "reference-number"),
-      element("strong", receipt.title || receipt.path.split("/").pop(), "reference-title"),
+      title,
       element("span", receipt.path, "reference-path"),
       element("span", receipt.sha256 ? "검증됨 · SHA-256 " + receipt.sha256.slice(0, 12) : "검증됨", "reference-status"));
     row.append(button);
@@ -653,8 +733,10 @@ function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
 function answerMarkdown(content, receipts) {
   return renderMarkdownDom(content, {
     knownPaths: knownPathSet(), citations: receipts,
-    onOpenPath: (path, heading, hash) =>
-      openDocument(path, heading, hash || receipts.find(r => r.path === path)?.sha256),
+    onOpenPath: (path, heading, hash) => {
+      const receipt = receipts.find(r => r.path === path && (!hash || r.sha256 === hash));
+      openDocument(path, heading || receipt?.heading, hash || receipt?.sha256, receipt?.excerpt);
+    },
   });
 }
 
@@ -1722,7 +1804,21 @@ async function refreshRawBoard() {
   renderRawSourceChecklist();
 }
 
-const supportedRawFile = /\.(md|markdown|txt|json|ya?ml)$/i;
+const textRawFile = /\.(md|markdown|txt|json|ya?ml|csv|html?)$/i;
+const binaryRawFile = /\.(pdf|docx|pptx|doc|rtf)$/i;
+const supportedRawFile = name => textRawFile.test(name) || binaryRawFile.test(name);
+const batchBudget = 10_000_000;
+
+function encodeBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const parts = [];
+  // Multiples of three keep padding in the final piece and bound the argument list.
+  const step = 24 * 1024;
+  for (let i = 0; i < bytes.length; i += step) {
+    parts.push(btoa(String.fromCharCode(...bytes.subarray(i, i + step))));
+  }
+  return parts.join("");
+}
 let intakeBusy = false;
 
 function setIntakeBusy(busy) {
@@ -1762,7 +1858,7 @@ async function droppedFiles(transfer, failures) {
     if (entry.name.startsWith(".")) return;
     const relativePath = prefix + entry.name;
     try {
-      if (entry.isFile && supportedRawFile.test(entry.name)) {
+      if (entry.isFile && supportedRawFile(entry.name)) {
         const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
         files.push({ file, relativePath });
       } else if (entry.isDirectory) {
@@ -1813,7 +1909,7 @@ async function finishIntake(added, skipped, failures, truncated = false) {
   showToast(summary, failures.length ? "error" : "info");
 }
 
-async function uploadRawFiles(collect) {
+async function uploadCollectedFiles(collect) {
   if (intakeBusy || state.mode !== "wiki") return;
   setIntakeBusy(true);
   showIntakeProgress("추가할 원문 확인 중…");
@@ -1821,14 +1917,15 @@ async function uploadRawFiles(collect) {
   let skipped = 0, processed = 0, legacy = false;
   try {
     const files = (await collect(failures)).filter(({ file, relativePath }) =>
-      supportedRawFile.test(file.name) && !relativePath.split("/").some(part => part.startsWith(".")));
+      supportedRawFile(file.name) && !relativePath.split("/").some(part => part.startsWith(".")));
     if (!files.length && !failures.length) {
       showToast("추가할 수 있는 원문 파일이 없습니다.");
       return;
     }
 
+    const label = files.some(({ file }) => binaryRawFile.test(file.name)) ? "PDF/Office 변환 업로드 중..." : "배치 업로드 중";
     const progress = () => showIntakeProgress(
-      `배치 업로드 중 ${processed} / ${files.length} · 중복 스킵 ${skipped}`, processed, files.length);
+      `${label} ${processed} / ${files.length} · 중복 스킵 ${skipped}`, processed, files.length);
     progress();
     let batch = [];
     const encoder = new TextEncoder();
@@ -1851,8 +1948,9 @@ async function uploadRawFiles(collect) {
           }
         }
         if (legacy) {
-          for (const { name, content } of batch) {
+          for (const { name, content, contentBase64 } of batch) {
             try {
+              if (contentBase64 !== undefined) throw new Error("이 서버는 PDF/Office 업로드를 지원하지 않습니다.");
               let res = await apiPost("/api/v2/files/upload", { name, content });
               // Older servers can reject the first request on the reused socket
               // after a missing batch route. Only retry an HTTP parser rejection.
@@ -1877,13 +1975,24 @@ async function uploadRawFiles(collect) {
 
     for (const { file, relativePath } of files) {
       try {
-        if (file.size > 2_000_000) throw new Error("2 MB를 초과합니다.");
-        const item = { name: file.name, relativePath, content: await file.text() };
-        const size = encoder.encode(JSON.stringify(item)).length;
-        if (envelopeSize + size > 5_000_000) throw new Error("전송 가능한 요청 크기를 초과합니다.");
-        if (batch.length >= 30 || batchSize + size + 1 > 5_000_000) await flush();
+        const binary = binaryRawFile.test(file.name);
+        const limit = binary ? 25_000_000 : 2_000_000;
+        if (file.size > limit) throw new Error(`${limit / 1_000_000} MB를 초과합니다.`);
+        const item = { name: file.name, relativePath };
+        let size;
+        if (binary) {
+          size = encoder.encode(JSON.stringify({ ...item, contentBase64: "" })).length + 4 * Math.ceil(file.size / 3);
+          if (batchSize + size + 1 > batchBudget) await flush();
+          item.contentBase64 = encodeBase64(await file.arrayBuffer());
+        } else {
+          item.content = await file.text();
+          size = encoder.encode(JSON.stringify(item)).length;
+        }
+        if (batch.length >= 30 || batchSize + size + 1 > batchBudget) await flush();
         batchSize += size + (batch.length ? 1 : 0);
         batch.push(item);
+        // The API accepts whole files. An oversized document travels alone.
+        if (batchSize >= batchBudget) await flush();
       } catch (err) {
         failures.push({ name: relativePath, error: err.message });
         processed++;
@@ -2411,7 +2520,7 @@ for (const id of ["raw-file-upload", "raw-folder-upload"]) {
   $(id).addEventListener("change", ({ target }) => {
     const files = pickedFiles(target.files);
     target.value = "";
-    if (files.length) void uploadRawFiles(() => files);
+    if (files.length) void uploadCollectedFiles(() => files);
   });
 }
 
@@ -2426,7 +2535,7 @@ for (const type of ["dragenter", "dragover", "dragleave", "drop"]) {
       dragDepth = 0;
       dropzone.classList.remove("is-dragover");
       if (transfer.files.length || transfer.items?.length) {
-        void uploadRawFiles(failures => droppedFiles(transfer, failures));
+        void uploadCollectedFiles(failures => droppedFiles(transfer, failures));
       }
     } else if (type === "dragleave") {
       dragDepth = Math.max(0, dragDepth - 1);
@@ -2614,8 +2723,18 @@ for (const btn of document.querySelectorAll(".filter-btn")) {
 }
 
 $("brand-replay").addEventListener("click", () => globalThis.DocTologyIntro?.replay?.());
-$("doc-read-btn").addEventListener("click", () => setReaderMode(false));
-$("doc-raw-btn").addEventListener("click", () => setReaderMode(true));
+$("doc-read-btn").addEventListener("click", () => setReaderMode("read"));
+$("doc-raw-btn").addEventListener("click", () => setReaderMode("raw"));
+$("doc-original-btn").addEventListener("click", () => setReaderMode("original"));
+$("doc-excerpt-pdf").addEventListener("click", () => setReaderMode("original"));
+$("doc-open-native-btn").addEventListener("click", () => {
+  if (originalFile?.path) openNative(originalFile.path).catch(reportError);
+});
+$("document-dialog").addEventListener("close", () => {
+  if ($("document-dialog").open) return;
+  $("doc-pdf-frame").src = "about:blank";
+  setReaderMode("read");
+});
 let initialIntro = true;
 new MutationObserver(() => {
   const intro = $("studio-intro");
