@@ -105,6 +105,7 @@
         </template>
         <div id="chat-messages" class="chat-messages"></div>
 
+        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button">대화로 위키 만들기</button></div>
         <div id="stream-status" class="stream-status hidden">
           <div id="node-pills" class="node-pills" aria-label="답변 생성 단계"></div>
         </div>
@@ -132,12 +133,20 @@
       <!-- Wiki Ingest View -->
       <div id="view-ingest" class="tab-view" role="tabpanel" aria-labelledby="tab-ingest">
         <div class="ingest-layout">
+          <section id="ingest-loom-stage" class="loom-stage" aria-labelledby="loom-title">
+            <header class="loom-heading">
+              <h2 id="loom-title">Living Knowledge Loom</h2>
+              <div id="ingest-stream-status" class="ingest-progress hidden" role="status" aria-live="polite"></div>
+              <span id="loom-summary" role="status">원문 선택 대기</span>
+            </header>
+            <div id="ingest-loom-host" class="loom-host"></div>
+          </section>
           <div class="card">
             <div class="card-header">
               <h3>원문 작업 보드</h3>
               <div class="board-controls">
                 <button id="upload-raw-btn" class="btn-sm" type="button" disabled>자료 업로드</button>
-                <input id="raw-file-upload" type="file" accept=".md,.markdown" class="hidden">
+                <input id="raw-file-upload" type="file" accept=".md,.markdown" multiple class="hidden">
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
                 <label class="checkbox-label" title="충돌 자동 병합 및 복구 불가 타깃 부분 격리로 무인 완주">
                   <input id="autonomous-ingest-checkbox" type="checkbox" checked />
@@ -164,8 +173,13 @@
               </div>
               <progress id="board-progress-fill" max="100" value="0" aria-labelledby="board-progress-label"></progress>
             </div>
+            <div class="bulk-select-bar" role="group" aria-label="전체 원문 선택">
+              <button id="select-all-raw-btn" class="btn-sm" type="button">전체 선택</button>
+              <button id="select-pending-raw-btn" class="btn-sm" type="button">미인증만</button>
+              <button id="clear-raw-selection-btn" class="btn-sm" type="button">해제</button>
+              <output id="selected-raw-count">0개 선택</output>
+            </div>
             <div id="raw-source-list" class="source-checklist"></div>
-            <div id="ingest-stream-status" class="ingest-progress hidden" role="status" aria-live="polite"></div>
             <div id="ingest-actions" class="card-actions">
               <button id="start-ingest-btn" class="btn-primary" type="button">선택 원문 인제스트</button>
             </div>
