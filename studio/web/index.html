@@ -165,13 +165,14 @@
                 <path d="M4 14V8l3-3h9l3 3h8v6M11 12h11M2.5 15h10l2.5 3h14l-3 9h-21z"/>
               </svg>
               <div>
-                <p id="raw-drop-label">파일 또는 폴더를 끌어다 놓아 원문으로 추가 (.md, .txt, .json, .yaml)</p>
+                <p id="raw-drop-label">파일 또는 폴더를 여기에 끌어다 놓으세요.</p>
+                <p class="drop-formats">MD · TXT · PDF · PPTX · DOCX · CSV · HTML · DOC · RTF · JSON · YAML</p>
                 <div class="dropzone-actions">
                   <button id="upload-raw-btn" class="btn-sm" type="button">파일 추가</button>
                   <button id="upload-folder-btn" class="btn-sm" type="button">폴더 올리기</button>
                   <button id="import-folder-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="import-folder-dialog">로컬 폴더 가져오기</button>
                 </div>
-                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml" multiple class="hidden">
+                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml,.pdf,.docx,.pptx,.doc,.rtf,.csv,.html,.htm" multiple class="hidden">
                 <input id="raw-folder-upload" type="file" webkitdirectory multiple class="hidden">
               </div>
               <div id="intake-progress" class="intake-progress" hidden>
@@ -285,8 +286,17 @@
           <div class="segmented" role="group" aria-label="문서 표시 방식">
             <button id="doc-read-btn" type="button" aria-pressed="true">읽기</button>
             <button id="doc-raw-btn" type="button" aria-pressed="false">원문</button>
+            <button id="doc-original-btn" type="button" aria-pressed="false" hidden>PDF 원본</button>
+          </div>
+          <div id="doc-original-actions" class="doc-original-actions" hidden>
+            <button id="doc-open-native-btn" class="btn-sm" type="button">앱으로 열기</button>
+            <a id="doc-download-link" class="btn-sm" download>다운로드</a>
           </div>
           <span id="doc-sha" class="mono-badge hidden"></span>
+        </div>
+        <div id="doc-excerpt-banner" class="doc-excerpt-banner" hidden>
+          <span>인용된 원문 구간으로 이동했습니다</span>
+          <button id="doc-excerpt-pdf" type="button" hidden>PDF 원본에서 보기</button>
         </div>
       </header>
       <div class="reader-scroll">
@@ -294,6 +304,9 @@
         <article id="doc-rendered" class="doc-rendered"></article>
         <pre id="doc-viewer" class="doc-viewer" hidden></pre>
         <div id="doc-relations"></div>
+      </div>
+      <div id="doc-original-view" class="doc-original-view hidden">
+        <iframe id="doc-pdf-frame" class="doc-pdf-frame" title="PDF 원본 뷰어"></iframe>
       </div>
     </div>
   </dialog>
@@ -304,7 +317,7 @@
       <h2 id="import-folder-title">로컬 폴더에서 원문 가져오기</h2>
       <button id="import-folder-close" type="button" aria-label="가져오기 창 닫기">×</button>
     </header>
-    <p id="import-folder-note">선택한 로컬 폴더의 지원 문서(.md, .txt, .json, .yaml)를 원본 변경 없이 raw/imports/로 스냅샷 복사합니다.</p>
+    <p id="import-folder-note">선택한 폴더의 PDF, Office 문서, 텍스트 등 지원 파일을 raw/imports/로 복사합니다.</p>
     <form id="import-folder-form">
       <fieldset id="import-folder-fields">
         <label for="import-folder-path">로컬 폴더 경로</label>

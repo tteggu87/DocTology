@@ -259,7 +259,25 @@ body {
 .reader-close:hover { background: var(--rule); }
 #doc-meta { overflow-wrap: anywhere; }
 #doc-meta.warning-chip { color: #74470a; background: #fff2d5; border-color: #a36b17; }
-.reader-tools { margin-top: 10px; }
+.reader-tools { margin-top: 10px; flex-wrap: wrap; justify-content: flex-start; gap: 6px 12px; }
+.reader-tools .mono-badge { margin-inline-start: auto; }
+.doc-original-actions { display: flex; align-items: center; gap: 2px; }
+.doc-original-actions .btn-sm, .document-dialog #doc-excerpt-pdf {
+  display: inline-flex; align-items: center; min-height: 32px; padding: 3px 8px;
+  font-size: var(--meta); color: var(--slate); text-decoration: underline; text-underline-offset: 3px;
+  border-radius: 3px; transition: color var(--ease), background-color var(--ease);
+}
+.doc-original-actions .btn-sm:hover, .document-dialog #doc-excerpt-pdf:hover { color: var(--blue); background: var(--rule); }
+.doc-original-view { flex: 1; min-height: 0; overflow: auto; padding: 1px; background: var(--gallery); }
+.doc-pdf-frame { display: block; width: 100%; height: 100%; min-height: 68vh; border: 1px solid var(--wire); }
+.doc-excerpt-banner {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; margin-top: 10px; padding: 5px 10px;
+  color: var(--slate); background: #e9eef5; border-inline-start: 3px solid #546c91; font-size: var(--meta);
+}
+.md-quote-highlight {
+  background: #eaf0f7; box-shadow: -3px 0 #546c91; outline: 3px solid transparent;
+  padding-inline: 8px; scroll-margin-block: 12px;
+}
 .mono-badge { font: var(--meta)/1.4 ui-monospace, monospace; }
 .reader-scroll { flex: 1; min-height: 0; padding: 24px clamp(18px, 5vw, 60px) 44px; overflow: auto; overscroll-behavior: contain; }
 .reader-scroll > * { max-width: 65ch; margin-inline: auto; }
@@ -304,6 +322,12 @@ body {
 .reference-path, .reference-status, #uncited-disclosure { color: var(--muted); font-size: var(--meta); }
 .reference-path { overflow-wrap: anywhere; }
 .reference-status { color: var(--pine); }
+.source-format-tag {
+  display: inline-block; padding: 0 5px; border: 1px solid var(--wire); border-radius: 3px;
+  color: var(--slate); background: var(--paper); font-size: var(--meta); font-weight: 600; line-height: 1.5;
+}
+.reference-title { overflow-wrap: anywhere; }
+.reference-title .source-format-tag { margin-inline-start: 6px; vertical-align: middle; }
 #receipt-list li { animation: reference-arrive 200ms ease-out backwards; }
 #receipt-list li:nth-child(2) { animation-delay: 35ms; }
 #receipt-list li:nth-child(n+3) { animation-delay: 70ms; }
@@ -396,6 +420,7 @@ body {
 #raw-dropzone > svg { color: var(--slate); }
 #raw-dropzone.is-dragover { background: #edf2ff; border-color: var(--blue); outline: 2px solid var(--blue); }
 #raw-drop-label { color: var(--ink); font-weight: 600; word-break: keep-all; }
+.drop-formats { margin: 2px 0 0; color: var(--muted); font-size: var(--meta); }
 .dropzone-actions { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 5px; }
 .workbench .dropzone-actions button { min-height: 32px; padding: 2px 0; color: var(--slate); text-decoration: underline; text-underline-offset: 4px; }
 .workbench .dropzone-actions button:hover { color: var(--blue); }
@@ -409,6 +434,8 @@ body {
 #board-progress-fill::-moz-progress-bar { background: var(--pine); }
 .source-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--rule); }
 .source-row-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.source-row-left { min-width: 0; overflow-wrap: anywhere; }
+.source-row-left .source-format-tag { flex: none; }
 .card-actions { margin-top: 16px; justify-content: flex-end; }
 .card-warning .card-header h3, .conflict-item { color: var(--rust); }
 .review-summary, .meta-grid, .target-chips, .receipt-table-wrap { margin-top: 14px; }
@@ -588,7 +615,7 @@ body {
   .loom-counts { flex: 1 0 100%; order: 1; }
   .loom-canvas { height: 220px; }
   .msg-loom .loom-canvas { height: 156px; }
-  .raw-folder-group .source-row { flex-wrap: nowrap; margin-inline-start: 8px; }
+  .raw-folder-group .source-row { margin-inline-start: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
