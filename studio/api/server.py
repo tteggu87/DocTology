@@ -1144,13 +1144,7 @@ def _make_handler(app: StudioServerApp):
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 
-        def _stream_ingest(
-            self,
-            events: Iterable[tuple[GraphEvent, IngestState]],
-            state: IngestState,
-            *,
-            fill_missing_drafts: bool = False,
-        ) -> None:
+        def _start_sse(self) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1158,6 +1152,25 @@ def _make_handler(app: StudioServerApp):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.close_connection = True
+
+        def _stream_lint(self) -> None:
+            self._start_sse()
+            try:
+                graph: WikiLintGraph = app.registry.get("wiki_lint").runner_factory()
+                for event, _ in graph.run_stream():
+                    if not self._send_sse_event(event.event_type, event.data):
+                        return
+            except Exception as exc:
+                self._send_sse_event("error", {"error": str(exc)})
+
+        def _stream_ingest(
+            self,
+            events: Iterable[tuple[GraphEvent, IngestState]],
+            state: IngestState,
+            *,
+            fill_missing_drafts: bool = False,
+        ) -> None:
+            self._start_sse()
             rid = state.run_id
             emitted_unit_ids: set[str] = set()
             connected = True
@@ -1324,6 +1337,10 @@ def _make_handler(app: StudioServerApp):
                 graph: WikiLintGraph = app.registry.get("wiki_lint").runner_factory()
                 report = graph.run()
                 return self._send_json(report.to_record(), code=200)
+            if route == "/api/v2/lint/run/stream":
+                if self._read_json_body() is None:
+                    return
+                return self._stream_lint()
             if route in {"/api/v2/ingest/start", "/api/v2/ingest/start/stream"}:
                 body = self._read_json_body()
                 if body is None:

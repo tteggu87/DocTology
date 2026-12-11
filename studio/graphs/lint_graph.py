@@ -1,18 +1,23 @@
 """Read-only WikiLintGraph powered by native LangGraph StateGraph for deterministic wiki health auditing."""
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import datetime as dt
 import os
 from pathlib import Path
 import re
+from time import perf_counter_ns
 from typing import Any, TypedDict
 import uuid
 
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
 from studio.core.gates import file_digest
 from studio.core.store import StudioStore
+from studio.graphs.state import GraphEvent
 
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
@@ -80,6 +85,26 @@ class _LintLGState(TypedDict, total=False):
     checked_pages: int
     issues: list[LintIssue]
     report: LintReport
+
+
+def _emit(event: GraphEvent | LintReport) -> None:
+    try:
+        writer = get_stream_writer()
+        if writer is not None:
+            writer(event)
+    except Exception:
+        # Synchronous audits can run without a stream writer.
+        pass
+
+
+def _start_node(node: str, run_id: str, label: str) -> int:
+    _emit(GraphEvent("node_start", {"node": node, "runId": run_id, "label": label}))
+    return perf_counter_ns()
+
+
+def _end_node(node: str, run_id: str, started: int, **details: Any) -> None:
+    duration_ms = (perf_counter_ns() - started) // 1_000_000
+    _emit(GraphEvent("node_end", {"node": node, "runId": run_id, **details, "durationMs": duration_ms}))
 
 
 class WikiLintGraph:
@@ -159,13 +184,18 @@ class WikiLintGraph:
         return f"__missing__:{target}"
 
     def _node_scan_pages(self, state: _LintLGState) -> dict[str, Any]:
+        run_id = state["run_id"]
+        started = _start_node("scan_pages", run_id, "위키 페이지 스캔")
         pages = self._scan_wiki_pages()
-        self._run_pages[state["run_id"]] = pages
+        self._run_pages[run_id] = pages
+        _end_node("scan_pages", run_id, started, pageCount=len(pages), samplePaths=sorted(pages)[:6])
         return {"checked_pages": len(pages), "issues": []}
 
     def _node_check_links_and_structure(self, state: _LintLGState) -> dict[str, Any]:
-        pages = self._run_pages.get(state["run_id"], {})
-        issues = list(state.get("issues") or [])
+        run_id = state["run_id"]
+        started = _start_node("check_links_and_structure", run_id, "링크 · 구조 검증")
+        pages = self._run_pages.get(run_id, {})
+        issues: list[LintIssue] = []
         stems = self._build_stem_index(pages)
         inbound: dict[str, set[str]] = {rel: set() for rel in pages}
         index_path = next((p for p in _INDEX_CANDIDATES if p in pages), None)
@@ -274,16 +304,29 @@ class WikiLintGraph:
                             detail="다른 위키 본문 페이지에서 참조되지 않는 고아 문서입니다.",
                         )
                     )
-        return {"issues": issues}
+        counts = Counter(issue.code for issue in issues)
+        _end_node(
+            "check_links_and_structure", run_id, started, issueCount=len(issues),
+            brokenLinks=counts["broken_link"] + counts["broken_wikilink"],
+            orphans=counts["orphan_page"], missingHeadings=counts["missing_h1"],
+        )
+        return {"issues": [*state.get("issues", []), *issues]}
 
     def _node_check_raw_sources(self, state: _LintLGState) -> dict[str, Any]:
-        issues = list(state.get("issues") or [])
+        run_id = state["run_id"]
+        started = _start_node("check_raw_sources", run_id, "원문 · 해시 대조")
+        raw_issues = self._raw_source_issues()
+        _end_node("check_raw_sources", run_id, started, issueCount=len(raw_issues))
+        return {"issues": [*state.get("issues", []), *raw_issues]}
+
+    def _raw_source_issues(self) -> list[LintIssue]:
         if self.mode != "wiki":
-            return {"issues": issues}
+            return []
         raw_dir = self.workspace_root / "raw"
         if not raw_dir.is_dir() or raw_dir.is_symlink():
-            return {"issues": issues}
+            return []
 
+        issues: list[LintIssue] = []
         certified_hashes: dict[str, str] = {}
         if self.store is not None:
             for run in self.store.list_graph_runs(graph_id="wiki_ingest", limit=200):
@@ -328,10 +371,11 @@ class WikiLintGraph:
                             detail="마지막 인제스트 인증 이후 원문 내용이 변경되었습니다.",
                         )
                     )
-        return {"issues": issues}
+        return issues
 
     def _node_summarize_report(self, state: _LintLGState) -> dict[str, Any]:
         run_id = state["run_id"]
+        started = _start_node("summarize_report", run_id, "건강 점수 집계")
         issues = list(state.get("issues") or [])
         errors = sum(1 for i in issues if i.severity == "error")
         warnings = sum(1 for i in issues if i.severity == "warning")
@@ -359,6 +403,11 @@ class WikiLintGraph:
                 status="completed",
                 state_record=report.to_record(),
             )
+        _end_node(
+            "summarize_report", run_id, started, healthScore=report.health_score,
+            checkedPages=report.checked_pages, counts=dict(report.counts),
+        )
+        _emit(report)
         return {"report": report}
 
     def run(self) -> LintReport:
@@ -368,3 +417,18 @@ class WikiLintGraph:
             return final_state["report"]
         finally:
             self._run_pages.pop(run_id, None)
+
+    def run_stream(self) -> Iterator[tuple[GraphEvent, LintReport | None]]:
+        run_id = f"lint_{uuid.uuid4().hex[:12]}"
+        report = None
+        try:
+            for item in self.compiled_graph.stream({"run_id": run_id}, stream_mode="custom"):
+                if isinstance(item, GraphEvent):
+                    yield item, None
+                elif isinstance(item, LintReport):
+                    report = item
+        finally:
+            self._run_pages.pop(run_id, None)
+        if report is None:
+            raise RuntimeError("Lint graph completed without a report")
+        yield GraphEvent("done", report.to_record()), report
