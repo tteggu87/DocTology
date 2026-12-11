@@ -292,3 +292,37 @@ class TestMultiformat(unittest.TestCase):
                 status, entry, _ = self.request("files/upload", self.upload(path.name, path.read_bytes()))
                 self.assertEqual(status, 201, entry)
                 self.assertIn("Stored legacy text.", (self.root / entry["path"]).read_text())
+
+    def test_chat_verified_citations_project_heading_and_excerpt(self):
+        from studio.core.retrieval import UnifiedRetrieval
+        from studio.graphs.chat_graph import WikiChatGraph
+
+        extracted = (
+            "---\noriginal_source: raw/inbox/report.pdf\nsource_format: pdf\npage_count: 2\n---\n"
+            "# Report\n\n## Page 1\nIntroductory context only.\n\n"
+            "## Page 2\nQuantum annealing latency dropped by 42 percent in benchmark runs.\n"
+        )
+        target = self.root / "raw/inbox/report.pdf.extracted.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(extracted, encoding="utf-8")
+
+        # 1. Auto-discovered page heading & excerpt when citation has no explicit fragment
+        llm = CallableLLMClient(lambda _req: "Latency fell ([Report](raw/inbox/report.pdf.extracted.md)).")
+        graph = WikiChatGraph(UnifiedRetrieval(self.root, mode="wiki"), llm)
+        final_state = None
+        for _ev, st in graph.run_stream(query="Quantum annealing latency benchmark", conversation_id="conv-1"):
+            final_state = st
+        self.assertIsNotNone(final_state)
+        self.assertEqual(len(final_state.verified_citations), 1)
+        cite = final_state.verified_citations[0]
+        self.assertEqual(cite["heading"], "Page 2")
+        self.assertIn("Quantum annealing latency dropped by 42 percent", cite["excerpt"])
+
+        # 2. Explicit #page-1 fragment takes precedence for heading & section excerpt
+        llm2 = CallableLLMClient(lambda _req: "See intro ([Report](raw/inbox/report.pdf.extracted.md#page-1)).")
+        graph2 = WikiChatGraph(UnifiedRetrieval(self.root, mode="wiki"), llm2)
+        final_state2 = None
+        for _ev, st in graph2.run_stream(query="Quantum annealing latency benchmark", conversation_id="conv-2"):
+            final_state2 = st
+        self.assertEqual(final_state2.verified_citations[0]["heading"], "Page 1")
+        self.assertIn("Introductory context only.", final_state2.verified_citations[0]["excerpt"])

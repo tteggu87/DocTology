@@ -16,7 +16,63 @@ from studio.graphs.state import ChatState, GraphEvent
 
 _OVERVIEW_RE = re.compile(r"(전체|요약|개요|구조|목록|무슨\s*내용|overview|summary|structure)", re.IGNORECASE)
 _SOURCE_RE = re.compile(r"(원문|출처|근거|raw|source)", re.IGNORECASE)
-_MD_CITE_RE = re.compile(r"\[([^\]]+)\]\(([^)#\s]+)(?:#[^)]*)?\)")
+_MD_CITE_RE = re.compile(r"\[([^\]]+)\]\(([^)#\s]+)(?:#([^)]*))?\)")
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+_HEADING_LINE_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
+_TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣_]{2,}")
+
+
+def _normalize_heading_key(text: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]+", "-", text.strip().lower()).strip("-")
+
+
+def _select_citation_snippet(receipt_text: str, query: str, cited_heading: str = "") -> tuple[str, str]:
+    """Return (heading, excerpt_snippet) from a read document for UI jump & highlight."""
+    body = _FRONTMATTER_RE.sub("", receipt_text or "")
+    sections: list[tuple[str, list[str]]] = [("", [])]
+    current_heading = ""
+    for raw_line in body.splitlines():
+        m = _HEADING_LINE_RE.match(raw_line)
+        if m:
+            current_heading = m.group(2).strip()
+            sections.append((current_heading, []))
+            continue
+        cleaned = raw_line.strip()
+        if not cleaned or cleaned in ("---", "***") or re.fullmatch(r"[\|\-\s:]+", cleaned):
+            continue
+        sections[-1][1].append(cleaned)
+
+    target_key = _normalize_heading_key(cited_heading) if cited_heading else ""
+    if target_key:
+        for heading, lines in sections:
+            if heading and _normalize_heading_key(heading) == target_key:
+                snippet = lines[0][:240] if lines else heading[:240]
+                return heading, snippet
+
+    query_tokens = {t.lower() for t in _TOKEN_RE.findall(query or "")}
+    best_score = -1
+    best_heading = cited_heading.strip()
+    best_line = ""
+    first_heading = ""
+    first_line = ""
+
+    for heading, lines in sections:
+        heading_tokens = {t.lower() for t in _TOKEN_RE.findall(heading)} if heading else set()
+        for line in lines:
+            if not first_line:
+                first_heading = heading
+                first_line = line
+            if query_tokens:
+                line_tokens = {t.lower() for t in _TOKEN_RE.findall(line)}
+                score = len(query_tokens & line_tokens) * 3 + len(query_tokens & heading_tokens)
+                if score > best_score:
+                    best_score = score
+                    best_heading = cited_heading.strip() or heading
+                    best_line = line
+
+    if best_score > 0 and best_line:
+        return best_heading, best_line[:240]
+    return (cited_heading.strip() or first_heading), first_line[:240]
 
 
 class CancelledError(RuntimeError):
@@ -283,7 +339,7 @@ class WikiChatGraph:
 
         system_prompt = (
             "You are DocTology Wiki Studio assistant. Answer strictly from the provided read documents. "
-            "Cite sources inline using Markdown links `[Title](relative/path.md)` matching only the paths provided below. "
+            "Cite sources inline using Markdown links `[Title](relative/path.md)` (or `[Title](relative/path.md#page-2)` when citing a specific section, page, or slide) matching only the paths provided below. "
             "Never invent paths or claims not supported by the read excerpts."
             f"{skill_hint}"
         )
@@ -309,12 +365,18 @@ class WikiChatGraph:
 
     def verify_citations(self, state: ChatState, excerpts: dict[str, ReadReceipt]) -> ChatState:
         cited_paths: list[str] = []
+        cited_headings: dict[str, str] = {}
         seen: set[str] = set()
         for match in _MD_CITE_RE.finditer(state.draft_answer):
             raw_path = match.group(2).strip().replace("\\", "/").lstrip("/")
+            raw_heading = (match.group(3) or "").strip()
             if raw_path not in seen:
                 seen.add(raw_path)
                 cited_paths.append(raw_path)
+                if raw_heading:
+                    cited_headings[raw_path] = raw_heading
+            elif raw_heading and raw_path not in cited_headings:
+                cited_headings[raw_path] = raw_heading
 
         bridge_set = set(state.retrieval_usage.get("bridgePaths") or [])
         verified: list[dict] = []
@@ -328,6 +390,9 @@ class WikiChatGraph:
                 invalidated.append({"path": path, "reason": "not_read"})
                 continue
             ok, reason = self.retrieval.verify_receipt(receipt)
+            resolved_heading, resolved_excerpt = _select_citation_snippet(
+                receipt.excerpt, state.query, cited_headings.get(path, "")
+            )
             entry = {
                 "path": receipt.path,
                 "title": receipt.title,
@@ -335,6 +400,8 @@ class WikiChatGraph:
                 "excerptSha256": receipt.excerpt_sha256,
                 "status": reason,
                 "origin": "graph_bridge" if receipt.path in bridge_set else "retrieval",
+                "heading": resolved_heading,
+                "excerpt": resolved_excerpt,
             }
             if ok:
                 verified.append(entry)
