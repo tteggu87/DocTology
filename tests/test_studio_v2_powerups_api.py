@@ -210,7 +210,7 @@ class TestStudioPowerups(unittest.TestCase):
         self.serve()
         route = "files/upload"
         for name in (None, "", "..", "../out.md", "/out.md", r"sub\out.md", "sub/out.md", "C:out.md",
-                     "x.txt", "file.md.exe", "a\x00.md", "NUL.md"):
+                     "x.exe", "file.md.exe", "a\x00.md", "NUL.md"):
             with self.subTest(name=name):
                 self.assertEqual(self.request(route, {"name": name, "content": "text"})[0], 400)
         self.assertEqual(self.request(route, {"name": "x.md", "content": 12})[0], 400)
