@@ -4,6 +4,7 @@
  */
 
 import { renderKnowledgeGraph } from "/graph.js";
+import { createKnowledgeLoom } from "/loom.js";
 import * as markdown from "/markdown.js";
 const { renderMarkdownDom } = markdown;
 
@@ -18,6 +19,8 @@ const state = {
   runs: [],
   rawBoard: { sources: [], summary: { total: 0, certified: 0, needsAttention: 0, progressPct: 0 } },
   boardFilter: "all",
+  selectedRaw: new Set(),
+  ingestGraph: null,
   knowledgeGraph: { nodes: [], edges: [] },
   citedPaths: [],
   readPaths: [],
@@ -180,74 +183,109 @@ const BOARD_STATUS_LABELS = {
   certified: ["인증됨", "badge-success"],
 };
 
+const ingestLoom = createKnowledgeLoom($("ingest-loom-host"), { mode: "full", onSelectPath: openDocument });
+let previewSelection = true;
+let promotingChat = false;
+const visibleMiniLooms = new Set();
+const chatLoomCards = new Map();
+
+function boardOptions() {
+  return {
+    sourcePaths: [...state.selectedRaw],
+    autonomous: $("autonomous-ingest-checkbox").checked,
+    incremental: $("incremental-ingest-checkbox").checked,
+    requireReview: $("require-review-checkbox").checked,
+  };
+}
+
+function updateSelection(preview = true) {
+  const count = state.selectedRaw.size;
+  $("selected-raw-count").textContent = count + "개 선택";
+  $("start-ingest-btn").disabled = !count || Boolean(state.ingestGraph) || promotingChat;
+  for (const group of $("raw-source-list").children) {
+    const folder = group.querySelector(".folder-checkbox");
+    if (!folder) continue;
+    const inputs = group.querySelectorAll(".source-row input");
+    let selected = 0;
+    for (const input of inputs) {
+      input.checked = state.selectedRaw.has(input.value);
+      if (input.checked) selected++;
+    }
+    folder.checked = selected === inputs.length;
+    folder.indeterminate = selected > 0 && selected < inputs.length;
+  }
+  if (preview && !state.ingestGraph) {
+    previewSelection = true;
+    ingestLoom.reset(boardOptions());
+    $("loom-summary").textContent = count ? `원문 ${count}개 선택` : "원문 선택 대기";
+  }
+}
+
+function selectSources(sources, checked) {
+  for (const { path } of sources) {
+    if (checked) state.selectedRaw.add(path);
+    else state.selectedRaw.delete(path);
+  }
+  updateSelection();
+}
+
 function renderRawSourceChecklist() {
   const container = $("raw-source-list");
   clearElement(container);
-
-  const summary = state.rawBoard.summary || { total: 0, certified: 0, needsAttention: 0, progressPct: 0 };
+  const { sources, summary } = state.rawBoard;
   $("board-progress-label").textContent =
     `인증 완료 ${summary.certified}/${summary.total} (${summary.progressPct}%) · 확인 필요 ${summary.needsAttention}건`;
   $("board-progress-fill").value = summary.progressPct;
 
-  const allSources = state.rawBoard.sources || [];
-  const filtered = allSources.filter((src) => {
-    if (state.boardFilter === "certified") return src.status === "certified";
-    if (state.boardFilter === "attention") return src.status !== "certified";
-    return true;
-  });
-
-  if (!filtered.length) {
-    const p = document.createElement("div");
-    p.className = "doc-meta";
-    p.textContent = allSources.length
-      ? "현재 필터 조건에 해당하는 원문이 없습니다."
-      : "raw/ 디렉터리에 인제스트할 원본 문서가 없습니다.";
-    container.appendChild(p);
-    return;
+  const folders = new Map();
+  for (const src of sources) {
+    if (state.boardFilter === "certified" && src.status !== "certified") continue;
+    if (state.boardFilter === "attention" && src.status === "certified") continue;
+    const dir = src.path.slice(0, src.path.lastIndexOf("/"));
+    if (!folders.has(dir)) folders.set(dir, []);
+    folders.get(dir).push(src);
   }
+  if (!folders.size) container.append(element("p", sources.length
+    ? "현재 필터에 해당하는 원문이 없습니다." : "raw/ 폴더에 Markdown 원문을 추가하세요.", "doc-meta"));
 
-  for (const src of filtered) {
-    const row = document.createElement("div");
-    row.className = "source-row";
-
-    const left = document.createElement("label");
-    left.className = "source-row-left";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.value = src.path;
-    if (src.status === "new" || src.status === "changed") {
-      checkbox.checked = true;
+  for (const [dir, entries] of folders) {
+    const group = element("section", null, "raw-folder-group");
+    const heading = element("label", null, "raw-folder-heading");
+    const folder = element("input", null, "folder-checkbox");
+    folder.type = "checkbox";
+    folder.setAttribute("aria-label", dir + " 표시된 원문 모두 선택");
+    folder.addEventListener("change", () => selectSources(entries, folder.checked));
+    heading.append(folder, element("strong", dir), element("span", entries.length + "개", "count"));
+    group.append(heading);
+    for (const src of entries) {
+      const row = element("div", null, "source-row");
+      const left = element("label", null, "source-row-left");
+      left.title = src.path;
+      const input = element("input");
+      input.type = "checkbox";
+      input.value = src.path;
+      input.addEventListener("change", () => selectSources([src], input.checked));
+      left.append(input, element("span", src.path.slice(dir.length + 1)));
+      const right = element("div", null, "source-row-right");
+      const [label, cls] = BOARD_STATUS_LABELS[src.status] || [src.status, ""];
+      const view = actionButton("보기", () => openDocument(src.path));
+      view.setAttribute("aria-label", src.path + " 보기");
+      right.append(element("span", label, "badge " + cls), view);
+      row.append(left, right);
+      group.append(row);
     }
-    const span = document.createElement("span");
-    span.textContent = src.path;
-    left.appendChild(checkbox);
-    left.appendChild(span);
-
-    const right = document.createElement("div");
-    right.className = "source-row-right";
-    const [labelText, badgeClass] = BOARD_STATUS_LABELS[src.status] || [src.status, ""];
-    const badge = document.createElement("span");
-    badge.className = `badge ${badgeClass}`;
-    badge.textContent = labelText;
-
-    const viewBtn = document.createElement("button");
-    viewBtn.type = "button";
-    viewBtn.className = "btn-sm";
-    viewBtn.textContent = "보기";
-    viewBtn.addEventListener("click", () => openDocument(src.path));
-
-    right.appendChild(badge);
-    right.appendChild(viewBtn);
-    row.appendChild(left);
-    row.appendChild(right);
-    container.appendChild(row);
+    container.append(group);
   }
+  updateSelection(previewSelection);
 }
 
 function updatePromoteButtonVisibility() {
-  const btn = $("promote-chat-btn");
-  const canPromote = state.mode === "wiki" && Boolean(state.activeConversationId);
-  btn.classList.toggle("hidden", !canPromote);
+  const canPromote = state.mode === "wiki" && Boolean(state.activeConversationId)
+    && Boolean($("chat-messages").querySelector(".msg-user, .msg-assistant"));
+  for (const id of ["promote-chat-btn", "chat-build-wiki-btn"]) {
+    $(id).classList.toggle("hidden", !canPromote);
+    $(id).disabled = promotingChat || Boolean(state.activeAbort || state.ingestGraph);
+  }
 }
 
 function knownPathSet() {
@@ -365,21 +403,28 @@ async function runWikiLint() {
 }
 
 function renderGraphPanel() {
-  const nodes = state.knowledgeGraph.nodes || [];
-  const edges = state.knowledgeGraph.edges || [];
+  const live = state.ingestGraph;
+  const streaming = state.isStreaming || Boolean(live);
+  let { nodes, edges } = state.knowledgeGraph;
+  if (live) {
+    const ids = new Set(nodes.map(node => node.id));
+    const pairs = new Set(edges.map(edge => JSON.stringify([edge.source, edge.target])));
+    nodes = nodes.concat([...live.nodes.values()].filter(node => !ids.has(node.id)));
+    edges = edges.concat([...live.edges].filter(([pair]) => !pairs.has(pair)).map(([, edge]) => edge));
+  }
   const focusCount = state.citedPaths.length;
   $("graph-meta").textContent =
     `노드 ${nodes.length} · 연결 ${edges.length}${focusCount ? ` · 인용 ${focusCount}개` : ""}`;
-  $("graph-focus-toggle").disabled = !focusCount || state.isStreaming;
-  $("graph-focus-toggle").setAttribute("aria-pressed", String(Boolean(focusCount) && state.graphFocusOnly && !state.isStreaming));
+  $("graph-focus-toggle").disabled = !focusCount || streaming;
+  $("graph-focus-toggle").setAttribute("aria-pressed", String(Boolean(focusCount) && state.graphFocusOnly && !streaming));
   renderKnowledgeGraph($("graph-canvas"), {
     nodes,
     edges,
     citedPaths: state.citedPaths,
-    readPaths: state.readPaths,
-    activeScanPaths: [...state.activeScanPaths],
-    isStreaming: state.isStreaming,
-    focusOnly: state.graphFocusOnly && !state.isStreaming,
+    readPaths: [...state.readPaths, ...(live?.readPaths || [])],
+    activeScanPaths: [...state.activeScanPaths, ...(live?.activeScanPaths || [])],
+    isStreaming: streaming,
+    focusOnly: state.graphFocusOnly && !streaming,
     activePath: state.activeDocPath,
     onSelectNode: (path) => openDocument(path),
   });
@@ -656,6 +701,7 @@ async function deleteConversation(id) {
     const res = await apiPost(`/api/v2/conversations/${encodeURIComponent(id)}/delete`, {});
     if (!res.ok || !res.body.deleted) throw new Error(res.body.error || "대화 삭제 실패");
     if (id === state.activeConversationId) newConversation();
+    chatLoomCards.delete(id);
     state.conversations = state.conversations.filter(conv => conv.id !== id);
     renderConversationList();
     showToast("대화를 삭제했습니다.");
@@ -939,8 +985,8 @@ async function loadConversation(convId) {
   try {
     const conv = await apiGet(`/api/v2/conversations/${encodeURIComponent(convId)}`);
     if (request !== chatRequest || !state.conversations.some(item => item.id === convId)) return;
+    destroyMiniLooms();
     state.activeConversationId = conv.id;
-    updatePromoteButtonVisibility();
     renderConversationList();
     const container = $("chat-messages");
     clearElement(container);
@@ -952,6 +998,8 @@ async function loadConversation(convId) {
       const message = appendMessageElement(m.role, m.content, m.receipts, m.warnings, m.readPaths);
       if (m.role === "assistant") lastAnswer = message;
     }
+    updatePromoteButtonVisibility();
+    restoreMiniCards(conv.id);
     if (lastAnswer) lastAnswer.selectAnswer();
     else renderReceiptsInspector([]);
   } catch (err) {
@@ -1022,6 +1070,7 @@ async function sendChatMessage(query) {
 
   const controller = new AbortController();
   state.activeAbort = controller;
+  updatePromoteButtonVisibility();
 
   let completed = false;
   let accumulated = "";
@@ -1141,6 +1190,7 @@ async function sendChatMessage(query) {
     if (!completed && request === chatRequest) statusBar.classList.add("hidden");
     if (state.activeAbort === controller) {
       state.activeAbort = null;
+      updatePromoteButtonVisibility();
       $("send-chat-btn").disabled = false;
       $("stop-chat-btn").classList.add("hidden");
     }
@@ -1169,11 +1219,13 @@ function renderRunList() {
     const statusSpan = document.createElement("span");
     statusSpan.className = "item-sub";
     statusSpan.textContent = run.status;
+    btn.disabled = Boolean(state.ingestGraph);
     btn.appendChild(idSpan);
     btn.appendChild(statusSpan);
     btn.addEventListener("click", () => {
       switchTab("ingest");
       renderIngestState(run.state);
+      showRunOnLoom(run.state);
     });
     li.appendChild(btn);
     list.appendChild(li);
@@ -1389,15 +1441,125 @@ const ingestStages = {
   refresh_retrieval: "검색 인덱스 갱신"
 };
 
-async function ingestWithProgress(payload, strip) {
-  const resp = await fetch("/api/v2/ingest/start/stream", {
+function runSummary(run) {
+  if (run.status === "certified") {
+    const skipped = run.skipped_sources?.length || 0;
+    const quarantine = run.quarantined_targets?.length || 0;
+    const parts = [`위키 ${run.written_targets?.length || 0}개 인증`];
+    if (skipped) parts.push(`원문 ${skipped}개 건너뜀`);
+    if (quarantine) parts.push(`대상 ${quarantine}개 격리`);
+    return parts.join(" · ");
+  }
+  if (run.status === "interrupted") return "위키 반영 전 검토 대기";
+  if (run.status === "rejected") return "반영 거절";
+  return run.gate_errors?.join(" · ") || run.status;
+}
+
+function showRunOnLoom(run) {
+  previewSelection = false;
+  ingestLoom.hydrateRun(run);
+  $("loom-summary").textContent = runSummary(run);
+}
+
+function destroyMiniLooms() {
+  for (const card of visibleMiniLooms) {
+    card.loom.destroy();
+    card.loom = null;
+  }
+  visibleMiniLooms.clear();
+}
+
+function mountMiniCard(card, before = null) {
+  const timeline = $("chat-messages");
+  timeline.insertBefore(card.box, before);
+  card.stage.replaceChildren();
+  card.loom = createKnowledgeLoom(card.stage, { mode: "mini", onSelectPath: openDocument });
+  if (card.run) {
+    card.loom.hydrateRun(card.run);
+  } else {
+    card.loom.reset({ sourcePaths: [card.path], autonomous: true, incremental: true });
+  }
+  for (const [type, event] of card.events) card.loom.ingestEvent(type, event);
+  visibleMiniLooms.add(card);
+}
+
+function restoreMiniCards(conversationId) {
+  const messages = $("chat-messages").querySelectorAll(".msg-user, .msg-assistant");
+  for (const card of chatLoomCards.get(conversationId) || []) {
+    mountMiniCard(card, messages[card.position] || null);
+  }
+}
+
+function createMiniCard(path, conversationId, position) {
+  const box = element("article", null, "msg msg-loom");
+  box.setAttribute("aria-label", "대화에서 위키 만들기");
+  const heading = element("header", null, "loom-heading");
+  const status = element("span", "원문 저장 완료");
+  status.setAttribute("role", "status");
+  heading.append(element("h3", "대화에서 위키로"), status);
+  const stage = element("div", null, "loom-host mini-loom-stage");
+  const links = element("div", null, "loom-results");
+  links.append(actionButton(path, () => openDocument(path), "citation-chip"));
+  box.append(heading, stage, links);
+  const card = { box, stage, status, links, path, position, loom: null, run: null, events: [] };
+  if (!chatLoomCards.has(conversationId)) chatLoomCards.set(conversationId, []);
+  chatLoomCards.get(conversationId).push(card);
+  if (conversationId === state.activeConversationId) {
+    mountMiniCard(card);
+    const timeline = $("chat-messages");
+    timeline.scrollTop = timeline.scrollHeight;
+  }
+  return card;
+}
+
+function updateIngestGraph(type, event) {
+  const live = state.ingestGraph;
+  if (!live) return;
+  let paths;
+  if (type === "unit_drafted") {
+    const source = event.rawPath || event.sourcePath;
+    const target = event.targetPath;
+    paths = [source, target];
+    if (source && target) live.edges.set(JSON.stringify([source, target]), { source, target });
+  } else if (type === "certified" || (type === "node_end" && event.node === "single_writer_apply")) {
+    paths = event.writtenTargets || [];
+  } else {
+    return;
+  }
+  for (const path of paths) {
+    if (!path) continue;
+    const title = path === event.targetPath ? event.title : live.nodes.get(path)?.title;
+    live.nodes.set(path, { id: path, title: title || path.split("/").pop() });
+    live.readPaths.delete(path);
+    live.readPaths.add(path);
+  }
+  // Keep the graph's force layout bounded while the Loom tracks the entire batch.
+  live.activeScanPaths = paths.filter(Boolean).slice(-16);
+  while (live.readPaths.size > 48) live.readPaths.delete(live.readPaths.values().next().value);
+  if (!live.frame) live.frame = requestAnimationFrame(() => {
+    live.frame = 0;
+    renderGraphPanel();
+  });
+}
+
+async function refreshIngestViews() {
+  const results = await Promise.allSettled([
+    refreshGraph(), refreshFiles(), refreshRawBoard(), refreshRuns(), refreshRetrievalStatus(),
+  ]);
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) showToast("작업실 상태 갱신 실패 · " + failure.reason.message, "error");
+}
+
+async function ingestWithProgress(resume, payload, onEvent) {
+  const stream = resume ? "/api/v2/ingest/resume/stream" : "/api/v2/ingest/start/stream";
+  const route = resume ? "/api/v2/ingest/resume" : "/api/v2/ingest/start";
+  const resp = await fetch(stream, {
     method: "POST",
     headers: { Accept: "text/event-stream", "Content-Type": "application/json", "X-Studio-Token": state.token },
-    body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot })
+    body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot }),
   });
   if ([404, 405, 406, 415, 501].includes(resp.status)) {
-    strip.textContent = "인제스트 실행 중…";
-    const result = await apiPost("/api/v2/ingest/start", payload);
+    const result = await apiPost(route, payload);
     if (result.body.run_id) return result.body;
     throw new Error(result.body.error || `실행 실패 (${result.status})`);
   }
@@ -1406,21 +1568,11 @@ async function ingestWithProgress(payload, strip) {
     if (data.run_id) return data;
     throw new Error(data.error || `진행 응답을 읽을 수 없습니다 (${resp.status})`);
   }
-  let drafted = 0;
   let failure = "";
   for await (const { eventType, payload: event } of readEvents(resp)) {
-    if (eventType === "node_start" || eventType === "node_end") {
-      strip.textContent = (ingestStages[event.node] || event.node) + (eventType === "node_end" ? " 완료" : " 진행 중…");
-    } else if (eventType === "unit_drafted") {
-      strip.textContent = `초안 ${++drafted}개 작성 · ${event.targetPath || event.unitId || ""}`;
-    } else if (eventType === "quarantined") {
-      strip.textContent = `복구 불가 타깃 ${(event.targets || []).length}건 격리 후 정상 타깃 계속 진행…`;
-    } else if (eventType === "interrupted" || eventType === "interrupt") {
-      strip.textContent = "초안 검토 대기 중";
-    } else if (eventType === "error") {
-      failure = event.error || event.errors?.join(" · ") || "인제스트 실패";
-      strip.textContent = failure;
-    } else if (eventType === "done") {
+    onEvent(eventType, event);
+    if (eventType === "error") failure = event.error || event.errors?.join(" · ") || "인제스트 실패";
+    if (eventType === "done") {
       const record = event.run || event;
       const run = record.state || record;
       if (run.run_id) return run;
@@ -1429,59 +1581,109 @@ async function ingestWithProgress(payload, strip) {
   throw new Error(failure || "진행 연결이 종료되었습니다. 실행 기록을 확인하세요.");
 }
 
-async function startIngest() {
-  const checked = Array.from($("raw-source-list").querySelectorAll("input:checked")).map((el) => el.value);
-  if (!checked.length) {
-    showToast("인제스트할 원본 소스를 하나 이상 선택하세요.");
-    return;
-  }
-  $("start-ingest-btn").disabled = true;
+async function runIngest(options, card = null) {
+  if (state.ingestGraph) return;
+  const resume = Boolean(options.runId);
+  const live = { nodes: new Map(), edges: new Map(), activeScanPaths: [], readPaths: new Set(), frame: 0 };
+  state.ingestGraph = live;
+  previewSelection = false;
+  let certifiedRefresh;
+  let drafted = 0;
   const strip = $("ingest-stream-status");
-  strip.textContent = "인제스트 시작 중…";
-  strip.classList.remove("hidden");
+  function setProgress(message) {
+    strip.textContent = message;
+    if (card) card.status.textContent = message;
+  }
   try {
-    const run = await ingestWithProgress({
-      sourcePaths: checked,
-      autonomous: $("autonomous-ingest-checkbox").checked,
-      incremental: $("incremental-ingest-checkbox").checked,
-      requireReview: $("require-review-checkbox").checked,
-      model: $("model-input").value.trim(),
+    if (resume) {
+      ingestLoom.hydrateRun(state.activeRun);
+      for (const mapping of state.activeRun.unit_mappings || []) {
+        if (mapping.targetPath) updateIngestGraph("unit_drafted", mapping);
+      }
+    } else {
+      ingestLoom.reset(options);
+      card?.loom?.reset(options);
+    }
+    setProgress(resume ? "검토 결과 반영 중…" : "원문 확인 중…");
+    strip.classList.remove("hidden");
+    $("loom-summary").hidden = true;
+    $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = true;
+    updateSelection(false);
+    updatePromoteButtonVisibility();
+    renderRunList();
+    const run = await ingestWithProgress(resume, {
+      ...options,
+      model: $("model-input").value.trim() || (resume ? state.activeRun.model : ""),
       reasoningEffort: state.reasoningEffort,
-    }, strip);
+    }, (type, event) => {
+      ingestLoom.ingestEvent(type, event);
+      if (card) {
+        card.events.push([type, event]);
+        card.loom?.ingestEvent(type, event);
+      }
+      updateIngestGraph(type, event);
+      if (type === "node_start" || type === "node_end") {
+        setProgress((ingestStages[event.node] || event.node) + (type === "node_end" ? " 완료" : " 진행 중…"));
+      } else if (type === "unit_drafted") {
+        setProgress(`초안 ${++drafted}개 · ${event.title || event.targetPath || event.unitId}`);
+      } else if (type === "quarantined") {
+        setProgress(`복구 불가 대상 ${event.targets?.length || 0}개 격리`);
+      } else if (type === "interrupt" || type === "interrupted") {
+        setProgress("위키 반영 전 검토 대기");
+      } else if (type === "certified") {
+        setProgress(`위키 ${event.writtenTargets?.length || 0}개 인증 · 검색 갱신 중`);
+        certifiedRefresh = refreshIngestViews();
+      } else if (type === "rejected") {
+        setProgress("위키 반영 거절");
+      } else if (type === "error") {
+        setProgress(event.error || event.errors?.join(" · ") || "인제스트 오류");
+      }
+    });
+    if (resume) $("review-feedback").value = "";
+    showRunOnLoom(run);
     renderIngestState(run);
-    await Promise.all([refreshRuns(), refreshFiles(), refreshRawBoard()]);
+    if (card) {
+      card.run = run;
+      card.events = [];
+      card.loom?.hydrateRun(run);
+      card.status.textContent = runSummary(run);
+      card.status.dataset.status = run.status;
+      if (run.status === "certified") {
+        for (const path of run.written_targets || []) {
+          card.links.append(actionButton(path, () => openDocument(path), "citation-chip"));
+        }
+      }
+    }
   } catch (err) {
-    showToast(err.message, "error");
-    await refreshRuns().catch(() => {});
+    const message = "인제스트 상태 확인 필요 · " + err.message;
+    $("loom-summary").textContent = message;
+    if (card) card.status.textContent = message;
+    showToast(message, "error");
   } finally {
+    // A later refresh must win even if certification and the final record arrive together.
+    await certifiedRefresh;
+    await refreshIngestViews();
+    cancelAnimationFrame(live.frame);
+    state.ingestGraph = null;
+    renderGraphPanel();
+    renderRunList();
     strip.classList.add("hidden");
-    $("start-ingest-btn").disabled = false;
+    $("loom-summary").hidden = false;
+    $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = false;
+    updateSelection(false);
+    updatePromoteButtonVisibility();
   }
 }
 
+function startIngest() {
+  if (state.selectedRaw.size && !promotingChat) return runIngest(boardOptions());
+}
+
 async function resumeIngest(decision) {
-  if (!state.activeRun) return;
-  $("approve-ingest-btn").disabled = true;
-  $("reject-ingest-btn").disabled = true;
-  try {
-    const res = await apiPost("/api/v2/ingest/resume", {
-      runId: state.activeRun.run_id,
-      decision,
-      feedback: $("review-feedback").value.trim(),
-      model: $("model-input").value.trim() || undefined,
-      reasoningEffort: state.reasoningEffort,
-    });
-    if (res.body && res.body.run_id) {
-      $("review-feedback").value = "";
-      renderIngestState(res.body);
-      await Promise.all([refreshRuns(), refreshFiles(), refreshRawBoard()]);
-    } else {
-      showToast(res.body.error || `재개 요청 실패 (${res.status})`, "error");
-    }
-  } finally {
-    $("approve-ingest-btn").disabled = false;
-    $("reject-ingest-btn").disabled = false;
-  }
+  if (!state.activeRun || promotingChat) return;
+  const runId = state.activeRun.run_id;
+  const card = [...chatLoomCards.values()].flat().find(item => item.run?.run_id === runId);
+  return runIngest({ runId, decision, feedback: $("review-feedback").value.trim() }, card);
 }
 
 /* ---------- Navigation & Bootstrap ---------- */
@@ -1509,49 +1711,83 @@ async function refreshFiles() {
 
 async function refreshRawBoard() {
   const data = await apiGet("/api/v2/ingest/sources");
-  state.rawBoard = data || { sources: [], summary: { total: 0, certified: 0, needsAttention: 0, progressPct: 0 } };
+  const oldPaths = new Set(state.rawBoard.sources.map(src => src.path));
+  const sources = data.sources || [];
+  const current = new Set(sources.map(src => src.path));
+  for (const path of state.selectedRaw) if (!current.has(path)) state.selectedRaw.delete(path);
+  for (const src of sources) {
+    if (!oldPaths.has(src.path) && ["new", "changed"].includes(src.status)) state.selectedRaw.add(src.path);
+  }
+  state.rawBoard = { sources, summary: data.summary || {} };
   renderRawSourceChecklist();
 }
 
 async function uploadRawFile() {
   const input = $("raw-file-upload");
-  const file = input.files[0];
+  const files = [...input.files];
   input.value = "";
-  if (!file || state.mode !== "wiki") return;
+  if (!files.length || state.mode !== "wiki") return;
   const button = $("upload-raw-btn");
   button.disabled = true;
+  const errors = [];
   try {
-    if (!/\.(md|markdown)$/i.test(file.name)) throw new Error("Markdown 파일을 선택하세요.");
-    if (file.size > 2000000) throw new Error("2 MB 이하의 Markdown 파일을 선택하세요.");
-    const res = await apiPost("/api/v2/files/upload", { name: file.name, content: await file.text() });
-    if (!res.ok || !res.body.path) throw new Error(res.body.error || "업로드 실패");
-    showToast("자료 업로드 완료 · " + res.body.path);
+    for (const [index, file] of files.entries()) {
+      showToast(`업로드 ${index + 1}/${files.length} · ${file.name}`);
+      try {
+        if (!/\.(md|markdown)$/i.test(file.name)) throw new Error("Markdown 파일만 업로드할 수 있습니다.");
+        if (file.size > 2000000) throw new Error("2 MB를 초과합니다.");
+        const res = await apiPost("/api/v2/files/upload", { name: file.name, content: await file.text() });
+        if (!res.ok || !res.body.path) throw new Error(res.body.error || "업로드 실패");
+      } catch (err) {
+        errors.push(file.name + " · " + err.message);
+      }
+    }
     await Promise.all([refreshFiles(), refreshRawBoard()]);
+    const summary = `원문 ${files.length - errors.length}/${files.length}개 업로드 완료`;
+    showToast(errors.length ? `${summary} · 실패 ${errors.length}개 · ${errors[0]}` : summary, errors.length ? "error" : "info");
   } catch (err) {
-    showToast(err.message, "error");
+    reportError(err);
   } finally {
     button.disabled = false;
   }
 }
 
-async function promoteActiveConversation() {
-  if (!state.activeConversationId || state.mode !== "wiki") return;
-  const btn = $("promote-chat-btn");
-  btn.disabled = true;
+function buildFromChatSource(path, card) {
+  return runIngest({ sourcePaths: [path], autonomous: true, incremental: true, requireReview: false }, card);
+}
+
+async function promoteActiveConversation(buildWiki = false) {
+  const id = state.activeConversationId;
+  if (!id || state.mode !== "wiki" || promotingChat || state.ingestGraph || state.activeAbort) return;
+  const position = $("chat-messages").querySelectorAll(".msg-user, .msg-assistant").length;
+  promotingChat = true;
+  updatePromoteButtonVisibility();
+  updateSelection(false);
   try {
-    const res = await apiPost(
-      `/api/v2/conversations/${encodeURIComponent(state.activeConversationId)}/promote`,
-      {}
-    );
-    if (res.ok && res.body.path) {
-      await Promise.all([refreshFiles(), refreshRawBoard()]);
-      openDocument(res.body.path);
-      showToast("원문 저장 완료 · " + res.body.path);
+    const res = await apiPost(`/api/v2/conversations/${encodeURIComponent(id)}/promote`, {});
+    const path = res.body.path;
+    if (!res.ok || !path) throw new Error(res.body.error || `원문 저장 실패 (${res.status})`);
+    if (id === state.activeConversationId) switchTab("chat");
+    const card = createMiniCard(path, id, position);
+    if (buildWiki) {
+      await buildFromChatSource(path, card);
     } else {
-      showToast(res.body.error || `원문 저장 실패 (${res.status})`, "error");
+      const build = actionButton("저장한 원문으로 위키 만들기", () => {
+        if (promotingChat || state.ingestGraph) {
+          showToast("진행 중인 작업이 끝난 뒤 실행하세요.");
+          return;
+        }
+        build.remove();
+        buildFromChatSource(path, card);
+      });
+      card.links.append(build);
+      showToast("원문 저장 완료 · " + path);
+      await Promise.all([refreshFiles(), refreshRawBoard()]);
     }
   } finally {
-    btn.disabled = false;
+    promotingChat = false;
+    updatePromoteButtonVisibility();
+    updateSelection(false);
   }
 }
 
@@ -1945,6 +2181,7 @@ $("refresh-files-btn").addEventListener("click", () => refreshFiles().catch(repo
 $("refresh-runs-btn").addEventListener("click", () => refreshRuns().catch(reportError));
 
 function newConversation() {
+  destroyMiniLooms();
   ++chatRequest;
   state.activeAbort?.abort();
   state.isStreaming = false;
@@ -2084,6 +2321,18 @@ $("stop-chat-btn").addEventListener("click", () => {
   }
 });
 
+$("select-all-raw-btn").addEventListener("click", () => selectSources(state.rawBoard.sources, true));
+$("select-pending-raw-btn").addEventListener("click", () => {
+  state.selectedRaw.clear();
+  selectSources(state.rawBoard.sources.filter(src => src.status !== "certified"), true);
+});
+$("clear-raw-selection-btn").addEventListener("click", () => {
+  state.selectedRaw.clear();
+  updateSelection();
+});
+for (const id of ["autonomous-ingest-checkbox", "incremental-ingest-checkbox"]) {
+  $(id).addEventListener("change", () => updateSelection());
+}
 $("start-ingest-btn").addEventListener("click", startIngest);
 $("approve-ingest-btn").addEventListener("click", () => resumeIngest("approve").catch(reportError));
 $("reject-ingest-btn").addEventListener("click", () => resumeIngest("reject").catch(reportError));
@@ -2098,6 +2347,7 @@ $("graph-focus-toggle").addEventListener("click", () => {
 });
 $("refresh-graph-btn").addEventListener("click", () => refreshGraph().catch(reportError));
 $("refresh-board-btn").addEventListener("click", () => refreshRawBoard().catch(reportError));
+$("chat-build-wiki-btn").addEventListener("click", () => promoteActiveConversation(true).catch(reportError));
 $("promote-chat-btn").addEventListener("click", () => promoteActiveConversation().catch(reportError));
 $("copy-diag-btn").addEventListener("click", copyDiagnostics);
 
