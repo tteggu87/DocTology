@@ -13,6 +13,7 @@ import uuid
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
@@ -43,6 +44,18 @@ _SLUG_RE = re.compile(r"[^a-zA-Z0-9가-힣_-]+")
 def _slugify(text: str) -> str:
     cleaned = _SLUG_RE.sub("-", text.strip().lower()).strip("-")
     return cleaned[:64] or "untitled"
+
+
+def unit_drafted_event(run_id: str, mapping: dict[str, Any], heading: str) -> GraphEvent:
+    raw_path = mapping["sourcePath"]
+    return GraphEvent("unit_drafted", {
+        **mapping,
+        "runId": run_id,
+        "rawPath": raw_path,
+        "title": heading if heading and heading != "(root)" else Path(raw_path).stem,
+        "action": "omit" if mapping["status"] == "omitted" else "project",
+        "status": "drafted",
+    })
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -672,33 +685,6 @@ class WikiIngestGraph:
             self._emit(GraphEvent("error", {"runId": run_id, "errors": errors}))
             return {"status": "failed", "gate_errors": errors}
 
-        if not normalized_sources and skipped_sources:
-            warnings = list(lg.get("warnings") or [])
-            warnings.append(f"incremental_noop: skipped {len(skipped_sources)} unchanged certified source(s)")
-            update = {
-                "source_paths": [],
-                "source_hashes": {},
-                "skipped_sources": skipped_sources,
-                "warnings": warnings,
-                "status": "certified",
-                "current_node": "preflight_and_plan",
-            }
-            self._checkpoint_store(self._to_ingest_state({**lg, **update}))
-            self._emit(
-                GraphEvent(
-                    "certified",
-                    {
-                        "runId": run_id,
-                        "corpusFingerprint": "",
-                        "writtenTargets": [],
-                        "metaUpdates": [],
-                        "skippedSources": skipped_sources,
-                        "receipts": [],
-                    },
-                )
-            )
-            return update
-
         update = {
             "source_paths": normalized_sources,
             "source_hashes": source_hashes,
@@ -706,6 +692,10 @@ class WikiIngestGraph:
             "status": "running",
             "current_node": "plan_units",
         }
+        if not normalized_sources and skipped_sources:
+            warnings = list(lg.get("warnings") or [])
+            warnings.append(f"incremental_noop: skipped {len(skipped_sources)} unchanged certified source(s)")
+            update.update(warnings=warnings, status="certified", current_node="preflight_and_plan")
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
         self._emit(
             GraphEvent(
@@ -715,9 +705,20 @@ class WikiIngestGraph:
                     "runId": run_id,
                     "sourceCount": len(normalized_sources),
                     "skippedCount": len(skipped_sources),
+                    "sourcePaths": list(normalized_sources),
+                    "skippedSources": list(skipped_sources),
                 },
             )
         )
+        if update["status"] == "certified":
+            self._emit(GraphEvent("certified", {
+                "runId": run_id,
+                "corpusFingerprint": "",
+                "writtenTargets": [],
+                "metaUpdates": [],
+                "skippedSources": skipped_sources,
+                "receipts": [],
+            }))
         return update
 
     @staticmethod
@@ -738,8 +739,15 @@ class WikiIngestGraph:
                 planned.extend(u.to_dict() for u in units)
         update = {"planned_units": planned, "current_node": "fan_out_drafts"}
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
+        counts = dict.fromkeys(lg.get("source_paths") or [], 0)
+        for unit in planned:
+            source = unit["sourcePath"]
+            counts[source] = counts.get(source, 0) + 1
         self._emit(
-            GraphEvent("node_end", {"node": "plan_units", "runId": run_id, "unitCount": len(planned)})
+            GraphEvent("node_end", {
+                "node": "plan_units", "runId": run_id,
+                "unitCount": len(planned), "unitCountsBySource": counts,
+            })
         )
         return update
 
@@ -768,7 +776,9 @@ class WikiIngestGraph:
         unit = SourceUnit.from_dict(payload["unit"])
         try:
             mapping, _ = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort"))
-            return {"draft_results": [mapping.to_dict()], "draft_errors": []}
+            result = mapping.to_dict()
+            self._emit(unit_drafted_event(run_id, result, unit.heading_path))
+            return {"draft_results": [result], "draft_errors": []}
         except Exception as exc:
             return {"draft_results": [], "draft_errors": [f"draft_worker_failed: {exc}"]}
 
@@ -856,6 +866,8 @@ class WikiIngestGraph:
                     "runId": run_id,
                     "targetCount": len(draft_manifest),
                     "conflictCount": len(conflicts),
+                    "conflicts": list(conflicts),
+                    "mergedTargets": list(draft_manifest),
                 },
             )
         )
@@ -893,14 +905,16 @@ class WikiIngestGraph:
                 },
             )
             req_dict = req.to_dict()
-            paused_st = self._to_ingest_state(
-                {**lg, "status": "interrupted", "interrupt_payload": req_dict, "current_node": "review_gate"}
-            )
-            self._checkpoint_store(paused_st)
-            self._emit(GraphEvent("interrupt", {"runId": run_id, "interrupt": req_dict}))
-
-            # Native LangGraph interrupt(): pauses execution & persists in StudioSqliteSaver
-            resumed = interrupt(req_dict)
+            try:
+                resumed = interrupt(req_dict)
+            except GraphInterrupt:
+                # LangGraph re-enters this node on approval. Publish only an actual pause.
+                paused_st = self._to_ingest_state(
+                    {**lg, "status": "interrupted", "interrupt_payload": req_dict, "current_node": "review_gate"}
+                )
+                self._checkpoint_store(paused_st)
+                self._emit(GraphEvent("interrupt", {"runId": run_id, "interrupt": req_dict}))
+                raise
             if isinstance(resumed, dict):
                 decision = resumed.get("decision")
                 feedback = str(resumed.get("feedback") or feedback)
@@ -1049,7 +1063,8 @@ class WikiIngestGraph:
                             self._emit(
                                 GraphEvent(
                                     "quarantined",
-                                    {"runId": state.run_id, "targets": state.quarantined_targets},
+                                    {"runId": state.run_id, "targets": state.quarantined_targets,
+                                     "quarantinedTargets": state.quarantined_targets},
                                 )
                             )
                             continue

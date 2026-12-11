@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import datetime as dt
 import difflib
 import hashlib
-from itertools import count, islice
+from itertools import chain, count, islice
 import json
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ import re
 import secrets
 import stat
 import threading
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
@@ -25,7 +25,7 @@ from studio.core.retrieval import UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.core.store import StudioStore
 from studio.graphs.chat_graph import WikiChatGraph
-from studio.graphs.ingest_graph import WikiIngestGraph
+from studio.graphs.ingest_graph import WikiIngestGraph, unit_drafted_event
 from studio.graphs.lint_graph import WikiLintGraph
 from studio.graphs.registry import GraphRegistry
 from studio.graphs.state import GraphEvent, IngestState
@@ -447,15 +447,6 @@ def _list_workspace_files(workspace_root: Path, *, mode: str, limit: int = 500) 
     return files
 
 
-class _StreamingIngestGraph(WikiIngestGraph):
-    def _node_draft_unit(self, payload: dict[str, Any]) -> dict[str, Any]:
-        update = super()._node_draft_unit(payload)
-        for mapping in update["draft_results"]:
-            if mapping["status"] == "projected":
-                self._emit(GraphEvent("unit_drafted", {"runId": payload["run_id"], **mapping}))
-        return update
-
-
 class StudioServerApp:
     """In-process application container for Studio v2 HTTP/SSE endpoints."""
 
@@ -542,9 +533,9 @@ class StudioServerApp:
         return {"ok": True, "baseUrl": candidate.public_config()["baseUrl"], "models": models}
 
     def create_ingest_graph(self, *, stream_units: bool = False) -> WikiIngestGraph:
-        graph_type = _StreamingIngestGraph if stream_units else WikiIngestGraph
-        return graph_type(self.workspace_root, self.llm, self.store, mode=self.mode, skills=self.skills,
-                          checkpointer=self.checkpointer)
+        # stream_units is retained for callers of the earlier HTTP-specific graph factory.
+        return WikiIngestGraph(self.workspace_root, self.llm, self.store, mode=self.mode,
+                               skills=self.skills, checkpointer=self.checkpointer)
 
     def conversation_lock(self, conversation_id: str) -> threading.Lock:
         with self._conv_locks_guard:
@@ -763,48 +754,36 @@ def _make_handler(app: StudioServerApp):
                 isinstance(item, str) and item.strip() for item in raw_sources
             ):
                 return self._send_json({"error": "sourcePaths must be a non-empty list of strings"}, code=400)
-            require_review = bool(body.get("requireReview", False))
-            autonomous = bool(body.get("autonomous", False))
-            incremental = bool(body.get("incremental", False))
-            model = str(body.get("model") or "")
-            effort = _requested_reasoning_effort(body)
+            options = dict(
+                require_review=bool(body.get("requireReview", False)),
+                autonomous=bool(body.get("autonomous", False)),
+                incremental=bool(body.get("incremental", False)),
+                model=str(body.get("model") or ""),
+                reasoning_effort=_requested_reasoning_effort(body),
+            )
             if stream:
                 try:
                     for path in raw_sources:
                         validate_source_path(app.workspace_root, path)
                 except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
-                return self._stream_ingest(
-                    app.create_ingest_graph(stream_units=True),
-                    raw_sources,
-                    require_review,
-                    model,
-                    effort,
-                    autonomous=autonomous,
-                    incremental=incremental,
-                )
+                rid = f"ing_{uuid.uuid4().hex[:12]}"
+                state = IngestState(run_id=rid, workspace_root=str(app.workspace_root), mode=app.mode,
+                                    source_paths=raw_sources, **options)
+                graph = app.create_ingest_graph()
+                events = graph.start_stream(raw_sources, run_id=rid, **options)
+                return self._stream_ingest(events, state, fill_missing_drafts=True)
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
-            state = graph.start(
-                raw_sources,
-                require_review=require_review,
-                autonomous=autonomous,
-                incremental=incremental,
-                model=model,
-                reasoning_effort=effort,
-            )
+            state = graph.start(raw_sources, **options)
             code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 
         def _stream_ingest(
             self,
-            graph: WikiIngestGraph,
-            paths: list[str],
-            review: bool,
-            model: str,
-            effort: str | None,
+            events: Iterable[tuple[GraphEvent, IngestState]],
+            state: IngestState,
             *,
-            autonomous: bool = False,
-            incremental: bool = False,
+            fill_missing_drafts: bool = False,
         ) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -813,35 +792,30 @@ def _make_handler(app: StudioServerApp):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.close_connection = True
-            rid = f"ing_{uuid.uuid4().hex[:12]}"
-            state = IngestState(
-                run_id=rid,
-                workspace_root=str(app.workspace_root),
-                mode=app.mode,
-                source_paths=paths,
-                require_review=review,
-                autonomous=autonomous,
-                incremental=incremental,
-                model=model,
-                reasoning_effort=effort,
-            )
+            rid = state.run_id
+            emitted_unit_ids: set[str] = set()
             connected = True
             try:
-                for event, state in graph.start_stream(
-                    paths,
-                    run_id=rid,
-                    require_review=review,
-                    autonomous=autonomous,
-                    incremental=incremental,
-                    model=model,
-                    reasoning_effort=effort,
-                ):
+                for event, state in events:
                     if connected:
+                        if event.event_type == "unit_drafted":
+                            emitted_unit_ids.add(event.data["unitId"])
                         name = "interrupted" if event.event_type == "interrupt" else event.event_type
                         connected = self._send_sse_event(name, event.data)
                 saved = app.store.get_graph_run(rid)
                 if saved:
                     state = IngestState.from_record(saved["state"])
+                if fill_missing_drafts and connected:
+                    headings = {unit["unitId"]: unit.get("headingPath", "") for unit in state.planned_units}
+                    for mapping in state.unit_mappings:
+                        uid = mapping["unitId"]
+                        if uid in emitted_unit_ids:
+                            continue
+                        draft = unit_drafted_event(rid, mapping, headings.get(uid, ""))
+                        connected = self._send_sse_event(draft.event_type, draft.data)
+                        if not connected:
+                            break
+                        emitted_unit_ids.add(uid)
             except Exception:
                 state.status = "failed"
                 state.gate_errors = ["Ingest execution failed"]
@@ -852,7 +826,7 @@ def _make_handler(app: StudioServerApp):
             if connected:
                 self._send_sse_event("done", state.to_record())
 
-        def _handle_ingest_resume(self, body: dict[str, Any]) -> None:
+        def _handle_ingest_resume(self, body: dict[str, Any], *, stream: bool = False) -> None:
             if app.mode != "wiki":
                 return self._send_json({"error": "Ingest is disabled in read-only/project mode"}, code=403)
             run_id = str(body.get("runId") or "").strip()
@@ -862,14 +836,22 @@ def _make_handler(app: StudioServerApp):
             feedback = str(body.get("feedback") or "")
             model = body.get("model")
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
+            options = dict(
+                decision=str(decision) if decision is not None else None,
+                feedback=feedback,
+                model=str(model) if model is not None else None,
+                reasoning_effort=_requested_reasoning_effort(body),
+            )
             try:
-                state = graph.resume(
-                    run_id,
-                    decision=str(decision) if decision is not None else None,
-                    feedback=feedback,
-                    model=str(model) if model is not None else None,
-                    reasoning_effort=_requested_reasoning_effort(body),
-                )
+                if stream:
+                    events = graph.resume_stream(run_id, **options)
+                    # Run generator validation before committing the SSE response headers.
+                    first = next(events, None)
+                    if first is not None:
+                        return self._stream_ingest(chain((first,), events), first[1])
+                    state = IngestState.from_record(app.store.get_graph_run(run_id)["state"])
+                    return self._stream_ingest((), state)
+                state = graph.resume(run_id, **options)
             except KeyError as exc:
                 return self._send_json({"error": str(exc)}, code=404)
             except ValueError as exc:
@@ -954,11 +936,11 @@ def _make_handler(app: StudioServerApp):
                 if body is None:
                     return
                 return self._handle_ingest_start(body, stream=route.endswith("/stream"))
-            if route == "/api/v2/ingest/resume":
+            if route in {"/api/v2/ingest/resume", "/api/v2/ingest/resume/stream"}:
                 body = self._read_json_body()
                 if body is None:
                     return
-                return self._handle_ingest_resume(body)
+                return self._handle_ingest_resume(body, stream=route.endswith("/stream"))
             if route != "/api/v2/chat/stream":
                 return self._send_json({"error": "Not found"}, code=404)
             body = self._read_json_body()
