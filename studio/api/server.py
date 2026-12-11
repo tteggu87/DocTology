@@ -30,6 +30,9 @@ from studio.core.extractors import (
 )
 from studio.core.gates import file_digest, validate_source_path
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
+from studio.core.onnx_config import (
+    clear_onnx_config, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
+)
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.core.store import StudioStore
@@ -1016,6 +1019,11 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"graphs": app.registry.list_specs(mode=app.mode)})
             if route == "/api/v2/retrieval/status":
                 return self._send_json(app.retrieval.get_retrieval_status())
+            if route == "/api/v2/onnx/config":
+                try:
+                    return self._send_json(load_onnx_config_state(app.workspace_root))
+                except (OSError, ValueError) as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
             if route == "/api/v2/graph":
                 return self._send_json(app.retrieval.build_knowledge_graph())
             if route == "/api/v2/files":
@@ -1258,6 +1266,29 @@ def _make_handler(app: StudioServerApp):
             if not self._trusted_post():
                 return self._send_json({"error": "Forbidden"}, code=403)
             route = urlparse(self.path).path
+            if route in {"/api/v2/onnx/config", "/api/v2/onnx/reindex", "/api/v2/onnx/scan-folder"}:
+                if app.mode != "wiki":
+                    self.close_connection = True
+                    return self._send_json({"error": "ONNX settings require wiki mode"}, code=403)
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    if route.endswith("/scan-folder"):
+                        return self._send_json(scan_onnx_folder(body.get("folderPath", "")))
+                    if body.get("expectedRoot") is None:
+                        return self._send_json({"error": "expectedRoot is required"}, code=400)
+                    if route.endswith("/reindex"):
+                        return self._send_json(rebuild_onnx_vectors(app.workspace_root))
+                    if body.get("clear") is True:
+                        return self._send_json(clear_onnx_config(app.workspace_root))
+                    return self._send_json(save_onnx_config(app.workspace_root, body))
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                except RuntimeError as exc:
+                    return self._send_json({"error": str(exc)}, code=409)
+                except OSError as exc:
+                    return self._send_json({"error": str(exc)}, code=500)
             if route in {"/api/v2/llm/config", "/api/v2/llm/models"}:
                 body = self._read_json_body(allow_empty=route.endswith("/models"))
                 if body is None:

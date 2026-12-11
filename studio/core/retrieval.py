@@ -180,71 +180,33 @@ class WikiBootstrapBinding:
     def probe_onnx_status(cls, workspace_root: Path) -> dict[str, Any]:
         """Non-throwing read-only probe of ONNX packages, model config, files, and vector cohort."""
         packages = cls._probe_packages()
+        status = {
+            "available": False, "state": "unconfigured", "packages": packages,
+            "modelConfigured": False, "modelPresent": False,
+            "vectorsRows": 0, "vectors": 0, "model": None,
+            "modelPath": "", "tokenizerPath": "", "reason": "onnx_not_configured",
+        }
         mod = cls._load_module(workspace_root)
         if mod is None:
-            return {
-                "available": False,
-                "state": "unavailable",
-                "packages": packages,
-                "modelConfigured": False,
-                "modelPresent": False,
-                "vectorsRows": 0,
-                "vectors": 0,
-                "model": None,
-                "reason": "skill_binding_missing",
-            }
+            return {**status, "state": "unavailable", "reason": "skill_binding_missing"}
         try:
             config = mod.resolve_onnx_config(workspace_root, argparse.Namespace())
         except Exception as exc:
-            return {
-                "available": False,
-                "state": "unconfigured",
-                "packages": packages,
-                "modelConfigured": False,
-                "modelPresent": False,
-                "vectorsRows": 0,
-                "vectors": 0,
-                "model": None,
-                "reason": str(exc),
-            }
-        model_path = getattr(config, "onnx_model", None)
-        tokenizer_path = getattr(config, "onnx_tokenizer", None)
-        model_name = Path(str(model_path)).name if model_path else None
-        model_configured = bool(model_path and tokenizer_path)
-        model_present = False
-        if model_configured:
-            try:
-                mp = Path(str(model_path))
-                tp = Path(str(tokenizer_path))
-                model_present = mp.is_file() and tp.is_file()
-            except OSError:
-                model_present = False
-        if not model_configured:
-            return {
-                "available": False,
-                "state": "unconfigured",
-                "packages": packages,
-                "modelConfigured": False,
-                "modelPresent": False,
-                "vectorsRows": 0,
-                "vectors": 0,
-                "model": model_name,
-                "reason": "onnx_not_configured",
-            }
+            return {**status, "reason": str(exc)}
+        model_path = getattr(config, "model_path", None) or getattr(config, "onnx_model", None)
+        tokenizer_path = getattr(config, "tokenizer_path", None) or getattr(config, "onnx_tokenizer", None)
+        status.update(model=Path(model_path).name if model_path else None,
+                      modelPath=str(model_path) if model_path else "",
+                      tokenizerPath=str(tokenizer_path) if tokenizer_path else "")
+        if not (model_path and tokenizer_path):
+            return status
+        status["modelConfigured"] = True
         try:
+            model_present = Path(model_path).is_file() and Path(tokenizer_path).is_file()
+            status["modelPresent"] = model_present
             info = mod.lightweight_health(workspace_root)
         except Exception as exc:
-            return {
-                "available": False,
-                "state": "missing",
-                "packages": packages,
-                "modelConfigured": True,
-                "modelPresent": model_present,
-                "vectorsRows": 0,
-                "vectors": 0,
-                "model": model_name,
-                "reason": str(exc),
-            }
+            return {**status, "state": "missing", "reason": str(exc)}
         index_state = str(info.get("state") or "stale")
         semantic_lane = str(info.get("semantic_lane") or "unavailable")
         vectors = int(info.get("semantic_vectors") or 0)
@@ -256,14 +218,11 @@ class WikiBootstrapBinding:
             and vectors > 0
         )
         return {
+            **status,
             "available": ready,
             "state": "ready" if ready else ("stale" if index_state != "ready" else semantic_lane),
-            "packages": packages,
-            "modelConfigured": True,
-            "modelPresent": model_present,
             "vectorsRows": vectors,
             "vectors": vectors,
-            "model": model_name,
             "reason": None if ready else f"packages={packages['allReady']},modelPresent={model_present},index={index_state},semantic={semantic_lane}",
         }
 
@@ -280,7 +239,9 @@ class WikiBootstrapBinding:
             return [], None
         try:
             config = mod.resolve_onnx_config(workspace_root, argparse.Namespace())
-            if not getattr(config, "onnx_model", None) or not getattr(config, "onnx_tokenizer", None):
+            model_path = getattr(config, "model_path", None) or getattr(config, "onnx_model", None)
+            tokenizer_path = getattr(config, "tokenizer_path", None) or getattr(config, "onnx_tokenizer", None)
+            if not (model_path and tokenizer_path):
                 return [], None
             with closing(mod.open_current_index(workspace_root)) as conn:
                 args = argparse.Namespace(query=query, limit=max(limit * 2, 12))
