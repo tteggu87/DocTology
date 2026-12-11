@@ -1699,6 +1699,10 @@ async function runIngest(options, card = null) {
       ingestLoom.reset(options);
       pipelineDeck.beginRun(options);
       card?.loom?.reset(options);
+      if (!card) {
+        const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        document.querySelector("#view-ingest .ingest-layout")?.scrollTo?.({ top: 0, behavior: reduced ? "auto" : "smooth" });
+      }
     }
     setProgress(resume ? "검토 결과 반영 중…" : "원문 확인 중…");
     strip.classList.remove("hidden");
