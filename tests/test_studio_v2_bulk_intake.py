@@ -101,7 +101,7 @@ class TestBulkIntake(unittest.TestCase):
         item = {"name": "same.yml", "content": "x: 1"}
         for files in (None, [], [item] * 201, [item, 42]):
             self.assertEqual(self.post(route, {"files": files})[0], 400)
-        self.assertEqual(self.post(route, {}, **{"Content-Length": "12000001"})[0], 400)
+        self.assertEqual(self.post(route, {}, **{"Content-Length": "40000001"})[0], 400)
         self.assertFalse((self.root / "raw").exists())
         with ThreadPoolExecutor(max_workers=5) as pool:
             results = list(pool.map(lambda _: self.post(route, {"files": [item]}), range(5)))
@@ -115,7 +115,7 @@ class TestBulkIntake(unittest.TestCase):
         keep = {"top.md": b"# Top\r\n", "sub/deeper/data.YAML": b"\xef\xbb\xbfk: v\r\n"}
         for name, data in keep.items():
             self.source(name, data)
-        for name in (".hidden.md", ".dot/secret.md", "sub/node_modules/a.md", "state/s.md", "no.pdf", "huge.txt"):
+        for name in (".hidden.md", ".dot/secret.md", "sub/node_modules/a.md", "state/s.md", "no.exe", "huge.txt"):
             self.source(name, b"x" * 2_000_001 if name == "huge.txt" else b"private")
         (self.folder / "link.md").symlink_to(self.folder / "top.md")
         (self.folder / "linkdir").symlink_to(self.folder / "sub", target_is_directory=True)

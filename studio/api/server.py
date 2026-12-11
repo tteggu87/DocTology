@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import datetime as dt
 import difflib
 import hashlib
@@ -16,12 +17,17 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Iterable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 import uuid
 
 from studio.core.checkpoint import create_checkpointer
+from studio.core.extractors import (
+    ALL_INTAKE_EXTS, CONVERTIBLE_SOURCE_EXTS, MAX_BINARY_FILE_BYTES, TEXT_SOURCE_EXTS,
+    companion_extracted_relpath, extract_to_markdown, parse_original_source_meta,
+)
 from studio.core.gates import file_digest, validate_source_path
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.retrieval import UnifiedRetrieval
@@ -46,12 +52,14 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/loom.js": ("loom.js", "application/javascript; charset=utf-8"),
 }
 _IGNORED_DIRS = frozenset({".git", "state", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})
-_ALLOWED_EXTS = frozenset({".md", ".markdown", ".txt", ".json", ".yaml", ".yml"})
+_ALLOWED_EXTS = TEXT_SOURCE_EXTS
+_MAX_RAW_BYTES = 30_000_000
+_INTAKE_LOCKS = tuple(threading.Lock() for _ in range(32))
 _MAX_FILE_BYTES = 2_000_000
 _PICKER_UNAVAILABLE = "이 환경에서는 기본 폴더 선택 창을 사용할 수 없습니다. 경로를 직접 입력해 주세요."
 _STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
-    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    "connect-src 'self'; frame-src 'self'; object-src 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9가-힣_-]+")
 _RESERVED_FILENAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
@@ -236,48 +244,106 @@ def _bool_option(body: dict[str, Any], key: str, *, default: bool) -> bool:
     return value
 
 
-def _read_intake_file(path: Path, parent: int | None) -> bytes:
+def _intake_limit(path: Path) -> int:
+    return MAX_BINARY_FILE_BYTES if path.suffix.lower() in CONVERTIBLE_SOURCE_EXTS else _MAX_FILE_BYTES
+
+
+def _read_intake_file(path: Path, parent: int | None, limit: int) -> bytes:
     """Bound the actual read and verify the opened file before copying bytes."""
     before = os.stat(path, dir_fd=parent, follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode) or before.st_size > _MAX_FILE_BYTES:
-        raise ValueError("Expected a regular file of at most 2,000,000 bytes")
+    if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        raise ValueError(f"Expected a regular file of at most {limit:,} bytes")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, dir_fd=parent), "rb") as handle:
         opened = os.fstat(handle.fileno())
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
             raise ValueError("File changed during intake")
-        data = handle.read(_MAX_FILE_BYTES + 1)
-    if len(data) > _MAX_FILE_BYTES:
-        raise ValueError("File exceeds 2,000,000 bytes")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"File exceeds {limit:,} bytes")
     return data
 
 
+@contextmanager
+def _staged_bytes(base: Path, parent: int | None, data: bytes):
+    temp = base / f".{uuid.uuid4().hex}.tmp"
+    fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        yield temp
+    finally:
+        os.unlink(temp, dir_fd=parent)
+
+
 def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) -> dict[str, Any]:
-    digest = "sha256:" + hashlib.sha256(data).hexdigest()
-    with _open_directory(root, relative.parent, create=True) as parent:
+    digest = hashlib.sha256(data).hexdigest()
+    convertible = relative.suffix.lower() in CONVERTIBLE_SOURCE_EXTS
+    # Preserve pair identity across concurrent uploads, including a text file named *.extracted.md.
+    lock = _INTAKE_LOCKS[hash(root / relative.parent) % len(_INTAKE_LOCKS)]
+    with lock, _open_directory(root, relative.parent, create=True) as parent:
         base = root / relative.parent if parent is None else Path()
-        temp = base / f".{uuid.uuid4().hex}.tmp"
-        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            for number in count(1):
-                candidate = relative.name if number == 1 else f"{relative.stem}-{number}{relative.suffix}"
-                result = {"path": relative.with_name(candidate).as_posix(), "size": len(data), "sha256": digest}
-                try:
-                    os.link(temp, base / candidate, src_dir_fd=parent, dst_dir_fd=parent)
-                except FileExistsError:
-                    if dedupe:
-                        try:
-                            existing = _read_intake_file(base / candidate, parent)
-                        except (FileNotFoundError, ValueError):
-                            continue
-                        if existing == data:
-                            return {**result, "skipped": True}
+        for number in count(1):
+            name = relative.name if number == 1 else f"{relative.stem}-{number}{relative.suffix}"
+            rel = relative.with_name(name).as_posix()
+            dest = base / name
+            result = {"path": rel, "size": len(data), "sha256": "sha256:" + digest}
+            try:
+                os.stat(dest, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                existing = False
+            else:
+                if not dedupe:
                     continue
+                try:
+                    if _read_intake_file(dest, parent, _intake_limit(relative)) != data:
+                        continue
+                except (FileNotFoundError, ValueError):
+                    continue
+                existing = True
+            if not convertible:
+                if existing:
+                    return {**result, "skipped": True}
+                with _staged_bytes(base, parent, data) as temp:
+                    try:
+                        os.link(temp, dest, src_dir_fd=parent, dst_dir_fd=parent)
+                    except FileExistsError:
+                        continue
                 return result
-        finally:
-            os.unlink(temp, dir_fd=parent)
+
+            companion = base / companion_extracted_relpath(name)
+            result.update(path=companion_extracted_relpath(rel), originalPath=rel, sourceFormat=relative.suffix[1:].lower())
+            try:
+                previous = _read_intake_file(companion, parent, _MAX_FILE_BYTES)
+            except FileNotFoundError:
+                pass
+            except ValueError:
+                continue  # An unrelated entry occupies the companion's name.
+            else:
+                meta = parse_original_source_meta(previous[:24000].decode("utf-8", errors="replace"))
+                if existing and meta and meta["original_source"] == rel and meta.get("original_sha256") == digest:
+                    return {**result, "skipped": True, "sha256": "sha256:" + hashlib.sha256(previous).hexdigest(),
+                            "pageCount": meta.get("page_count", meta.get("slide_count"))}
+                continue
+
+            # Extract from the exact submitted snapshot, never reopen a swappable workspace path in a converter.
+            with tempfile.TemporaryDirectory() as staging:
+                snapshot = Path(staging) / name
+                snapshot.write_bytes(data)
+                extraction = extract_to_markdown(snapshot, rel)
+            markdown = extraction["markdown"].encode("utf-8")
+            with _staged_bytes(base, parent, markdown) as staged_markdown:
+                if not existing:
+                    with _staged_bytes(base, parent, data) as temp:
+                        os.link(temp, dest, src_dir_fd=parent, dst_dir_fd=parent)
+                try:
+                    os.link(staged_markdown, companion, src_dir_fd=parent, dst_dir_fd=parent)
+                except OSError:
+                    if not existing:
+                        os.unlink(dest, dir_fd=parent)
+                    raise
+            return {**result, "sha256": "sha256:" + hashlib.sha256(markdown).hexdigest(),
+                    "pageCount": extraction["pageCount"]}
 
 
 def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, Any]:
@@ -285,7 +351,8 @@ def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, An
     if not isinstance(name, str) or ("relativePath" not in body and re.search(r"[\x00-\x1f\x7f]", name.strip())):
         raise ValueError("Invalid filename")
     name = _intake_segment(name)
-    if Path(name).suffix.lower() not in _ALLOWED_EXTS:
+    ext = Path(name).suffix.lower()
+    if ext not in ALL_INTAKE_EXTS:
         raise ValueError("Unsupported extension")
     path = body.get("relativePath", name)
     if not isinstance(path, str):
@@ -296,18 +363,30 @@ def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, An
     relative = Path(*(_intake_segment(part) for part in parts))
     if relative.name != name:
         raise ValueError("relativePath must end with the supplied filename")
-    content = body.get("content")
-    if not isinstance(content, str):
-        raise ValueError("File content must be a string")
-    data = content.encode("utf-8")
-    if len(data) > _MAX_FILE_BYTES:
-        raise ValueError("File exceeds 2,000,000 bytes")
+    limit = _intake_limit(relative)
+    if "contentBase64" in body:
+        encoded = body["contentBase64"]
+        if not isinstance(encoded, str) or len(encoded) > 4 * ((limit + 2) // 3):
+            raise ValueError("Invalid or oversized base64 content")
+        data = base64.b64decode(encoded, validate=True)
+        if ext in TEXT_SOURCE_EXTS:
+            data.decode("utf-8")
+    else:
+        content = body.get("content")
+        if not isinstance(content, str) or ext not in TEXT_SOURCE_EXTS | {".csv", ".html", ".htm", ".rtf"}:
+            raise ValueError("Provide contentBase64 for binary documents or content for text")
+        data = content.encode("utf-8")
+    if len(data) > limit:
+        raise ValueError(f"File exceeds {limit:,} bytes")
     return _store_intake_file(root, Path("raw/inbox") / relative, data, dedupe)
 
 
 def _record_intake(report: dict, category: str, entry: dict) -> None:
     if entry.get("skipped"):
-        report["skipped"].append({"path": entry["path"], "sha256": entry["sha256"], "reason": "duplicate_hash"})
+        skipped = {"path": entry["path"], "sha256": entry["sha256"], "reason": "duplicate_hash"}
+        if "originalPath" in entry:
+            skipped.update({key: entry[key] for key in ("originalPath", "sourceFormat", "pageCount", "size")})
+        report["skipped"].append(skipped)
     else:
         report[category].append(entry)
 
@@ -385,12 +464,12 @@ def _import_folder(root: Path, body: dict) -> dict:
                          and not _linked_directory(current / d))
         for name in sorted(files):
             path = current / name
-            if name.startswith(".") or path.suffix.lower() not in _ALLOWED_EXTS:
+            if name.startswith(".") or path.suffix.lower() not in ALL_INTAKE_EXTS:
                 continue
             relative = path.relative_to(source)
             try:
                 info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FILE_BYTES:
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _intake_limit(path):
                     continue
                 if matched == limit:
                     truncated = True
@@ -398,7 +477,7 @@ def _import_folder(root: Path, body: dict) -> dict:
                 matched += 1
                 target = import_root.joinpath(*(_intake_segment(p) for p in relative.parts))
                 with _open_directory(source, relative.parent) as parent:
-                    data = _read_intake_file(path if parent is None else Path(name), parent)
+                    data = _read_intake_file(path if parent is None else Path(name), parent, _intake_limit(path))
                 _record_intake(report, "imported", _store_intake_file(root, target, data, dedupe))
             except (OSError, ValueError) as exc:
                 report["failed"].append({"name": relative.as_posix(), "error": str(exc)})
@@ -436,6 +515,75 @@ try {
     except (OSError, UnicodeError, subprocess.SubprocessError):
         raise NotImplementedError(_PICKER_UNAVAILABLE) from None
     return result.stdout.rstrip("\r\n")
+
+
+def _workspace_document(root: Path, path: str) -> Path:
+    rel = _relative_path(path)
+    if len(rel.parts) < 2 or rel.parts[0] not in {"raw", "wiki"}:
+        raise ValueError("Document must be under raw/ or wiki/")
+    absolute, _ = validate_source_path(root, rel.as_posix())
+    if absolute != root / rel:
+        raise ValueError("Linked document paths are forbidden")
+    return absolute
+
+
+def _original_file(root: Path, path: str, meta: dict[str, Any]) -> dict[str, Any]:
+    original = _workspace_document(root, path)
+    if not path.startswith("raw/"):
+        raise ValueError("Original source must be under raw/")
+    fmt = original.suffix.lower().lstrip(".")
+    url = "/api/v2/files/raw?" + urlencode({"path": path})
+    return {"path": path, "format": fmt, "pageCount": meta.get("page_count", meta.get("slide_count")),
+            "inlinePreview": fmt == "pdf", "viewUrl": url, "downloadUrl": url + "&download=1"}
+
+
+def _read_document(app: "StudioServerApp", path: str) -> dict[str, Any]:
+    root = app.workspace_root
+    direct = path.startswith("raw/") and Path(path).suffix.lower() in CONVERTIBLE_SOURCE_EXTS
+    original = None
+    read_path = path
+    if direct:
+        original = _original_file(root, path, {})
+        companion = companion_extracted_relpath(path)
+        if not (root / companion).exists():
+            title = Path(path).name
+            content = f"# {title}\n\n[Open original document]({original['viewUrl']})\n"
+            return {"path": path, "title": title, "sha256": hashlib.sha256(content.encode()).hexdigest(),
+                    "content": content, "totalChars": len(content), "truncated": False,
+                    "originalFile": original, "relations": _document_relations(app, path)}
+        _workspace_document(root, companion)
+        read_path = companion
+    receipt = app.retrieval.read_document(read_path, limit=24000)
+    meta = parse_original_source_meta(receipt.excerpt)
+    if meta and (not direct or meta["original_source"] == path):
+        try:
+            original = _original_file(root, meta["original_source"], meta)
+        except (OSError, ValueError):
+            pass
+    result = {"path": path if direct else receipt.path, "title": receipt.title, "sha256": receipt.sha256,
+              "totalChars": receipt.total_chars, "truncated": receipt.truncated, "content": receipt.excerpt,
+              "relations": _document_relations(app, receipt.path)}
+    if original:
+        result["originalFile"] = original
+    return result
+
+
+def _open_native_file(abs_path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(str(abs_path))
+    else:
+        command = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([command, str(abs_path)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+_RAW_MIME = {
+    ".pdf": "application/pdf", ".doc": "application/msword", ".rtf": "application/rtf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".csv": "text/csv; charset=utf-8",
+    **dict.fromkeys(TEXT_SOURCE_EXTS, "text/plain; charset=utf-8"),
+}
 
 
 def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
@@ -484,6 +632,10 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                 continue
             rel = fpath.relative_to(app.workspace_root).as_posix()
             try:
+                if not fpath.is_file():
+                    continue
+                with fpath.open("rb") as stream:
+                    meta = parse_original_source_meta(stream.read(8192).decode("utf-8", errors="replace"))
                 live_sha = file_digest(fpath)
                 size = fpath.stat().st_size
             except OSError:
@@ -505,8 +657,16 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                 ref = latest
 
             receipt = (ref or {}).get("receipt") or {}
+            original_info = {}
+            if meta:
+                try:
+                    source = _original_file(app.workspace_root, meta["original_source"], meta)
+                    original_info = {"sourceFormat": source["format"], "originalPath": source["path"]}
+                except (OSError, ValueError):
+                    pass
             items.append(
                 {
+                    **original_info,
                     "path": rel,
                     "size": size,
                     "sha256": live_sha,
@@ -788,6 +948,35 @@ def _make_handler(app: StudioServerApp):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 self.close_connection = True
 
+        def _send_raw(self, path: str, download: bool) -> None:
+            try:
+                absolute = _workspace_document(app.workspace_root, path)
+                with _open_directory(app.workspace_root, Path(path).parent) as parent:
+                    data = _read_intake_file(absolute if parent is None else Path(absolute.name), parent, _MAX_RAW_BYTES)
+            except FileNotFoundError as exc:
+                return self._send_json({"error": str(exc)}, code=404)
+            except (OSError, ValueError) as exc:
+                return self._send_json({"error": str(exc)}, code=400)
+            kind = "attachment" if download else "inline"
+            name = absolute.name
+            fallback = re.sub(r'[^A-Za-z0-9._ -]', "_", name)
+            self.send_response(200)
+            self.send_header("Content-Type", _RAW_MIME.get(absolute.suffix.lower(), "application/octet-stream"))
+            self.send_header("Content-Disposition", f"""{kind}; filename="{fallback}"; filename*=UTF-8''{quote(name)}""")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # Uploaded HTML must never run scripts or access the localhost Studio session.
+            csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+            if absolute.suffix.lower() != ".pdf":
+                csp += "; sandbox"
+            self.send_header("Content-Security-Policy", csp)
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
+
         def _send_sse_event(self, event_type: str, data: dict[str, Any]) -> bool:
             frame = f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
             try:
@@ -831,28 +1020,20 @@ def _make_handler(app: StudioServerApp):
             if route == "/api/v2/files":
                 files = _list_workspace_files(app.workspace_root, mode=app.mode)
                 return self._send_json({"files": files})
-            if route == "/api/v2/files/read":
+            if route in {"/api/v2/files/read", "/api/v2/files/raw"}:
                 qs = parse_qs(parsed_url.query)
                 rel_path = (qs.get("path") or [""])[0].strip()
                 if not rel_path:
                     return self._send_json({"error": "path query parameter is required"}, code=400)
+                if route.endswith("/raw"):
+                    return self._send_raw(rel_path, qs.get("download") == ["1"])
                 try:
-                    receipt = app.retrieval.read_document(rel_path, limit=24000)
+                    document = _read_document(app, rel_path)
                 except FileNotFoundError as exc:
                     return self._send_json({"error": str(exc)}, code=404)
-                except (ValueError, PermissionError) as exc:
+                except (ValueError, OSError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
-                return self._send_json(
-                    {
-                        "path": receipt.path,
-                        "title": receipt.title,
-                        "sha256": receipt.sha256,
-                        "totalChars": receipt.total_chars,
-                        "truncated": receipt.truncated,
-                        "content": receipt.excerpt,
-                        "relations": _document_relations(app, receipt.path),
-                    }
-                )
+                return self._send_json(document)
             if route == "/api/v2/conversations":
                 items = app.store.list_conversations(str(app.workspace_root))
                 return self._send_json({"conversations": items})
@@ -1083,6 +1264,21 @@ def _make_handler(app: StudioServerApp):
                 if not deleted:
                     return self._send_json({"error": "Conversation not found"}, code=404)
                 return self._send_json({"deleted": True, "id": conv_id})
+            if route == "/api/v2/files/open-native":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                try:
+                    path = body.get("path")
+                    absolute = _workspace_document(app.workspace_root, path)
+                    if absolute.suffix.lower() not in ALL_INTAKE_EXTS:
+                        raise ValueError("Native open requires a supported document")
+                    _open_native_file(absolute)
+                except FileNotFoundError as exc:
+                    return self._send_json({"error": str(exc)}, code=404)
+                except (ValueError, OSError) as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                return self._send_json({"opened": True, "path": path})
             if route == "/api/v2/folders/pick":
                 if self._read_json_body(allow_empty=True) is None:
                     return
@@ -1095,7 +1291,7 @@ def _make_handler(app: StudioServerApp):
                 if app.mode != "wiki":
                     self.close_connection = True
                     return self._send_json({"error": "Upload is disabled in read-only/project mode"}, code=403)
-                limit = {"/api/v2/files/upload": 2_100_000, "/api/v2/files/upload-batch": 12_000_000}.get(route, 200_000)
+                limit = {"/api/v2/files/upload": 2_100_000, "/api/v2/files/upload-batch": 40_000_000}.get(route, 200_000)
                 body = self._read_json_body(limit=limit)
                 if body is None:
                     return
