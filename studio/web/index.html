@@ -133,11 +133,23 @@
       <!-- Wiki Ingest View -->
       <div id="view-ingest" class="tab-view" role="tabpanel" aria-labelledby="tab-ingest">
         <div class="ingest-layout">
-          <section id="ingest-loom-stage" class="loom-stage" aria-labelledby="loom-title">
+          <header class="deck-header">
+            <div class="deck-heading">
+              <h2>인제스트 파이프라인</h2>
+              <div id="ingest-stream-status" class="ingest-progress hidden" role="status"></div>
+              <span id="loom-summary" role="status">원문 선택 대기</span>
+            </div>
+            <div class="deck-view-toggle" role="group" aria-label="인제스트 보기">
+              <button id="deck-mode-btn" type="button" aria-pressed="true" aria-controls="ingest-command-deck">관제 데크 <span>(DAG + 칸반)</span></button>
+              <button id="loom-mode-btn" type="button" aria-pressed="false" aria-controls="ingest-loom-stage">Loom</button>
+            </div>
+          </header>
+          <section id="ingest-command-deck" class="command-deck" aria-label="관제 데크">
+            <div id="ingest-deck-host"></div>
+          </section>
+          <section id="ingest-loom-stage" class="loom-stage" aria-labelledby="loom-title" hidden>
             <header class="loom-heading">
               <h2 id="loom-title">Living Knowledge Loom</h2>
-              <div id="ingest-stream-status" class="ingest-progress hidden" role="status" aria-live="polite"></div>
-              <span id="loom-summary" role="status">원문 선택 대기</span>
             </header>
             <div id="ingest-loom-host" class="loom-host"></div>
           </section>
@@ -145,6 +157,11 @@
             <div class="card-header">
               <h3>원문 작업 보드</h3>
               <div class="board-controls">
+                <label class="parallel-control">병렬
+                  <select id="ingest-parallelism-select" aria-label="병렬 워커 수">
+                    <option value="2">2</option><option value="4">4</option><option value="6" selected>6</option>
+                  </select>
+                </label>
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
                 <label class="checkbox-label" title="충돌 자동 병합 및 복구 불가 타깃 부분 격리로 무인 완주">
                   <input id="autonomous-ingest-checkbox" type="checkbox" checked />

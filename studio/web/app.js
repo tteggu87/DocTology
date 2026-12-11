@@ -5,6 +5,7 @@
 
 import { renderKnowledgeGraph } from "/graph.js";
 import { createKnowledgeLoom } from "/loom.js";
+import { createPipelineDeck } from "/pipeline_deck.js";
 import * as markdown from "/markdown.js";
 const { renderMarkdownDom } = markdown;
 
@@ -186,6 +187,12 @@ const BOARD_STATUS_LABELS = {
 };
 
 const ingestLoom = createKnowledgeLoom($("ingest-loom-host"), { mode: "full", onSelectPath: openDocument });
+const pipelineDeck = createPipelineDeck($("ingest-deck-host"), {
+  onSelectPath: openDocument,
+  onOpenReview: () => $("review-card")?.scrollIntoView({
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "nearest",
+  }),
+});
 let previewSelection = true;
 let promotingChat = false;
 const visibleMiniLooms = new Set();
@@ -194,6 +201,7 @@ const chatLoomCards = new Map();
 function boardOptions() {
   return {
     sourcePaths: [...state.selectedRaw],
+    parallelism: Number($("ingest-parallelism-select")?.value || 6),
     autonomous: $("autonomous-ingest-checkbox").checked,
     incremental: $("incremental-ingest-checkbox").checked,
     requireReview: $("require-review-checkbox").checked,
@@ -218,7 +226,9 @@ function updateSelection(preview = true) {
   }
   if (preview && !state.ingestGraph) {
     previewSelection = true;
-    ingestLoom.reset(boardOptions());
+    const options = boardOptions();
+    ingestLoom.reset(options);
+    pipelineDeck.setIdlePreview({ selectedSources: options.sourcePaths, parallelism: options.parallelism });
     $("loom-summary").textContent = count ? `원문 ${count}개 선택` : "원문 선택 대기";
   }
 }
@@ -1520,7 +1530,7 @@ const ingestStages = {
   preflight_and_plan: "원문 확인", plan_units: "단위 계획", draft_units: "초안 작성",
   reconcile_conflicts: "충돌 병합", review_gate: "검토 게이트", single_writer_apply: "위키 반영",
   run_loop_gates: "품질 게이트 검증", repair_node: "자율 수선", seal_and_certify: "인증 및 메타 동기화",
-  refresh_retrieval: "검색 인덱스 갱신"
+  apply_and_gate: "위키 반영·인증", refresh_retrieval: "검색 인덱스 갱신"
 };
 
 function runSummary(run) {
@@ -1540,6 +1550,7 @@ function runSummary(run) {
 function showRunOnLoom(run) {
   previewSelection = false;
   ingestLoom.hydrateRun(run);
+  pipelineDeck.applyFinalState(run);
   $("loom-summary").textContent = runSummary(run);
 }
 
@@ -1679,16 +1690,20 @@ async function runIngest(options, card = null) {
   try {
     if (resume) {
       ingestLoom.hydrateRun(state.activeRun);
+      pipelineDeck.applyFinalState(state.activeRun);
       for (const mapping of state.activeRun.unit_mappings || []) {
         if (mapping.targetPath) updateIngestGraph("unit_drafted", mapping);
       }
     } else {
+      options = { ...options, parallelism: options.parallelism || Number($("ingest-parallelism-select")?.value || 6) };
       ingestLoom.reset(options);
+      pipelineDeck.beginRun(options);
       card?.loom?.reset(options);
     }
     setProgress(resume ? "검토 결과 반영 중…" : "원문 확인 중…");
     strip.classList.remove("hidden");
     $("loom-summary").hidden = true;
+    $("ingest-parallelism-select").disabled = true;
     $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = true;
     updateSelection(false);
     updatePromoteButtonVisibility();
@@ -1699,6 +1714,7 @@ async function runIngest(options, card = null) {
       reasoningEffort: state.reasoningEffort,
     }, (type, event) => {
       ingestLoom.ingestEvent(type, event);
+      pipelineDeck.handleEvent(type, event);
       if (card) {
         card.events.push([type, event]);
         card.loom?.ingestEvent(type, event);
@@ -1738,6 +1754,7 @@ async function runIngest(options, card = null) {
     }
   } catch (err) {
     const message = "인제스트 상태 확인 필요 · " + err.message;
+    pipelineDeck.handleEvent("connection_lost", { error: err.message });
     $("loom-summary").textContent = message;
     if (card) card.status.textContent = message;
     showToast(message, "error");
@@ -1751,6 +1768,7 @@ async function runIngest(options, card = null) {
     renderRunList();
     strip.classList.add("hidden");
     $("loom-summary").hidden = false;
+    $("ingest-parallelism-select").disabled = false;
     $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = false;
     updateSelection(false);
     updatePromoteButtonVisibility();
@@ -2691,7 +2709,13 @@ $("clear-raw-selection-btn").addEventListener("click", () => {
   state.selectedRaw.clear();
   updateSelection();
 });
-for (const id of ["autonomous-ingest-checkbox", "incremental-ingest-checkbox"]) {
+for (const [mode, stage] of [["deck", "ingest-command-deck"], ["loom", "ingest-loom-stage"]]) {
+  $(mode + "-mode-btn").addEventListener("click", () => {
+    for (const id of ["ingest-command-deck", "ingest-loom-stage"]) $(id).hidden = id !== stage;
+    for (const id of ["deck", "loom"]) $(id + "-mode-btn").setAttribute("aria-pressed", String(id === mode));
+  });
+}
+for (const id of ["autonomous-ingest-checkbox", "incremental-ingest-checkbox", "require-review-checkbox", "ingest-parallelism-select"]) {
   $(id).addEventListener("change", () => updateSelection());
 }
 $("start-ingest-btn").addEventListener("click", startIngest);
