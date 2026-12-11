@@ -145,8 +145,6 @@
             <div class="card-header">
               <h3>원문 작업 보드</h3>
               <div class="board-controls">
-                <button id="upload-raw-btn" class="btn-sm" type="button" disabled>자료 업로드</button>
-                <input id="raw-file-upload" type="file" accept=".md,.markdown" multiple class="hidden">
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
                 <label class="checkbox-label" title="충돌 자동 병합 및 복구 불가 타깃 부분 격리로 무인 완주">
                   <input id="autonomous-ingest-checkbox" type="checkbox" checked />
@@ -162,6 +160,25 @@
                 </label>
               </div>
             </div>
+            <section id="raw-dropzone" aria-labelledby="raw-drop-label" hidden>
+              <svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 14V8l3-3h9l3 3h8v6M11 12h11M2.5 15h10l2.5 3h14l-3 9h-21z"/>
+              </svg>
+              <div>
+                <p id="raw-drop-label">파일 또는 폴더를 끌어다 놓아 원문으로 추가 (.md, .txt, .json, .yaml)</p>
+                <div class="dropzone-actions">
+                  <button id="upload-raw-btn" class="btn-sm" type="button">파일 추가</button>
+                  <button id="upload-folder-btn" class="btn-sm" type="button">폴더 올리기</button>
+                  <button id="import-folder-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="import-folder-dialog">로컬 폴더 가져오기</button>
+                </div>
+                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml" multiple class="hidden">
+                <input id="raw-folder-upload" type="file" webkitdirectory multiple class="hidden">
+              </div>
+              <div id="intake-progress" class="intake-progress" hidden>
+                <span id="intake-progress-label" role="status"></span>
+                <progress id="intake-progress-bar" aria-labelledby="intake-progress-label"></progress>
+              </div>
+            </section>
             <div class="board-progress-wrap">
               <div class="board-progress-head">
                 <span id="board-progress-label" class="doc-meta">인증 진행률 0%</span>
@@ -282,6 +299,31 @@
   </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <dialog id="import-folder-dialog" class="studio-dialog" aria-labelledby="import-folder-title" aria-describedby="import-folder-note">
+    <header>
+      <h2 id="import-folder-title">로컬 폴더에서 원문 가져오기</h2>
+      <button id="import-folder-close" type="button" aria-label="가져오기 창 닫기">×</button>
+    </header>
+    <p id="import-folder-note">선택한 로컬 폴더의 지원 문서(.md, .txt, .json, .yaml)를 원본 변경 없이 raw/imports/로 스냅샷 복사합니다.</p>
+    <form id="import-folder-form">
+      <fieldset id="import-folder-fields">
+        <label for="import-folder-path">로컬 폴더 경로</label>
+        <div class="import-picker-row">
+          <input id="import-folder-path" type="text" placeholder="/Users/.../my-notes" required autofocus>
+          <button id="pick-import-folder-btn" type="button">폴더 선택 창…</button>
+        </div>
+        <div class="import-options">
+          <label><input id="import-folder-recursive" type="checkbox" checked>하위 폴더 포함</label>
+          <label><input id="import-folder-dedupe" type="checkbox" checked>동일 내용 중복 건너뛰기</label>
+        </div>
+      </fieldset>
+      <p id="import-folder-status" role="status"></p>
+      <footer>
+        <button id="import-folder-cancel" type="button">취소</button>
+        <button id="import-folder-submit" type="submit">폴더 가져오기</button>
+      </footer>
+    </form>
+  </dialog>
   <dialog id="status-dialog" class="studio-dialog" aria-labelledby="status-title">
     <header><h2 id="status-title">검색 및 모델 상태</h2><form method="dialog"><button aria-label="상태 창 닫기">닫기</button></form></header>
     <div id="status-details"></div>

@@ -388,6 +388,19 @@ body {
 .card + .card { border-top: 1px solid var(--wire); }
 .card-header, .board-controls, .card-actions, .board-progress-head { flex-wrap: wrap; }
 .board-controls { gap: 8px; }
+#raw-dropzone {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 14px; align-items: start;
+  margin-top: 16px; padding: 16px; background: var(--paper); border: 1px dashed var(--muted);
+  border-radius: 4px; transition: background-color var(--ease), border-color var(--ease);
+}
+#raw-dropzone > svg { color: var(--slate); }
+#raw-dropzone.is-dragover { background: #edf2ff; border-color: var(--blue); outline: 2px solid var(--blue); }
+#raw-drop-label { color: var(--ink); font-weight: 600; word-break: keep-all; }
+.dropzone-actions { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 5px; }
+.workbench .dropzone-actions button { min-height: 32px; padding: 2px 0; color: var(--slate); text-decoration: underline; text-underline-offset: 4px; }
+.workbench .dropzone-actions button:hover { color: var(--blue); }
+.intake-progress { grid-column: 1 / -1; display: grid; gap: 6px; color: var(--slate); font-size: var(--meta); }
+.intake-progress progress { width: 100%; height: 5px; accent-color: var(--blue); }
 .checkbox-label, .source-row-left { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .board-progress-wrap { margin: 18px 0; }
 #board-progress-fill { appearance: none; display: block; width: 100%; height: 5px; margin-top: 12px; border: 0; background: var(--rule); color: var(--pine); }
@@ -470,6 +483,21 @@ body {
 .studio-dialog button:hover { background: var(--rule); }
 .studio-dialog :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .studio-dialog label { display: block; margin: 14px 0 6px; }
+#import-folder-dialog header { align-items: baseline; padding-bottom: 12px; border-bottom: 1px solid var(--wire); }
+#import-folder-close { font-size: var(--heading); line-height: 1; background: transparent; border-color: transparent; }
+#import-folder-note, #import-folder-status { color: var(--muted); }
+#import-folder-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+.import-picker-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+#import-folder-path { min-width: 0; padding: 7px 9px; color: var(--ink); border: 1px solid var(--muted); border-radius: 4px; font: inherit; }
+.import-options { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 12px; }
+.import-options label { display: flex; gap: 6px; align-items: center; margin: 0; }
+.import-options input { accent-color: var(--blue); margin: 0; }
+#import-folder-status { overflow-wrap: anywhere; }
+#import-folder-status:empty { margin: 0; }
+#import-folder-dialog footer { border-top: 1px solid var(--wire); padding-top: 14px; }
+#import-folder-submit { color: var(--white); background: var(--ink); border-color: var(--ink); }
+#import-folder-submit:enabled:hover { background: var(--slate); }
+#import-folder-dialog button:disabled, .workbench .dropzone-actions button:disabled { color: var(--muted); background: var(--gallery); cursor: default; }
 .llm-settings {
   width: min(94vw, 550px); max-height: 92dvh; padding: 0; box-shadow: 0 16px 64px #1b202633;
 }
@@ -539,6 +567,9 @@ body {
   .lint-issue-list { max-height: 65dvh; }
 }
 @media (max-width: 600px) {
+  #raw-dropzone { padding: 12px; column-gap: 9px; }
+  .dropzone-actions { gap: 0 10px; }
+  .workbench .dropzone-actions button { min-height: 40px; }
   .topbar { height: auto; min-height: 68px; display: grid; grid-template-columns: auto minmax(0,1fr); gap: 0 10px; padding-block: 5px; }
   .brand { justify-self: start; }
   .workspace-identity { justify-content: flex-end; border: 0; }

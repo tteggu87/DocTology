@@ -91,17 +91,17 @@ async function apiGet(path) {
   return body;
 }
 
-async function apiPost(path, payload) {
+async function apiPost(path, payload, includeRoot = true) {
   const resp = await fetch(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Studio-Token": state.token,
     },
-    body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot }),
+    body: JSON.stringify(includeRoot ? { ...payload, expectedRoot: state.workspaceRoot } : payload),
   });
   const body = await resp.json().catch(() => ({}));
-  return { status: resp.status, ok: resp.ok, body };
+  return { status: resp.status, ok: resp.ok, body, contentType: resp.headers.get("Content-Type") };
 }
 
 function clearElement(el) {
@@ -246,7 +246,7 @@ function renderRawSourceChecklist() {
     folders.get(dir).push(src);
   }
   if (!folders.size) container.append(element("p", sources.length
-    ? "현재 필터에 해당하는 원문이 없습니다." : "raw/ 폴더에 Markdown 원문을 추가하세요.", "doc-meta"));
+    ? "현재 필터에 해당하는 원문이 없습니다." : "raw/ 폴더에 원문을 추가하세요.", "doc-meta"));
 
   for (const [dir, entries] of folders) {
     const group = element("section", null, "raw-folder-group");
@@ -1722,33 +1722,239 @@ async function refreshRawBoard() {
   renderRawSourceChecklist();
 }
 
-async function uploadRawFile() {
-  const input = $("raw-file-upload");
-  const files = [...input.files];
-  input.value = "";
-  if (!files.length || state.mode !== "wiki") return;
-  const button = $("upload-raw-btn");
-  button.disabled = true;
-  const errors = [];
+const supportedRawFile = /\.(md|markdown|txt|json|ya?ml)$/i;
+let intakeBusy = false;
+
+function setIntakeBusy(busy) {
+  intakeBusy = busy;
+  for (const id of ["upload-raw-btn", "upload-folder-btn", "import-folder-btn"]) {
+    $(id).disabled = busy || state.mode !== "wiki";
+  }
+  if (!busy) $("intake-progress").hidden = true;
+}
+
+function showIntakeProgress(label, done, total) {
+  $("intake-progress").hidden = false;
+  $("intake-progress-label").textContent = label;
+  const bar = $("intake-progress-bar");
+  if (total) {
+    bar.max = total;
+    bar.value = done;
+  } else {
+    bar.removeAttribute("value");
+  }
+}
+
+function pickedFiles(files) {
+  return Array.from(files, file => ({ file, relativePath: file.webkitRelativePath || file.name }));
+}
+
+async function droppedFiles(transfer, failures) {
+  // Capture protected drag data before the first asynchronous directory read.
+  const fallback = pickedFiles(transfer.files);
+  const items = Array.from(transfer.items || []).filter(item => item.kind === "file");
+  const entries = items.map(item => item.webkitGetAsEntry?.());
+  if (!entries.some(Boolean)) return fallback;
+  const looseFiles = items.map((item, index) => entries[index] ? null : item.getAsFile?.());
+  const files = [];
+
+  async function visit(entry, prefix) {
+    if (entry.name.startsWith(".")) return;
+    const relativePath = prefix + entry.name;
+    try {
+      if (entry.isFile && supportedRawFile.test(entry.name)) {
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        files.push({ file, relativePath });
+      } else if (entry.isDirectory) {
+        const reader = entry.createReader();
+        while (true) {
+          const page = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+          if (!page.length) break;
+          for (const child of page) await visit(child, relativePath + "/");
+        }
+      }
+    } catch (err) {
+      failures.push({ name: relativePath, error: err.message || "읽을 수 없습니다." });
+    }
+  }
+
+  for (const [index, entry] of entries.entries()) {
+    if (entry) await visit(entry, "");
+    else if (looseFiles[index]) files.push(...pickedFiles([looseFiles[index]]));
+  }
+  return files;
+}
+
+async function finishIntake(added, skipped, failures, truncated = false) {
+  let summary = `신규 ${added.length}개 추가 · 중복 스킵 ${skipped}개`;
+  if (failures.length) {
+    const first = failures[0];
+    summary += ` · 실패 ${failures.length}개 (${first.name || first.path || "원문"} · ${first.error})`;
+  }
+  if (truncated) summary += " · 500개 한도 도달";
   try {
-    for (const [index, file] of files.entries()) {
-      showToast(`업로드 ${index + 1}/${files.length} · ${file.name}`);
+    await Promise.all([refreshFiles(), refreshRawBoard()]);
+    for (const { path } of added) state.selectedRaw.add(path);
+    if (added.length) {
+      if (state.boardFilter === "certified") {
+        state.boardFilter = "all";
+        for (const btn of document.querySelectorAll(".filter-btn")) {
+          btn.classList.toggle("active", btn.dataset.filter === "all");
+        }
+      }
+      previewSelection = true;
+      renderRawSourceChecklist();
+    }
+  } catch (err) {
+    summary += ` · 목록 갱신 실패 (${err.message})`;
+    showToast(summary, "error");
+    return;
+  }
+  showToast(summary, failures.length ? "error" : "info");
+}
+
+async function uploadRawFiles(collect) {
+  if (intakeBusy || state.mode !== "wiki") return;
+  setIntakeBusy(true);
+  showIntakeProgress("추가할 원문 확인 중…");
+  const added = [], failures = [];
+  let skipped = 0, processed = 0, legacy = false;
+  try {
+    const files = (await collect(failures)).filter(({ file, relativePath }) =>
+      supportedRawFile.test(file.name) && !relativePath.split("/").some(part => part.startsWith(".")));
+    if (!files.length && !failures.length) {
+      showToast("추가할 수 있는 원문 파일이 없습니다.");
+      return;
+    }
+
+    const progress = () => showIntakeProgress(
+      `배치 업로드 중 ${processed} / ${files.length} · 중복 스킵 ${skipped}`, processed, files.length);
+    progress();
+    let batch = [];
+    const encoder = new TextEncoder();
+    const envelopeSize = encoder.encode(JSON.stringify({
+      files: [], dedupeByHash: true, expectedRoot: state.workspaceRoot,
+    })).length;
+    let batchSize = envelopeSize;
+
+    async function flush() {
+      if (!batch.length) return;
       try {
-        if (!/\.(md|markdown)$/i.test(file.name)) throw new Error("Markdown 파일만 업로드할 수 있습니다.");
-        if (file.size > 2000000) throw new Error("2 MB를 초과합니다.");
-        const res = await apiPost("/api/v2/files/upload", { name: file.name, content: await file.text() });
-        if (!res.ok || !res.body.path) throw new Error(res.body.error || "업로드 실패");
+        if (!legacy) {
+          const res = await apiPost("/api/v2/files/upload-batch", { files: batch, dedupeByHash: true });
+          if (res.status === 404) legacy = true;
+          else {
+            if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+            added.push(...res.body.uploaded);
+            skipped += res.body.skipped.length;
+            failures.push(...res.body.failed);
+          }
+        }
+        if (legacy) {
+          for (const { name, content } of batch) {
+            try {
+              let res = await apiPost("/api/v2/files/upload", { name, content });
+              // Older servers can reject the first request on the reused socket
+              // after a missing batch route. Only retry an HTTP parser rejection.
+              if ([400, 414, 431, 501].includes(res.status) && res.contentType?.startsWith("text/html")) {
+                res = await apiPost("/api/v2/files/upload", { name, content });
+              }
+              if (!res.ok || !res.body.path) throw new Error(res.body.error || `HTTP ${res.status}`);
+              added.push(res.body);
+            } catch (err) {
+              failures.push({ name, error: err.message });
+            }
+          }
+        }
       } catch (err) {
-        errors.push(file.name + " · " + err.message);
+        for (const file of batch) failures.push({ name: file.relativePath, error: err.message });
+      }
+      processed += batch.length;
+      batch = [];
+      batchSize = envelopeSize;
+      progress();
+    }
+
+    for (const { file, relativePath } of files) {
+      try {
+        if (file.size > 2_000_000) throw new Error("2 MB를 초과합니다.");
+        const item = { name: file.name, relativePath, content: await file.text() };
+        const size = encoder.encode(JSON.stringify(item)).length;
+        if (envelopeSize + size > 5_000_000) throw new Error("전송 가능한 요청 크기를 초과합니다.");
+        if (batch.length >= 30 || batchSize + size + 1 > 5_000_000) await flush();
+        batchSize += size + (batch.length ? 1 : 0);
+        batch.push(item);
+      } catch (err) {
+        failures.push({ name: relativePath, error: err.message });
+        processed++;
+        progress();
       }
     }
-    await Promise.all([refreshFiles(), refreshRawBoard()]);
-    const summary = `원문 ${files.length - errors.length}/${files.length}개 업로드 완료`;
-    showToast(errors.length ? `${summary} · 실패 ${errors.length}개 · ${errors[0]}` : summary, errors.length ? "error" : "info");
+    await flush();
+    await finishIntake(added, skipped, failures);
   } catch (err) {
     reportError(err);
   } finally {
-    button.disabled = false;
+    setIntakeBusy(false);
+  }
+}
+
+function setImportPending(pending) {
+  for (const id of ["import-folder-fields", "import-folder-submit", "import-folder-close", "import-folder-cancel"]) {
+    $(id).disabled = pending;
+  }
+}
+
+async function pickImportFolder() {
+  setImportPending(true);
+  const status = $("import-folder-status");
+  const input = $("import-folder-path");
+  status.textContent = "폴더 선택 창을 여는 중…";
+  try {
+    const res = await apiPost("/api/v2/folders/pick", {}, false);
+    if (res.status === 501) {
+      status.textContent = "폴더 선택 창을 사용할 수 없습니다. 경로를 직접 입력하세요.";
+    } else {
+      if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+      if (!res.body.cancelled) input.value = res.body.path;
+      status.textContent = "";
+    }
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    setImportPending(false);
+    input.focus();
+  }
+}
+
+async function importLocalFolder(event) {
+  event.preventDefault();
+  const input = $("import-folder-path");
+  const status = $("import-folder-status");
+  const folderPath = input.value.trim();
+  if (!folderPath) {
+    status.textContent = "로컬 폴더 경로를 입력하세요.";
+    input.focus();
+    return;
+  }
+  if (intakeBusy || state.mode !== "wiki" || $("import-folder-submit").disabled) return;
+  setIntakeBusy(true);
+  setImportPending(true);
+  status.textContent = "원문을 가져오는 중…";
+  try {
+    const res = await apiPost("/api/v2/files/import-folder", {
+      folderPath, recursive: $("import-folder-recursive").checked,
+      dedupeByHash: $("import-folder-dedupe").checked, maxFiles: 500,
+    });
+    if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+    const { imported, skipped, failed, truncated } = res.body;
+    await finishIntake(imported, skipped.length, failed, truncated);
+    $("import-folder-dialog").close();
+  } catch (err) {
+    status.textContent = err.message;
+  } finally {
+    setImportPending(false);
+    setIntakeBusy(false);
   }
 }
 
@@ -2149,8 +2355,8 @@ async function bootstrap() {
 
     const hasIngest = state.graphs.some((g) => g.id === "wiki_ingest");
     $("tab-ingest").disabled = !hasIngest;
-    $("upload-raw-btn").disabled = state.mode !== "wiki";
-    $("upload-raw-btn").hidden = state.mode !== "wiki";
+    $("raw-dropzone").hidden = state.mode !== "wiki";
+    setIntakeBusy(false);
     $("runs-section").classList.toggle("hidden", !hasIngest);
 
     await Promise.all([
@@ -2200,7 +2406,52 @@ $("delete-dialog").addEventListener("close", () => {
   if ($("delete-dialog").returnValue === "delete") deleteConversation(deleteTarget);
 });
 $("upload-raw-btn").addEventListener("click", () => $("raw-file-upload").click());
-$("raw-file-upload").addEventListener("change", uploadRawFile);
+$("upload-folder-btn").addEventListener("click", () => $("raw-folder-upload").click());
+for (const id of ["raw-file-upload", "raw-folder-upload"]) {
+  $(id).addEventListener("change", ({ target }) => {
+    const files = pickedFiles(target.files);
+    target.value = "";
+    if (files.length) void uploadRawFiles(() => files);
+  });
+}
+
+const dropzone = $("raw-dropzone");
+let dragDepth = 0;
+for (const type of ["dragenter", "dragover", "dragleave", "drop"]) {
+  dropzone.addEventListener(type, event => {
+    const transfer = event.dataTransfer;
+    if (!transfer) return;
+    event.preventDefault();
+    if (type === "drop") {
+      dragDepth = 0;
+      dropzone.classList.remove("is-dragover");
+      if (transfer.files.length || transfer.items?.length) {
+        void uploadRawFiles(failures => droppedFiles(transfer, failures));
+      }
+    } else if (type === "dragleave") {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (!dragDepth) dropzone.classList.remove("is-dragover");
+    } else if (transfer.types.includes("Files")) {
+      transfer.dropEffect = intakeBusy ? "none" : "copy";
+      if (type === "dragenter") dragDepth++;
+      dropzone.classList.toggle("is-dragover", !intakeBusy);
+    }
+  });
+}
+
+$("import-folder-btn").addEventListener("click", () => {
+  $("import-folder-form").reset();
+  $("import-folder-status").textContent = "";
+  $("import-folder-dialog").showModal();
+});
+for (const id of ["import-folder-close", "import-folder-cancel"]) {
+  $(id).addEventListener("click", () => $("import-folder-dialog").close());
+}
+$("pick-import-folder-btn").addEventListener("click", pickImportFolder);
+$("import-folder-form").addEventListener("submit", importLocalFolder);
+$("import-folder-dialog").addEventListener("cancel", event => {
+  if ($("import-folder-submit").disabled) event.preventDefault();
+});
 $("retrieval-badge").addEventListener("click", () => {
   renderDiagnostics();
   $("status-dialog").showModal();
@@ -2271,6 +2522,7 @@ document.addEventListener("keydown", event => {
   const opened = document.querySelector("dialog[open]");
   if (event.key === "Escape" && opened) {
     event.preventDefault();
+    if (opened.id === "import-folder-dialog" && $("import-folder-submit").disabled) return;
     if (opened.id !== "llm-settings-dialog" || !$("llm-save-btn").disabled) opened.close("cancel");
   } else if (!opened && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
     event.preventDefault();
