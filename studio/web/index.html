@@ -52,6 +52,7 @@
       </div>
       <button id="retrieval-badge" type="button" aria-haspopup="dialog" aria-controls="status-dialog" title="검색 및 모델 상태 보기">검색 확인 중</button>
       <button id="llm-settings-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
+      <button id="onnx-settings-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="onnx-settings-dialog" hidden>ONNX 설정</button>
       <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
       <span id="health-pill" class="health-pill" role="status">연결 확인 중</span>
     </div>
@@ -429,6 +430,53 @@
       <footer>
         <button id="llm-settings-cancel" type="button">취소</button>
         <button id="llm-save-btn" type="submit">저장 및 적용</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="onnx-settings-dialog" class="studio-dialog" aria-labelledby="onnx-settings-title">
+    <header>
+      <h2 id="onnx-settings-title">ONNX 임베딩 모델 설정</h2>
+      <button id="onnx-close-btn" type="button" aria-label="ONNX 설정 닫기">닫기</button>
+    </header>
+    <div id="onnx-status-summary" class="onnx-status-strip" role="status"></div>
+    <form id="onnx-settings-form">
+      <fieldset id="onnx-fields">
+        <section aria-labelledby="onnx-folder-title">
+          <h3 id="onnx-folder-title">모델 폴더 지정</h3>
+          <label for="onnx-folder-input">모델 폴더 경로</label>
+          <div class="import-picker-row onnx-picker-row">
+            <input id="onnx-folder-input" type="text" placeholder="/Users/.../models 또는 모델 폴더 경로" autocomplete="off" spellcheck="false">
+            <button id="onnx-pick-folder-btn" class="btn-sm" type="button">폴더 찾아보기</button>
+            <button id="onnx-scan-folder-btn" class="btn-sm" type="button">모델 스캔</button>
+          </div>
+          <p id="onnx-scan-status" role="status"></p>
+          <div id="onnx-model-list" class="onnx-model-list" role="group" aria-label="발견한 모델"></div>
+        </section>
+        <section aria-labelledby="onnx-files-title">
+          <h3 id="onnx-files-title">선택된 파일</h3>
+          <label for="onnx-model-path">ONNX 모델 파일</label>
+          <input id="onnx-model-path" type="text" required autocomplete="off" spellcheck="false" placeholder="model.onnx">
+          <label for="onnx-tokenizer-path">토크나이저 파일 (tokenizer.json)</label>
+          <input id="onnx-tokenizer-path" type="text" required autocomplete="off" spellcheck="false" placeholder="tokenizer.json">
+          <details id="onnx-advanced-details">
+            <summary>고급 파라미터 (Pooling · Sequence Length · Prefix)</summary>
+            <div class="onnx-advanced-grid">
+              <label>Pooling<select id="onnx-pooling-select"><option value="attention_mask_mean">Mean (mask)</option><option value="cls">CLS</option></select></label>
+              <label>최대 시퀀스 길이<input id="onnx-max-seq-input" type="number" min="1" max="8192" value="512" required></label>
+              <label>배치 크기<input id="onnx-batch-size-input" type="number" min="1" max="128" value="16" required></label>
+              <label>출력 인덱스<input id="onnx-output-index-input" type="number" min="0" value="0" required></label>
+              <label>패딩 토큰 ID (선택)<input id="onnx-pad-token-input" type="number" min="0" placeholder="자동"></label>
+              <label class="onnx-prefix-field">질의 접두어<input id="onnx-query-prefix-input" type="text" spellcheck="false" placeholder="query: "></label>
+              <label>문서 접두어<input id="onnx-doc-prefix-input" type="text" spellcheck="false" placeholder="passage: "></label>
+            </div>
+          </details>
+        </section>
+      </fieldset>
+      <p id="onnx-action-status" role="status"></p>
+      <footer class="onnx-dialog-footer">
+        <button id="onnx-clear-btn" class="btn-sm btn-danger-ghost" type="button">설정 해제</button>
+        <button id="onnx-reindex-btn" class="btn-secondary" type="button">벡터 재임베딩</button>
+        <button id="onnx-save-btn" class="btn-primary" type="submit">저장</button>
       </footer>
     </form>
   </dialog>

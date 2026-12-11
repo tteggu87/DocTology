@@ -121,7 +121,7 @@ function reportError(err) {
 let toastTimer;
 function showToast(message, tone = "info") {
   const toast = $("toast");
-  const host = $("document-dialog").open ? $("document-dialog") : document.body;
+  const host = document.querySelector("dialog[open]") || document.body;
   if (toast.parentElement !== host) host.append(toast);
   clearTimeout(toastTimer);
   toast.textContent = message;
@@ -614,10 +614,10 @@ function renderRetrievalStatusBadge(status) {
   const docs = status.inventoryDocs ?? 0;
   badge.className = "badge";
   if (onnxReady && hasFts) {
-    badge.textContent = `ONNX+FTS · ${docs}문서`;
+    badge.textContent = `ONNX+FTS · ${onnxVectors.toLocaleString()}벡터`;
     badge.classList.add("badge-success");
   } else if (onnxReady) {
-    badge.textContent = `ONNX 준비됨 · ${docs}문서`;
+    badge.textContent = `ONNX · ${onnxVectors.toLocaleString()}벡터`;
     badge.classList.add("badge-success");
   } else if (sqliteState === "current" && hasFts) {
     badge.textContent = `FTS 준비됨 · ${docs}문서`;
@@ -629,6 +629,7 @@ function renderRetrievalStatusBadge(status) {
     badge.textContent = `스캔 모드 · ${docs}문서`;
     badge.classList.add("badge-warn");
   }
+  if (modelConfigured && !onnxReady) badge.textContent += " · ONNX 설정됨";
   badge.title = `ONNX: ${onnxState} (패키지=${pkgReady ? "OK" : "미설치"}, 설정=${modelConfigured ? "OK" : "미설정"}, 모델파일=${modelPresent ? "OK" : "없음"}, ${onnxVectors}벡터), SQLite: ${sqliteState}, FTS: ${hasFts ? "사용 가능" : "미생성"}, 문서 ${docs}개`;
 }
 
@@ -2700,6 +2701,217 @@ async function saveLlmSettings(event) {
   }
 }
 
+const onnxFieldIds = {
+  modelPath: "onnx-model-path", tokenizerPath: "onnx-tokenizer-path", pooling: "onnx-pooling-select",
+  maxSequenceLength: "onnx-max-seq-input", batchSize: "onnx-batch-size-input", outputIndex: "onnx-output-index-input",
+  queryPrefix: "onnx-query-prefix-input", documentPrefix: "onnx-doc-prefix-input", padTokenId: "onnx-pad-token-input",
+};
+let onnxConfig = null;
+let onnxBusy = false;
+let savedOnnxFields = "";
+
+function writeOnnxFields(values) {
+  for (const [key, value] of Object.entries(values)) {
+    $(onnxFieldIds[key]).value = value ?? "";
+  }
+}
+
+function readOnnxFields() {
+  const fields = {};
+  for (const [key, id] of Object.entries(onnxFieldIds)) {
+    const input = $(id);
+    fields[key] = input.type === "number" ? (input.value === "" ? null : input.valueAsNumber) : input.value;
+  }
+  fields.modelPath = fields.modelPath.trim();
+  fields.tokenizerPath = fields.tokenizerPath.trim();
+  return fields;
+}
+
+function updateOnnxControls() {
+  const disabled = onnxBusy || !onnxConfig;
+  const dirty = JSON.stringify(readOnnxFields()) !== savedOnnxFields;
+  $("onnx-fields").disabled = disabled;
+  $("onnx-save-btn").disabled = disabled;
+  $("onnx-clear-btn").disabled = disabled || !onnxConfig?.configured;
+  $("onnx-reindex-btn").disabled = disabled || !onnxConfig?.configured || dirty;
+  $("onnx-reindex-btn").title = dirty ? "변경한 설정을 먼저 저장하세요." : "";
+  for (const card of $("onnx-model-list").children) {
+    const selected = card.dataset.modelPath === $("onnx-model-path").value &&
+      card.dataset.tokenizerPath === $("onnx-tokenizer-path").value;
+    card.classList.toggle("is-selected", selected);
+    card.setAttribute("aria-pressed", String(selected));
+  }
+}
+
+function renderOnnxConfig(config) {
+  onnxConfig = config;
+  const status = config.status || {};
+  const name = status.model || config.modelPath?.split(/[\\/]/).pop();
+  let label = "미설정";
+  if (status.available) label = `준비 완료 · ${Number(status.vectors ?? 0).toLocaleString()} 벡터`;
+  else if (config.configured && status.modelPresent === false) label = "모델 파일 확인 필요";
+  else if (config.configured && status.packages?.allReady === false) label = "패키지 설치 필요";
+  else if (config.configured) label = "모델 설정됨 (재임베딩 필요)";
+  else if (status.state === "unavailable") label = "ONNX 사용 불가";
+  const summary = $("onnx-status-summary");
+  const current = element("div", null, "onnx-current");
+  current.append(element("strong", label));
+  if (name) current.append(element("span", name));
+  const packages = element("div", null, "onnx-package-list");
+  for (const name of ["onnxruntime", "tokenizers", "numpy"]) {
+    const ready = status.packages?.[name];
+    const badge = element("span", `${ready ? "✓" : "!"} ${name}`, `onnx-pkg-badge ${ready ? "is-ok" : "is-missing"}`);
+    badge.setAttribute("aria-label", `${name} ${ready ? "설치됨" : "미설치"}`);
+    packages.append(badge);
+  }
+  summary.replaceChildren(current, packages);
+  const overrides = Object.keys(config.envOverrides || {});
+  if (overrides.length) summary.append(element("p", `저장값보다 우선하는 환경 변수 · ${overrides.join(", ")}`));
+  for (const [key, id] of Object.entries(onnxFieldIds)) {
+    const field = $(id);
+    field.value = config[key] ?? (key === "pooling" ? "attention_mask_mean" : field.defaultValue);
+  }
+  savedOnnxFields = JSON.stringify(readOnnxFields());
+}
+
+function formatOnnxSize(bytes) {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function selectOnnxModel(model) {
+  writeOnnxFields({
+    modelPath: model.modelPath, tokenizerPath: model.tokenizerPath,
+    pooling: model.suggestedPooling, maxSequenceLength: model.suggestedMaxSequenceLength,
+    queryPrefix: model.suggestedQueryPrefix, documentPrefix: model.suggestedDocumentPrefix,
+    padTokenId: model.suggestedPadTokenId,
+  });
+  $("onnx-action-status").textContent = "선택한 모델을 적용하려면 저장하세요.";
+  updateOnnxControls();
+}
+
+function onnxModelCard(model) {
+  const card = actionButton(null, () => selectOnnxModel(model), "onnx-model-card");
+  card.dataset.modelPath = model.modelPath;
+  card.dataset.tokenizerPath = model.tokenizerPath;
+  card.title = model.modelPath;
+  const meta = element("span", null, "onnx-model-meta");
+  meta.append(element("span", formatOnnxSize(model.sizeBytes)));
+  if (model.quantized) meta.append(element("span", "양자화", "onnx-model-tag"));
+  meta.append(element("span", model.suggestedPooling === "cls" ? "cls" : "mean", "onnx-model-tag"));
+  if (model.suggestedQueryPrefix || model.suggestedDocumentPrefix) meta.append(element("span", "접두어", "onnx-model-tag"));
+  card.append(element("strong", model.name), meta);
+  return card;
+}
+
+async function runOnnxAction(action, statusId = "onnx-action-status") {
+  if (onnxBusy) return;
+  onnxBusy = true;
+  updateOnnxControls();
+  try {
+    await action();
+  } catch (err) {
+    $(statusId).textContent = err.message;
+    showToast(err.message, "error");
+  } finally {
+    onnxBusy = false;
+    updateOnnxControls();
+  }
+}
+
+async function openOnnxSettings() {
+  if (state.mode !== "wiki") return;
+  $("onnx-settings-dialog").showModal();
+  if (onnxBusy) return;
+  onnxConfig = null;
+  $("onnx-settings-form").reset();
+  $("onnx-advanced-details").open = false;
+  $("onnx-model-list").replaceChildren();
+  $("onnx-status-summary").textContent = "설정을 불러오는 중…";
+  $("onnx-action-status").textContent = "";
+  $("onnx-scan-status").textContent = "";
+  await runOnnxAction(async () => {
+    const config = await apiGet("/api/v2/onnx/config");
+    renderOnnxConfig(config);
+    $("onnx-folder-input").value = config.folderPath || "";
+  }, "onnx-status-summary");
+}
+
+async function scanOnnxFolder() {
+  const folderPath = $("onnx-folder-input").value.trim();
+  const status = $("onnx-scan-status");
+  $("onnx-model-list").replaceChildren();
+  if (!folderPath) {
+    status.textContent = "모델을 찾을 폴더 경로를 입력하세요.";
+    return;
+  }
+  status.textContent = "하위 폴더에서 모델을 찾는 중…";
+  const res = await apiPost("/api/v2/onnx/scan-folder", { folderPath });
+  if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+  const models = res.body.models;
+  $("onnx-model-list").replaceChildren(...models.map(onnxModelCard));
+  status.textContent = models.length ? `모델 ${models.length}개 발견 · 원하는 모델을 선택하세요.` :
+    "해당 폴더에서 .onnx + tokenizer.json 쌍을 찾지 못했습니다.";
+  if (res.body.truncated) status.textContent += " 스캔 한도에 도달했습니다. 하위 폴더를 지정하세요.";
+}
+
+async function pickOnnxFolder() {
+  const status = $("onnx-scan-status");
+  status.textContent = "폴더 선택 창을 여는 중…";
+  const res = await apiPost("/api/v2/folders/pick", {}, false);
+  if (res.status === 501 || res.body.unavailable) {
+    status.textContent = "폴더 선택 창을 사용할 수 없습니다. 경로를 직접 입력하세요.";
+    return;
+  }
+  if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+  if (res.body.cancelled) {
+    status.textContent = "폴더 선택을 취소했습니다.";
+    return;
+  }
+  $("onnx-folder-input").value = res.body.path;
+  await scanOnnxFolder();
+}
+
+async function saveOnnxConfig(clear) {
+  const res = await apiPost("/api/v2/onnx/config", clear ? { clear: true } : readOnnxFields());
+  if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+  renderOnnxConfig(res.body);
+  const message = clear ? "ONNX 모델 설정을 해제했습니다." : "ONNX 모델 설정을 저장했습니다.";
+  $("onnx-action-status").textContent = message;
+  showToast(message);
+  await refreshOnnxStatus(false);
+}
+
+async function refreshOnnxStatus(reloadConfig) {
+  try {
+    if (reloadConfig) renderOnnxConfig(await apiGet("/api/v2/onnx/config"));
+    await refreshRetrievalStatus();
+  } catch (err) {
+    $("onnx-action-status").textContent += ` 상태를 새로 고치지 못했습니다. ${err.message}`;
+  }
+}
+
+async function reindexOnnx() {
+  const button = $("onnx-reindex-btn");
+  button.textContent = "벡터 생성 중…";
+  $("onnx-action-status").textContent = "저장된 모델로 벡터를 생성하고 있습니다.";
+  try {
+    const res = await apiPost("/api/v2/onnx/reindex", {});
+    const result = res.body;
+    const ready = res.ok && result.status === "ready";
+    const count = Number.isInteger(result.vectors) ? ` ${result.vectors.toLocaleString()}개` : "";
+    const message = ready ? `벡터${count} 생성 완료` :
+      result.error || result.reason || (result.status === "skipped" ? "벡터 생성을 건너뛰었습니다." : `벡터 생성 실패 (HTTP ${res.status})`);
+    $("onnx-action-status").textContent = message;
+    showToast(message, ready || result.status === "skipped" ? "info" : "error");
+    await refreshOnnxStatus(true);
+  } finally {
+    button.textContent = "벡터 재임베딩";
+  }
+}
+
 async function bootstrap() {
   $("llm-settings-btn").disabled = true;
   $("status-llm-settings-btn").disabled = true;
@@ -2714,6 +2926,7 @@ async function bootstrap() {
     state.mode = health.mode || "wiki";
     state.workspaceRoot = health.workspaceRoot || "";
     state.token = session.token || "";
+    $("onnx-settings-btn").hidden = state.mode !== "wiki" || !state.token || !state.workspaceRoot;
     state.graphs = graphsData.graphs || [];
 
     const modeBadge = $("mode-badge");
@@ -2857,6 +3070,34 @@ $("retrieval-badge").addEventListener("click", () => {
   refreshDiagnostics();
 });
 $("refresh-status-btn").addEventListener("click", refreshDiagnostics);
+$("onnx-settings-btn").addEventListener("click", openOnnxSettings);
+$("onnx-close-btn").addEventListener("click", () => $("onnx-settings-dialog").close());
+$("onnx-scan-folder-btn").addEventListener("click", () => runOnnxAction(scanOnnxFolder, "onnx-scan-status"));
+$("onnx-pick-folder-btn").addEventListener("click", () => runOnnxAction(pickOnnxFolder, "onnx-scan-status"));
+$("onnx-folder-input").addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    $("onnx-scan-folder-btn").click();
+  }
+});
+$("onnx-folder-input").addEventListener("input", () => {
+  $("onnx-model-list").replaceChildren();
+  $("onnx-scan-status").textContent = "";
+});
+$("onnx-fields").addEventListener("input", () => {
+  updateOnnxControls();
+  $("onnx-action-status").textContent = onnxConfig?.configured && $("onnx-reindex-btn").disabled ?
+    "재임베딩하려면 변경한 설정을 먼저 저장하세요." : "";
+});
+$("onnx-settings-form").addEventListener("submit", event => {
+  event.preventDefault();
+  runOnnxAction(() => saveOnnxConfig(false));
+});
+$("onnx-advanced-details").addEventListener("invalid", () => {
+  $("onnx-advanced-details").open = true;
+}, true);
+$("onnx-clear-btn").addEventListener("click", () => runOnnxAction(() => saveOnnxConfig(true)));
+$("onnx-reindex-btn").addEventListener("click", () => runOnnxAction(reindexOnnx));
 $("llm-settings-btn").addEventListener("click", openLlmSettings);
 $("status-llm-settings-btn").addEventListener("click", openLlmSettings);
 $("llm-settings-form").addEventListener("submit", saveLlmSettings);
