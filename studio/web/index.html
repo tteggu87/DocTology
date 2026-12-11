@@ -45,6 +45,11 @@
       <span id="mode-badge">위키</span><span id="workspace-root" class="workspace-path">연결 확인 중</span>
     </div>
     <div class="topbar-right">
+      <div class="panel-controls" role="group" aria-label="패널 표시">
+        <button id="toggle-left-panel-btn" type="button" aria-pressed="true" aria-controls="library">탐색기</button>
+        <button id="toggle-right-panel-btn" type="button" aria-pressed="true" aria-controls="inspector">지식 맵</button>
+        <button id="toggle-panel-width-btn" type="button" aria-pressed="false" aria-controls="library inspector">넓은 패널</button>
+      </div>
       <button id="retrieval-badge" type="button" aria-haspopup="dialog" aria-controls="status-dialog" title="검색 및 모델 상태 보기">검색 확인 중</button>
       <button id="llm-settings-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
       <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
@@ -52,7 +57,7 @@
     </div>
   </header>
   <nav class="mobile-nav" aria-label="작업실 영역"><a href="#workspace-main">작업</a><a href="#library">문서 목록</a><a href="#inspector">지식 맵</a></nav>
-  <main class="workbench">
+  <main id="studio-shell" class="workbench">
     <!-- Left Panel: Explorer, Conversations, Ingest Runs -->
     <aside id="library" class="panel panel-left">
       <section class="sidebar-section">
@@ -285,6 +290,26 @@
           <button id="run-lint-btn" class="btn-sm" type="button">지금 점검</button>
         </div>
         <div id="lint-meta" class="doc-meta">위키 링크·색인·고아 문서·원문 변경 상태를 점검합니다.</div>
+        <section id="lint-pipeline-stage" aria-label="건강 점검 단계">
+          <div id="lint-score-card" hidden>
+            <h3>위키 건강 점수</h3>
+            <div><strong id="lint-score-value">–</strong> / 100</div>
+            <progress id="lint-score-meter" aria-label="위키 건강 점수" max="100" value="0"></progress>
+            <p id="lint-counts"></p>
+          </div>
+          <ol id="lint-stepper" aria-label="점검 진행 상황" aria-live="polite">
+            <li data-node="scan_pages">위키 페이지 스캔 <span>대기</span></li>
+            <li data-node="check_links_and_structure">링크 · 구조 검증 <span>대기</span></li>
+            <li data-node="check_raw_sources">원문 · 해시 대조 <span>대기</span></li>
+            <li data-node="summarize_report">건강 점수 집계 <span>대기</span></li>
+          </ol>
+          <div id="lint-filter-bar" role="group" aria-label="문제 심각도" hidden>
+            <button type="button" data-filter="all" aria-pressed="true">전체</button>
+            <button type="button" data-filter="error" aria-pressed="false">오류</button>
+            <button type="button" data-filter="warning" aria-pressed="false">경고</button>
+            <button type="button" data-filter="info" aria-pressed="false">정보</button>
+          </div>
+        </section>
         <ul id="lint-issue-list" class="lint-issue-list"></ul>
       </div>
 
