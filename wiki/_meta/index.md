@@ -2,7 +2,7 @@
 title: DocTology repository memory
 type: meta
 status: active
-updated: 2026-11-28
+updated: 2026-12-11
 ---
 
 # Repository memory index
@@ -16,6 +16,12 @@ Current structural evidence is indexed from the [documentation portal](../../doc
 Current decision memory includes  [LLM Wiki loop runtime ownership](../decisions/loop-runtime-ownership.md), backed by [ADR-0001](../../docs/adr/ADR-0001-loop-runtime-ownership.md).
 
 Current Studio ownership is [ADR-0004](../../docs/adr/ADR-0004-studio-runtime-separation.md): repository `runtime/` and `dashboard/` own the approved application layout, while the three skills remain reusable. Verification is pending.
+
+## 핵심 개념 (Concepts)
+
+- 2026-12-11: [LangGraph 오케스트레이션과 Wiki Query 아키텍처](../concepts/langgraph-and-wiki-query.md) — Wiki Query 코어(`UnifiedRetrieval` + `rank_sleek_v3`), Studio v2 LangGraph 3종 그래프(`WikiChatGraph`·`WikiIngestGraph`·`WikiLintGraph`), 외부 에이전트용 `llm-wiki-query` 스킬 간의 3층 역할 분리·호출 흐름·설계 경계 정리.
+
+- 2026-12-11: [Studio v2 WikiIngestGraph v2 업그레이드 설계안](../analyses/2026-12-11-studio-v2-ingest-graph-v2-design.md) — 기존 위키 페이지 안전 병합(`base_target_hashes` 낙관적 락), `wiki/_meta/{index,log,ingest_reports}` 자동 동기화, `revise` 피드백 루프, 비차단 인덱스 갱신 3단계 로드맵.
 
 ## 외부 기술 조사 노트
 
