@@ -10,6 +10,7 @@ from unittest.mock import patch
 from scripts.bench_studio_v2 import run_benchmark
 from studio.core.onnx_config import rebuild_onnx_vectors, save_onnx_config
 from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
+from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 
 
 @unittest.skipUnless(
@@ -82,3 +83,10 @@ class StudioCpuOnnxTests(unittest.TestCase):
         self.assertEqual(report["profiles"]["hybrid_rerank"]["onnxUsedQueries"], 1)
         self.assertEqual(report["recommendedProfile"], "hybrid")
         self.assertEqual((root / "state/retrieval_config.json").read_bytes(), before)
+        # Post-ingest refresh must keep the previously configured semantic lane
+        # working even when only one of the two input pages was modified.
+        (pages / "Alpha.md").write_text("# Alpha\nChanged text\n", encoding="utf-8")
+        update = refresh_wiki_retrieval_index(root)
+        self.assertEqual(update["semanticStatus"], "ready", update)
+        self.assertEqual((update["embedded"], update["reused"]), (1, 1))
+        self.assertTrue(retrieval.search("alias").metadata["onnxUsed"])

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -249,18 +249,11 @@ def rebuild_onnx_vectors(workspace_root: Path) -> dict[str, Any]:
         refresh = refresh_wiki_retrieval_index(workspace_root)
         if refresh["status"] != "refreshed":
             return {"status": "error", "error": refresh.get("error") or refresh["reason"]}
-        mod = WikiBootstrapBinding._load_module(workspace_root)
-        with mod.indexer.sqlite_write_lock(workspace_root):
-            mod.require_ready(workspace_root)
-            with (closing(mod.semantic_provider(argparse.Namespace(), workspace_root)) as provider,
-                  closing(mod.open_writable_index(workspace_root)) as connection):
-                model = provider.model_path.name
-                result = mod.persist_embeddings(connection, provider, provider.model_identity,
-                                                provider.tokenizer_identity, provider.preprocessing_identity)
-            return {"status": "ready", "pages": refresh["pages"], "chunks": refresh["chunks"],
-                    "vectors": result["embedded_chunks"] + result["reused_chunks"],
-                    "dimensions": result["dimensions"], "model": model,
-                    "durationMs": round((time.monotonic() - t0) * 1000),
-                    "onnx": load_onnx_config_state(workspace_root)}
+        if refresh["semanticStatus"] != "ready":
+            return {"status": "error", "error": refresh["semanticReason"] or "semantic_index_not_ready"}
+        return {"status": "ready", "pages": refresh["pages"], "chunks": refresh["chunks"],
+                "vectors": refresh["embedded"] + refresh["reused"], "dimensions": refresh["dimensions"],
+                "model": status["model"], "durationMs": round((time.monotonic() - t0) * 1000),
+                "onnx": load_onnx_config_state(workspace_root)}
     except Exception as exc:
         return {"status": "error", "error": str(exc)}

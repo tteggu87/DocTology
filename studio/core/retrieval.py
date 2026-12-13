@@ -177,13 +177,10 @@ class WikiBootstrapBinding:
 
     @staticmethod
     def _resolve_script(workspace_root: Path) -> Path | None:
-        local = workspace_root / ".agents" / "skills" / "llm-wiki-bootstrap" / "scripts" / "wiki_retrieval.py"
-        for candidate in (local, _REPO_SKILL_RETRIEVAL):
-            try:
-                if candidate.is_file() and not candidate.is_symlink():
-                    return candidate.resolve()
-            except OSError:
-                continue
+        # A workspace supplies data and configuration, never the Python code
+        # loaded into the server or evaluator.
+        if _REPO_SKILL_RETRIEVAL.is_file() and not _REPO_SKILL_RETRIEVAL.is_symlink():
+            return _REPO_SKILL_RETRIEVAL.resolve()
         return None
 
     @classmethod
