@@ -592,6 +592,7 @@ class UnifiedRetrieval:
         limit: int,
         passages: dict[str, PassageRef] | None = None,
         scope: str = "all",
+        extra_hits: set[str] | None = None,
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
         if not query.strip():
             return {}, []
@@ -624,6 +625,8 @@ class UnifiedRetrieval:
             snippet = str(row.get("snippet") or row.get("heading_path") or "")
             existing = hits.get(rel)
             if existing is None or score > existing.score:
+                if extra_hits is not None and row.get("extra_source"):
+                    extra_hits.add(rel)
                 if passages is not None:
                     passages.pop(rel, None)
                     if (row.get("passage_hash") and type(row.get("byte_start")) is int
@@ -668,9 +671,31 @@ class UnifiedRetrieval:
         # The length penalty is for competition among many partial matches.
         # Small, fully scanned wikis retain the earlier technical scoring.
         use_fields = profile["id"] == "ko_precision" and len(inv) > max_scan_files
-        if profile["id"] == "ko_precision" and not use_fields:
+        mixed = profile["id"] == "ko_mixed"
+        extra_hits: set[str] = set()
+        passages: dict[str, PassageRef] = {}
+        semantic_hits, sem_warnings = self._probe_semantic_candidates(
+            query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
+            "wiki" if self.mode == "project" else scope, extra_hits
+        )
+        if mixed:
+            # Choose the lexical policy from the leading source types. Both
+            # source types remain eligible throughout the single ranking pass.
+            leaders = list(islice(semantic_hits, 3))
+            # A single off-topic raw note must not change the policy. A
+            # secondary wiki match should also lead, not just fill the tail.
+            extra_led = (sum(p.startswith("raw/") for p in leaders) > len(leaders) / 2 or
+                         bool(leaders and leaders[0] in extra_hits and
+                              sum(p in extra_hits for p in leaders) > len(leaders) / 2))
+            trace["extraLed"] = extra_led
+            use_fields = extra_led or scope == "raw" or len(inv) > max_scan_files
+            if not use_fields:
+                semantic_hits = dict(islice(semantic_hits.items(), max(2 * limit, 12)))
+            elif not extra_led and scope != "raw":
+                policy = PROFILES["ko_precision"]
+        if (mixed or profile["id"] == "ko_precision") and not use_fields:
             policy = PROFILES["ko_technical"]
-        groups = concepts(query) if profile["id"] in ("ko_technical", "ko_precision") else ()
+        groups = concepts(query) if profile["id"] in ("ko_technical", "ko_precision", "ko_mixed") else ()
         precise = FieldScores(_normalize(query)) if terms and use_fields else None
         if precise and not precise.groups:
             precise = None
@@ -689,11 +714,6 @@ class UnifiedRetrieval:
             lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
         probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
         sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
-        passages: dict[str, PassageRef] = {}
-        semantic_hits, sem_warnings = self._probe_semantic_candidates(
-            query, inv, max(limit, 20) if precise else limit, passages,
-            "wiki" if self.mode == "project" else scope
-        )
         warnings.extend(sem_warnings)
 
         # File names are already in the inventory. An explicitly named file
@@ -857,7 +877,7 @@ class UnifiedRetrieval:
             limit=limit,
             rerank=self.rerank,
             mean_idf_threshold=0 if exact_code or groups or precise else policy.idf_threshold,
-            calibrate_semantic=bool(precise),
+            calibrate_semantic=bool(precise) and policy != PROFILES["ko_mixed"],
             lexical_weight=.75 if exact_code else policy.lexical_weight,
             ppr_min_confidence=policy.bridge_ratio,
             scr_floor_ratio=policy.anchor_floor,
@@ -974,8 +994,8 @@ class UnifiedRetrieval:
             profile = self.search_profile()["id"]
             passage = focus_hint if isinstance(focus_hint, PassageRef) else None
             safe_offset = _focused_offset(text, safe_limit, focus_query, "" if passage else focus_hint,
-                                          korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision"),
-                                          precision=profile in ("ko_precision"))
+                                          korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision", "ko_mixed"),
+                                          precision=profile in ("ko_precision", "ko_mixed"))
             if passage and len(text) > safe_limit:
                 center = passage.center(raw)
                 if center is not None:

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.bench_studio_v2 import _evaluate, _questions  # noqa: E402
+from scripts.bench_studio_v2 import _evaluate, _questions, resolve_ranges  # noqa: E402
 from scripts.prepare_studio_index import prepare  # noqa: E402
 from studio.core.eval_vectors import prepare_semantic  # noqa: E402
 from studio.core.llm import CallableLLMClient  # noqa: E402
@@ -91,7 +91,7 @@ def _check(baseline: dict, candidate: dict, rows: list[dict], semantic: bool) ->
 
 def _measure(root, questions, names, limit, semantic):
     start = perf_counter()
-    depth = max(limit, 20) if "ko_precision" in names else limit
+    depth = max(limit, 20) if {"ko_precision", "ko_mixed"}.intersection(names) else limit
     candidates = prepare_semantic(root, [q["query"] for q in questions], depth) if semantic else {}
     prep_ms = round(1000 * (perf_counter() - start), 2)
     metrics = {}
@@ -120,7 +120,9 @@ def tune(root: Path, train_file: Path, holdout_file: Path, *, limit: int = 5,
     if not 1 <= limit <= 8 or not (root / "wiki").is_dir():
         raise ValueError("Choose a wiki and a limit between 1 and 8")
     training, held = _questions(train_file), _questions(holdout_file)
-    validate_splits(training, held, UnifiedRetrieval(root).inventory())
+    inventory = UnifiedRetrieval(root).inventory()
+    validate_splits(training, held, inventory)
+    resolve_ranges(training + held, inventory)
     start_index, start_snapshot = index_identity(root), _snapshot(root)
     onboard = load_profile(root)["id"]
     status = WikiBootstrapBinding.probe_onnx_status(root)

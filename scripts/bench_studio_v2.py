@@ -10,6 +10,7 @@ The optional semantic_scores used by the separate ranking fixture are ignored.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from math import ceil
 from pathlib import Path
@@ -28,6 +29,33 @@ from studio.core.llm import CallableLLMClient  # noqa: E402
 from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding  # noqa: E402
 from studio.graphs.chat_graph import WikiChatGraph  # noqa: E402
 from studio.graphs.state import ChatState  # noqa: E402
+
+
+def resolve_ranges(rows, inventory):
+    """Check private quote hashes against admitted sources without copying them into reports."""
+    for row in rows:
+        # Private labels may retain character ranges and checksums instead
+        # of copying source passages outside their original repositories.
+        if "evidence_ranges" in row:
+            ranges = row["evidence_ranges"]
+            if "expected_evidence" in row or not isinstance(ranges, list):
+                raise ValueError("Choose one evidence format")
+            quotes = []
+            for span in ranges:
+                if (not isinstance(span, dict) or span.get("path") not in row["expected_paths"]
+                        or span["path"] not in inventory):
+                    raise ValueError("Unknown range target")
+                text = inventory[span["path"]].read_text(encoding="utf-8")
+                start, end = span.get("start"), span.get("end")
+                if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+                    raise ValueError("Invalid evidence range")
+                quote = text[start:end]
+                if not quote.strip() or hashlib.sha256(quote.encode()).hexdigest() != span.get("sha256"):
+                    raise ValueError("The original quote has changed")
+                quotes.append({"path": span["path"], "text": quote})
+            if {item["path"] for item in quotes} != set(row["expected_paths"]):
+                raise ValueError("Missing range for a labeled document")
+            row["expected_evidence"] = quotes
 
 
 def _questions(file: Path) -> list[dict]:

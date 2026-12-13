@@ -330,3 +330,19 @@ class PassageIndexTests(unittest.TestCase):
         self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["state"], "stale")
         self.assertEqual(refresh_extra(self.root)["documents"], 0)
         self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["state"], "current")
+
+    def test_mixed_policy_chooses_fields_by_leading_sources_and_preserves_scope(self):
+        raw = self.root / "raw"
+        raw.mkdir()
+        for i in range(3):
+            (raw / f"item{i}.md").write_text("late " * 5)
+        refresh_wiki_retrieval_index(self.root)
+        r = UnifiedRetrieval(self.root, profile="ko_mixed", rerank=False)
+        with patch("studio.core.sleek_ranking._rerank_passages", side_effect=AssertionError):
+            result = r.search("query", limit=1)
+            scoped = r.search("query", limit=1, scope="wiki")
+        self.assertTrue(result.metadata["extraLed"])
+        self.assertTrue(result.metadata["fieldScoring"])
+        self.assertFalse(scoped.metadata["extraLed"])
+        self.assertFalse(scoped.metadata["fieldScoring"])
+        self.assertTrue(scoped.candidates[0].path.startswith("wiki/"))

@@ -80,3 +80,7 @@ python3 scripts/stage_studio_work.py --manifest "$LABELS/manifest.json" --target
 ```
 
 기존 244문항의 정답 문서와 겹치지 않는 비공개 질문 48개는 문서 앞부분과 긴 문서의 뒷부분을 나눠 평가한다. 비공개 질문과 원문의 위치 정보는 저장소에서 배포하지 않는다.
+
+### 원문·위키 혼합 평가
+
+기본 위키 밖의 자료는 `--work-root`와 `--profile ko_mixed`로 확인할 수 있다. `--token-coverage`의 기본 입력에는 추가 문서의 첫 구간도 포함한다. `scripts/tune_studio_search.py`는 `evidence_ranges`의 원문 위치와 SHA-256을 다시 확인해 실제 인용문 회수를 비교한다. 조정용과 검증용 정답 문서와 주제를 분리한다.

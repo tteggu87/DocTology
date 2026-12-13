@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
+from itertools import chain
 import hashlib
 import json
 from math import ceil
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.bench_studio_v2 import _evaluate, _questions  # noqa: E402
+from scripts.bench_studio_v2 import _evaluate, _questions, resolve_ranges  # noqa: E402
 from scripts.prepare_studio_index import prepare  # noqa: E402
 from scripts.studio_scale_corpus import stage_corpus  # noqa: E402
 from scripts.tune_studio_search import validate_splits  # noqa: E402
@@ -27,6 +28,7 @@ from studio.core.evidence_check import assess_evidence  # noqa: E402
 from studio.core.llm import CallableLLMClient  # noqa: E402
 from studio.core.onnx_config import load_onnx_config_state  # noqa: E402
 from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding  # noqa: E402
+from studio.core.extra_index import extra_blocks
 from studio.core.passage_index import passage_blocks  # noqa: E402
 from studio.core.search_profiles import PROFILES  # noqa: E402
 from studio.graphs.chat_graph import WikiChatGraph  # noqa: E402
@@ -141,28 +143,8 @@ def _work_questions(file: Path, inventory) -> list[dict]:
         row.setdefault("family", "work")
         row.setdefault("bucket", "work")
     validate_splits([], rows, inventory)
+    resolve_ranges(rows, inventory)
     for row in rows:
-        # Private labels may retain character ranges and checksums instead
-        # of copying source passages outside their original repositories.
-        if "evidence_ranges" in row:
-            ranges = row["evidence_ranges"]
-            if "expected_evidence" in row or not isinstance(ranges, list):
-                raise ValueError("Choose one evidence format")
-            quotes = []
-            for span in ranges:
-                if not isinstance(span, dict) or span.get("path") not in row["expected_paths"]:
-                    raise ValueError("Unknown range target")
-                text = inventory[span["path"]].read_text(encoding="utf-8")
-                start, end = span.get("start"), span.get("end")
-                if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
-                    raise ValueError("Invalid evidence range")
-                quote = text[start:end]
-                if not quote.strip() or hashlib.sha256(quote.encode()).hexdigest() != span.get("sha256"):
-                    raise ValueError("The original quote has changed")
-                quotes.append({"path": span["path"], "text": quote})
-            if {item["path"] for item in quotes} != set(row["expected_paths"]):
-                raise ValueError("Missing range for a labeled document")
-            row["expected_evidence"] = quotes
         if not row.get("expected_evidence") or any(
             item["text"] not in inventory[item["path"]].read_text(encoding="utf-8")
             for item in row["expected_evidence"]
@@ -207,9 +189,12 @@ def token_coverage(root: Path, rows: list[dict]) -> dict:
                 end = max((b for _, b in encoded.offsets[:limit]), default=0) - len(prefix)
                 credit(row["path"], row["content"][:max(0, end)], primary)
         if dims is None:
-            raise ValueError("No matching primary vectors")
+            if mod.count_semantic_chunks(conn):
+                raise ValueError("No matching primary vectors")
+            dims = len(provider.embed_query("index"))
         pages = {}
-        for block in passage_blocks(conn, provider, dims, 1024):
+        for block in chain(passage_blocks(conn, provider, dims, 1024),
+                           extra_blocks(conn, provider, dims, 1024, "all")):
             for row in block:
                 path = row["path"]
                 if path not in wanted:
@@ -217,9 +202,9 @@ def token_coverage(root: Path, rows: list[dict]) -> dict:
                 if path not in pages:
                     pages[path] = inventory[path].read_bytes()
                 text = pages[path][row["byte_start"]:row["byte_end"]]
-                if hashlib.sha256(text).hexdigest() != row["passage_hash"]:
+                if hashlib.sha256(text).hexdigest() != (row["passage_hash"] or row.get("input_hash")):
                     raise ValueError("Stale passage reference")
-                credit(path, text.decode(), overflow)
+                credit(path, text.decode(), overflow if row["passage_hash"] else primary)
         provider.verify_artifacts(before_use=True)
     labels = [(q["path"], q["text"]) for row in rows for q in row.get("expected_evidence", [])]
     return {"quotes": len(labels), "primary": sum(x in primary for x in labels),
@@ -247,7 +232,8 @@ def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negat
     queries = [q["query"] for group in (rows, *audits.values()) for q in group]
     start = perf_counter()
     # Share up to 40 distinct pages, then slice to each search's live candidate budget.
-    vectors = prepare_semantic(root, queries, 20 if "ko_precision" in profiles and len(inventory) > 400 else 8)
+    wide = "ko_mixed" in profiles or ("ko_precision" in profiles and len(inventory) > 400)
+    vectors = prepare_semantic(root, queries, 20 if wide else 8)
     prepared_ms = round((perf_counter() - start) * 1000, 2)
     output = {"split": split, "questions": len(rows), "rerank": False, "topK": 5,
               "semanticPrepMs": prepared_ms, "profiles": {}}
