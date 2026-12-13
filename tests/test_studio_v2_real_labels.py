@@ -37,7 +37,8 @@ class RealLabels(unittest.TestCase):
                     index = CitationIndex(receipt.excerpt, receipt)
                     _, reason = index.resolve(anchor, [], q["query"])
                     self.assertEqual(reason == "verified", key == "expected_pages", q["id"])
-        absent = [json.loads(line) for line in (LABELS / "unanswerable.jsonl").read_text().splitlines()]
+        absent = [json.loads(line) for name in ("unanswerable.jsonl", "negative_audit.jsonl")
+                  for line in (LABELS / name).read_text().splitlines()]
         rows = train + held + absent
         self.assertEqual(len(rows), len({_key(q["query"]) for q in rows}))
         self.assertEqual(len(rows), len({q["id"] for q in rows}))
