@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+[Windows desktop](../desktop/README.md) runs Studio through a Tauri 2 host and a local Python sidecar. The [build](../packaging/README.md) bundles CPU ONNX Runtime and document parsing dependencies. Model weights, tokenizers, credentials and workspaces stay outside the installer. The existing Python launcher remains available. Each wiki can keep named external ONNX presets, switch to lexical and link search, or [compare two models](../scripts/compare_studio_models.py) before switching. Windows packages are unsigned development artifacts.
+
 [Live workspace verification](evidence/2026-12-13-studio-live-coverage.md) found 103 eligible Markdown documents among 107 inventory entries. Studio now keeps additional wiki and raw sources in a separate local index, refreshes them after intake and shows coverage by source. The local workspace selected `ko_mixed` after validation with reranking off. This choice and the indexes are local state. Other workspaces keep their existing settings.
 
 [Long-document verification](evidence/2026-12-13-studio-passages.md) covers 2,431 documents. Rebuilding with optional overflow windows added 16,067 passages. Source context and passage indexing raised first hits from 178 to 185 on 244 previously evaluated questions and from 34 to 36 on 48 new questions. All 302 labeled quotes fit in model inputs, while 256 were actually read within the top five. Three new questions still proceeded without a caution despite incomplete evidence. The workspace retains its saved settings.

@@ -7,6 +7,7 @@ superseded_by: N/A
 
 # Documentation portal
 
+- [Windows desktop build and workspace selection](../desktop/README.md)
 - [Studio v2 setup, checks and limits](../studio/README.md)
 
 - [Current state](CURRENT_STATE.md)

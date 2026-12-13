@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Entrypoints
 
+- [Desktop host](../../desktop/src/main.rs) selects a workspace and starts [Studio](../../studio/__main__.py) with `--desktop` on an ephemeral loopback port. The [Windows workflow](../../.github/workflows/studio-windows.yml) builds installers from a dedicated [sidecar bundle](../../packaging/build_backend.py). [Model comparison](../../scripts/compare_studio_models.py) evaluates local configurations in two temporary snapshots.
+
 - [Work document staging](../../scripts/stage_studio_work.py) reads a private manifest of pinned Git folders. Use `--work-root` and optional `--questions` in the scale evaluator for aggregate reports on missed candidates, vector ranks and incomplete excerpts. Select `--search-profile ko_precision` for a session. [Source context](../../studio/core/source_context.py) weighs dates, editions, current status and directly linked topics in that policy.
 
 - [Scale evaluation](../../scripts/bench_studio_scale.py) builds a disposable copy of the [pinned document set](../../benchmarks/studio_real/README.md). Use `--split train` before final validation. Studio accepts a session-only `--search-profile ko_technical` override.

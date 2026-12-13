@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Model preferences](../../studio/core/model_preferences.py) keep named ONNX profiles and the Studio disable switch per wiki. [Model settings](../../studio/core/onnx_config.py) validate external artifacts and write the compatible active config. The [Tauri child manager](../../desktop/src/sidecar.rs) owns backend startup, origin checks and shutdown.
+
 - [Studio supplemental vectors](../../studio/core/extra_index.py) index additional eligible Markdown under `wiki/` and `raw/` without changing the canonical wiki schema. Primary and supplemental vectors share the token window and read verification logic. Retrieval applies raw or wiki scope before merging the two sources.
 
 - [Token windows](../../studio/core/passage_windows.py) count the configured prefix and special tokens. [The optional passage index](../../studio/core/passage_index.py) tracks extra ONNX inputs in derived SQLite state. Its stored byte ranges are checked against current Markdown before a read.
