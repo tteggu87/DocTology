@@ -89,8 +89,10 @@ def build(output: Path, node: Path) -> None:
         stage_parser(staging, node)
         command = [sys.executable, "-m", "PyInstaller", "--name", NAME, "--onedir", "--console", "--noupx",
                    "--distpath", str(staging / "dist"), "--workpath", str(staging / "work"),
-                   "--specpath", str(staging), "--paths", str(ROOT), "--collect-submodules", "langgraph"]
-        for package in ("numpy", "onnx", "onnxruntime", "tokenizers", "yaml", "sqlite3", "pypdf", "PIL.Image"):
+                   "--specpath", str(staging), "--paths", str(ROOT),
+                   "--additional-hooks-dir", str(ROOT / "packaging/hooks"), "--collect-submodules", "langgraph"]
+        for package in ("numpy", "onnx", "onnxruntime", "tokenizers", "yaml", "sqlite3", "pypdf", "PIL.Image",
+                        "onnx.onnx_cpp2py_export", "ml_dtypes._ml_dtypes_ext", "google._upb._message"):
             command.extend(["--hidden-import", package])
         for package in ("langgraph", "langchain-core", "pypdf", "Pillow", "onnx", "onnxruntime", "tokenizers"):
             command.extend(["--copy-metadata", package])

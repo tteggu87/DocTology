@@ -14,3 +14,5 @@ The destination `desktop/backend` must be empty or absent. Set `--output` on bot
 The smoke test uses a temporary Korean-path wiki, strips external model settings and removes Python and Node from the child process's PATH. It generates a disposable HWPX document and a small external model for testing, then checks indexing and shutdown. No user settings, vault or embedding models are distributed.
 
 Run [Studio Windows installers](../.github/workflows/studio-windows.yml) manually for the [Tauri host](../desktop/README.md). The workflow builds NSIS and MSI packages, exercises the installed NSIS backend and saves both installers as workflow artifacts. Signing, publishing and automatic updates are outside this build.
+
+The frozen runtime includes the native DLL directories shipped by the Windows ONNX and ml_dtypes wheels. The smoke test imports these modules with an isolated PATH before starting the server, then requires actual CPU inference with a temporary external model.
