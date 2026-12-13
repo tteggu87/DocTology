@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGER = ROOT / "scripts" / "manage_skills.py"
-SKILLS = {"llm-wiki-bootstrap", "llm-wiki-loop", "llm-wiki-query", "repo-docs-intelligence-bootstrap"}
+SKILLS = {"llm-wiki-bootstrap", "llm-wiki-loop", "repo-docs-intelligence-bootstrap"}
 
 
 class DistributionTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
             {path.name for path in (ROOT / ".agents" / "skills").iterdir() if path.is_dir()},
-            SKILLS,
+            SKILLS | {"llm-wiki-query"},
         )
 
     def test_install_is_complete_and_idempotent(self) -> None:
@@ -44,7 +44,7 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertEqual({path.name for path in target.iterdir()}, SKILLS)
-            self.assertEqual(second.stdout.count("CURRENT "), 4)
+            self.assertEqual(second.stdout.count("CURRENT "), len(SKILLS))
             for stale in removed:
                 self.assertFalse(stale.exists(), stale)
             bootstrap_text = (bootstrap / "SKILL.md").read_text(encoding="utf-8")
@@ -63,7 +63,8 @@ class DistributionTests(unittest.TestCase):
             skill_text = (loop / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn('"<SKILL_DIR>/scripts/wiki_loop.py"', skill_text)
             self.assertNotIn("python scripts/wiki_loop.py", skill_text)
-            query_skill = target / "llm-wiki-query"
+            self.assertFalse((target / "llm-wiki-query").exists())
+            query_skill = ROOT / ".agents" / "skills" / "llm-wiki-query"
             self.assertTrue((query_skill / "scripts" / "wiki_query.py").is_file())
             self.assertTrue((query_skill / "scripts" / "sleek_ranker.py").is_file())
             query_text = (query_skill / "SKILL.md").read_text(encoding="utf-8")

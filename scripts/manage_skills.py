@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate or install DocTology's four public skills."""
+"""Validate or install DocTology's three public skills."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from pathlib import Path
 SKILLS = (
     "llm-wiki-bootstrap",
     "llm-wiki-loop",
-    "llm-wiki-query",
     "repo-docs-intelligence-bootstrap",
 )
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,7 +21,8 @@ SOURCE = ROOT / ".agents" / "skills"
 
 def validate_source() -> list[str]:
     errors: list[str] = []
-    actual = sorted(path.name for path in SOURCE.iterdir() if path.is_dir())
+    # The repository-local query experiment is not part of the distribution.
+    actual = sorted(path.name for path in SOURCE.iterdir() if path.is_dir() and path.name != "llm-wiki-query")
     if actual != sorted(SKILLS):
         errors.append(f"active skills must be exactly {', '.join(SKILLS)}; found {actual}")
     for name in SKILLS:
@@ -97,7 +97,7 @@ def main() -> int:
             for error in errors:
                 print(f"ERROR: {error}")
             return 1
-        print("OK: exactly four self-contained DocTology skills")
+        print("OK: exactly three self-contained DocTology skills")
         return 0
     return install(args.target, args.dry_run)
 
