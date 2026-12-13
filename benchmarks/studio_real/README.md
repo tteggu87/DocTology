@@ -55,3 +55,17 @@ python3 scripts/stage_studio_work.py --manifest "$LABELS/manifest.json" --target
 - `--work-root`는 기존 색인을 읽어 `ko_technical`과 `ko_precision`을 비교한다. 두 설정 모두 현재 코드의 경고 규칙을 사용한다. 규칙 변경 전과 비교하려면 이전 커밋의 코드로 같은 입력을 측정해야 한다. 비공개 결과에는 질문 ID, 질문별 분류와 문서 경로를 출력하지 않는다.
 - `--questions`에는 `query`, `expected_paths`와 `expected_evidence`가 있는 JSONL을 준다. 인용문을 보관하지 않으려면 `expected_evidence` 대신 `evidence_ranges` 배열을 사용한다. 각 항목은 `path`, `start`, `end`, `sha256`을 가진다. UTF-8 텍스트를 읽고 줄바꿈을 LF로 통일한 뒤 파이썬 문자 기준으로 시작 포함, 끝 제외 범위의 SHA-256을 확인한다. 정답 문서마다 근거가 필요하다.
 - `--negative`는 [추가 경고 점검 24문항](warning_audit.jsonl)을 포함한 88문항을 세 묶음으로 보고한다. 다른 문서가 추가되면 정답이 생길 수 있어 업무 위키에서 재사용할 때는 부정 질문의 전제를 다시 확인한다. `supportedWithAllQuotes`는 경고 없이 진행한 질문에서 지정한 근거 문구를 전부 읽은 횟수다.
+
+## 첫 결과가 틀렸을 때
+
+`top1Misses`는 질문당 한 번만 센다. 정답 중 하나라도 2~5위에 있으면 `rank2To5`, 검색 후보에 있지만 상위 5개에 없으면 `candidateOutsideTop5`, 본문을 검사했지만 후보에 들지 못했으면 `scannedNotCandidate`, 본문 검사 밖이면 `outsideScan`이다. `vectorHits`는 단독 의미 검색에서 정답이 1위, 상위 5개, 전체 의미 후보 안에 들어온 질문 수다. 실제 설정마다 후보 개수가 다를 수 있다.
+
+`chatAnswerable`에서 `supportedMissingDocument`는 경고 없이 진행했지만 정답 문서를 하나 이상 열지 않은 질문 수다. `supportedMissingExcerpt`는 모든 정답 문서를 열었지만 필요한 구간을 놓친 질문 수다. 이 둘과 `supportedWithAllQuotes`의 합은 `supportedQuoteChecks`와 같다. 질문과 정답은 검색 순위 결정 후 집계에만 쓴다.
+
+비공개 평가를 재실행하려면 위에서 준비한 `WORK` 및 `LABELS`를 이용한다. 같은 위키에 대해 기존 48문항, 로컬 148문항과 새 독립 48문항을 따로 실행한다. 아래의 비공개 파일은 Git에 포함되지 않는다.
+
+```sh
+.venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --profile ko_precision --split holdout --negative
+.venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --profile ko_precision --questions "$LABELS/questions.jsonl"
+.venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --profile ko_precision --questions "$LABELS/independent-48.jsonl"
+```

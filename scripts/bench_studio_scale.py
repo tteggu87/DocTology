@@ -66,11 +66,47 @@ def staged(args):
         yield root, manifest
 
 
+class _RankDiagnostics:
+    """Observe each labeled search once, after ranking. Never retain the candidate lists."""
+
+    def __init__(self, rows):
+        self.pending = {q["query"]: set(q["expected_paths"]) for q in rows}
+        self.stage = {}
+        self.vector_hits = {"rank1": 0, "within5": 0, "anyCandidate": 0}
+
+    def observe(self, query, *, scanned, lexical, semantic):
+        expected = self.pending.pop(query, None)
+        if not expected:
+            return
+        rank = next((i for i, path in enumerate(semantic, 1) if path in expected), None)
+        if rank is not None:
+            self.vector_hits["rank1"] += rank == 1
+            self.vector_hits["within5"] += rank <= 5
+            self.vector_hits["anyCandidate"] += 1
+        if rank is not None or not expected.isdisjoint(lexical):
+            self.stage[query] = "candidateOutsideTop5"
+        elif not expected.isdisjoint(scanned):
+            self.stage[query] = "scannedNotCandidate"
+        else:
+            self.stage[query] = "outsideScan"
+
+    def report(self, rows, details):
+        # A graph bridge may reach the top five even without a lexical or vector hit.
+        self.pending.clear()
+        misses = {"rank2To5": 0, "candidateOutsideTop5": 0, "scannedNotCandidate": 0, "outsideScan": 0}
+        for q, result in zip(rows, details, strict=True):
+            if not result["top1"]:
+                key = "rank2To5" if result["recall"] else self.stage.get(q["query"], "outsideScan")
+                misses[key] += 1
+        return {"top1Misses": misses, "vectorHits": self.vector_hits}
+
+
 def _triage(graph, rows, inventory):
     counts = Counter()
     buckets = defaultdict(Counter)
     reasons = Counter()
     supported_checked = supported_complete = 0
+    missing_doc = missing_excerpt = 0
     for q in rows:
         state = ChatState("check", str(graph.retrieval.workspace_root), "wiki", "offline", q["query"])
         graph.classify_query(state)
@@ -83,10 +119,17 @@ def _triage(graph, rows, inventory):
         reasons[decision["reason"]] += 1
         if decision["status"] == "supported" and q.get("expected_evidence"):
             supported_checked += 1
-            supported_complete += all(item["path"] in excerpts and item["text"] in excerpts[item["path"]].excerpt
-                                      for item in q["expected_evidence"])
+            # One outcome per question. A missing source takes precedence over a clipped quote.
+            quotes = q["expected_evidence"]
+            if any(item["path"] not in excerpts for item in quotes):
+                missing_doc += 1
+            elif any(item["text"] not in excerpts[item["path"]].excerpt for item in quotes):
+                missing_excerpt += 1
+            else:
+                supported_complete += 1
     return {"questions": len(rows), "counts": dict(counts), "byBucket": dict(buckets), "reasons": dict(reasons),
-            "supportedQuoteChecks": supported_checked, "supportedWithAllQuotes": supported_complete}
+            "supportedQuoteChecks": supported_checked, "supportedWithAllQuotes": supported_complete,
+            "supportedMissingDocument": missing_doc, "supportedMissingExcerpt": missing_excerpt}
 
 
 def _work_questions(file: Path, inventory) -> list[dict]:
@@ -147,14 +190,15 @@ def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negat
             audits[key] = [json.loads(line) for line in (LABELS / f"{name}.jsonl").read_text().splitlines()]
     queries = [q["query"] for group in (rows, *audits.values()) for q in group]
     start = perf_counter()
-    # Retrieve 16 distinct pages once. Truncate to the live size for k=5
-    # quality checks or k=8 chat checks. Never provide labels to the retriever.
-    vectors = prepare_semantic(root, queries, 8)
+    # Share up to 40 distinct pages, then slice to each search's live candidate budget.
+    vectors = prepare_semantic(root, queries, 20 if "ko_precision" in profiles and len(inventory) > 400 else 8)
     prepared_ms = round((perf_counter() - start) * 1000, 2)
     output = {"split": split, "questions": len(rows), "rerank": False, "topK": 5,
               "semanticPrepMs": prepared_ms, "profiles": {}}
     for name in profiles:
+        diagnostics = _RankDiagnostics(rows)
         retrieval = UnifiedRetrieval(root, profile=name, rerank=False,
+                                     candidate_observer=diagnostics.observe,
                                      semantic_search_fn=lambda query, count: vectors[query][:count])
         graph = WikiChatGraph(retrieval, CallableLLMClient(no_model))
         inventory = retrieval.inventory()
@@ -162,7 +206,7 @@ def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negat
         metrics = _evaluate(graph, rows, 5, inventory=inventory, details=details)
         if metrics["onnxUsedQueries"] != len(rows):
             raise ValueError("Expected actual ONNX candidates on every labeled query")
-        output["profiles"][name] = report = {"retrieval": metrics}
+        output["profiles"][name] = report = {"retrieval": metrics, **diagnostics.report(rows, details)}
         misses = [s["id"] for s in details if s["quotes"] and s["found"] < s["quotes"]]
         if private:
             report["allQuoteMissCount"] = len(misses)
