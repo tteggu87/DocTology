@@ -311,3 +311,22 @@ class PassageIndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             refresh_extra(self.root)
         self.assertEqual(other.read_text(), "late")
+
+    def test_intake_addition_and_deletion_update_the_scoped_inventory(self):
+        from studio.api.server import _refresh_after_intake
+        from studio.core.extra_index import refresh_extra
+        note = self.root / "raw/notes/latest.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("late late")
+        self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["missing"], 1)
+        first = _refresh_after_intake(self.root, {"path": "raw/notes/latest.md"})
+        self.assertEqual(first["vectorRefresh"]["documents"], 1)
+        self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["missing"], 0)
+        with patch("studio.api.server.refresh_extra", side_effect=RuntimeError("temporary")):
+            report = _refresh_after_intake(self.root, {"path": "raw/notes/latest.md"})
+            self.assertEqual(report["vectorRefresh"]["status"], "error")
+            self.assertTrue(note.is_file())
+        note.unlink()
+        self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["state"], "stale")
+        self.assertEqual(refresh_extra(self.root)["documents"], 0)
+        self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["state"], "current")

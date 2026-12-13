@@ -31,6 +31,7 @@ from studio.core.extractors import (
     body_digest_matches, companion_extracted_relpath, extract_to_markdown,
     extraction_issues, parse_original_source_meta,
 )
+from studio.core.extra_index import refresh_extra
 from studio.core.gates import file_digest, validate_source_path
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.onnx_config import (
@@ -445,6 +446,18 @@ def _record_intake(report: dict, category: str, entry: dict) -> None:
         report["skipped"].append(skipped)
     else:
         report[category].append(entry)
+
+
+def _refresh_after_intake(root: Path, result: dict) -> dict:
+    """Import is already committed. A failed vector update must not duplicate it on retry."""
+    if (root / "state/wiki_index.sqlite").is_file():
+        try:
+            refreshed = refresh_extra(root)
+            if refreshed["status"] != "off":
+                result["vectorRefresh"] = refreshed
+        except Exception:
+            result["vectorRefresh"] = {"status": "error", "reason": "reindex_required"}
+    return result
 
 
 def _upload_batch(root: Path, body: dict) -> dict:
@@ -1362,7 +1375,7 @@ def _make_handler(app: StudioServerApp):
                 saved = _promote_conversation_to_raw(app, conv, title_override=title_override)
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, code=400)
-            return self._send_json(saved, code=201)
+            return self._send_json(_refresh_after_intake(app.workspace_root, saved), code=201)
 
         def do_POST(self) -> None:
             if not self._trusted_post():
@@ -1454,12 +1467,16 @@ def _make_handler(app: StudioServerApp):
                 if body is None:
                     return
                 try:
-                    if route.endswith("/upload-batch"):
-                        return self._send_json(_upload_batch(app.workspace_root, body))
-                    if route.endswith("/import-folder"):
-                        return self._send_json(_import_folder(app.workspace_root, body))
+                    if route.endswith(("/upload-batch", "/import-folder")):
+                        batch = route.endswith("/upload-batch")
+                        result = (_upload_batch if batch else _import_folder)(app.workspace_root, body)
+                        if result["uploaded" if batch else "imported"]:
+                            _refresh_after_intake(app.workspace_root, result)
+                        return self._send_json(result)
                     dedupe = _bool_option(body, "dedupeByHash", default=False)
                     result = _upload_file(app.workspace_root, body, dedupe)
+                    if not result.get("skipped"):
+                        _refresh_after_intake(app.workspace_root, result)
                 except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
                 return self._send_json(result, code=200 if result.get("skipped") else 201)
