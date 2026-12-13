@@ -218,3 +218,96 @@ class PassageIndexTests(unittest.TestCase):
         results = _merge_block([original], [row], np.array([1.]), [1., 0.], 0, 2, mod)
         self.assertEqual(results[0], original)
         self.assertEqual(results[1]["passage_cosine"], 1.)
+
+    def test_wiki_and_raw_are_separate_even_when_raw_dominates_top_k(self):
+        raw = self.root / "raw"
+        raw.mkdir()
+        for n in range(17):
+            (raw / f"raw{n}.md").write_text("late " * 22)
+        (raw / "blank.md").write_text("  \n")
+        (self.root / "AGENTS.md").write_text("late")
+        (self.root / "wiki/_meta").mkdir()
+        (self.root / "wiki/_meta/log.md").write_text("late")
+        (self.root / "wiki/decisions").mkdir()
+        (self.root / "wiki/decisions/doc.md").write_text("late early")
+        result = rebuild_onnx_vectors(self.root, passages=True)
+        self.assertEqual(result["status"], "ready", result)
+        status = self.engine.get_retrieval_status()
+        cv = status["vectorCoverage"]
+        self.assertEqual((cv["eligible"], cv["indexed"], cv["excluded"]), (20, 20, 3))
+        self.assertEqual((cv["wiki"]["indexed"], cv["raw"]["indexed"]), (3, 17))
+        self.assertEqual(cv["primaryVectors"], 2)
+        self.assertEqual(cv["additionalVectors"], 18)
+        self.assertEqual(cv["totalVectors"], 20 + cv["passageVectors"])
+        wiki = self.engine.search("query", scope="wiki", limit=1)
+        self.assertTrue(wiki.metadata["onnxUsed"])
+        self.assertTrue(wiki.candidates[0].path.startswith("wiki/"))
+        raw_result = self.engine.search("query", scope="raw", limit=5)
+        self.assertTrue(raw_result.metadata["onnxUsed"])
+        self.assertTrue(all(c.path.startswith("raw/") for c in raw_result.candidates))
+        self.assertEqual(raw_result.candidates[0].score, 1.)
+        project = UnifiedRetrieval(self.root, mode="project")
+        scoped = project.get_retrieval_status()["vectorCoverage"]
+        self.assertEqual((scoped["state"], scoped["raw"]["indexed"]), ("current", 0))
+        self.assertEqual(scoped["passageVectors"], result["passages"]["windows"] - result["extra"]["windows"] + 18)
+        self.assertFalse(any(c.path.startswith("raw/") for c in project.search("query").candidates))
+        self.assertEqual(rebuild_onnx_vectors(self.root)["extra"]["embedded"], 0)
+        # Excluding secondary windows must keep first windows operational.
+        self.assertEqual(rebuild_onnx_vectors(self.root, passages=False)["extra"]["windows"], 18)
+        self.assertTrue(self.engine.search("query", scope="raw").metadata["onnxUsed"])
+
+    def test_raw_only_with_blank_wiki_page_and_same_stat_update(self):
+        from studio.core.extra_index import refresh_extra
+        self.page.write_text("")
+        self.page.with_name("a.md").unlink()
+        raw = self.root / "raw"
+        raw.mkdir()
+        item = raw / "inbox.md"
+        item.write_text("early " * 32 + "late late")
+        result = rebuild_onnx_vectors(self.root, passages=True)
+        self.assertEqual(result["status"], "ready", result)
+        self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["indexed"], 1)
+        self.assertEqual(prepare_semantic(self.root, ["query"], 5)["query"][0]["path"], "raw/inbox.md")
+        stats = token_coverage(self.root, [{"expected_evidence": [{"path": "raw/inbox.md", "text": "late late"}]}])
+        self.assertEqual(stats, {"quotes": 1, "primary": 0, "combined": 1})
+        st = item.stat()
+        item.write_text(item.read_text().replace("late", "past"))
+        os.utime(item, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertFalse(self.engine.search("query").metadata["onnxUsed"])
+        self.assertFalse(self.engine.get_retrieval_status()["onnx"]["available"])
+        self.assertEqual(refresh_extra(self.root)["status"], "ready")
+        self.assertTrue(self.engine.get_retrieval_status()["onnx"]["available"])
+        item.unlink()
+        self.assertFalse(self.engine.get_retrieval_status()["onnx"]["available"])
+
+    def test_extra_corruption_rejects_partial_rows_and_keeps_primary(self):
+        from studio.core.extra_index import INDEX as EXTRA, refresh_extra
+        raw = self.root / "raw"
+        raw.mkdir()
+        item = raw / "inbox.md"
+        item.write_text("late " * 16)
+        other = self.root / "foreign.md"
+        other.write_text("late")
+        (raw / "linked.md").symlink_to(other)
+        self.assertEqual(refresh_extra(self.root)["documents"], 1)
+        path = self.root / "state" / EXTRA
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE passages SET vector=zeroblob(length(vector))")
+        raw_hits = self.engine.search("query", scope="raw")
+        self.assertFalse(raw_hits.metadata["onnxUsed"])
+        self.assertTrue(raw_hits.warnings)
+        general = self.engine.search("query")
+        self.assertTrue(general.metadata["onnxUsed"])
+        self.assertTrue(general.warnings)
+        self.assertEqual(general.candidates[0].path, "wiki/sources/a.md")
+        self.assertEqual(refresh_extra(self.root)["embedded"], 1)
+        old = path.read_bytes()
+        with patch("studio.core.extra_index._write_windows", side_effect=RuntimeError("stopped")):
+            with self.assertRaises(RuntimeError):
+                refresh_extra(self.root)
+        self.assertEqual(old, path.read_bytes())
+        path.unlink()
+        path.symlink_to(other)
+        with self.assertRaises(ValueError):
+            refresh_extra(self.root)
+        self.assertEqual(other.read_text(), "late")

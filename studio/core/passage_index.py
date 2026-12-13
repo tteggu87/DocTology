@@ -89,11 +89,11 @@ def _existing(db, path, identity, dimensions):
         db.execute("DELETE FROM spans")
 
 
-def _plan(text, tokenizer, prefix, limit):
+def _plan(text, tokenizer, prefix, limit, *, include_first=False):
     """Produce byte positions relative to a chunk so moving it does not break reuse."""
     previous_start = byte_start = 0
     for j, window in enumerate(token_windows(text, tokenizer, prefix, limit)):
-        if not j:
+        if not j and not include_first:
             continue  # Already represented by the primary vector.
         byte_start += len(text[previous_start:window.start].encode())
         previous_start = window.start
@@ -132,6 +132,15 @@ def _build(conn, db, provider, mod, previous):
     if not first:
         raise ValueError("Build the matching ONNX index before adding passage windows")
     dimensions = int(first['dimensions'])
+    info = _write_windows(db, provider, mod, previous, chain((first,), rows), dimensions, identity, cohort)
+    if info["documents"] != mod.count_semantic_chunks(conn):
+        raise ValueError("Incomplete primary vector cohort")
+    return info
+
+
+def _write_windows(db, provider, mod, previous, rows, dimensions, identity, cohort, *,
+                   include_first=False, overflow=True):
+    """Write checked vectors for primary overflow or standalone Studio sources."""
     tokenizer = _unrestricted(provider)
     limit = provider._fixed_width or provider.max_sequence_length
     db.executescript("""
@@ -167,31 +176,32 @@ def _build(conn, db, provider, mod, previous):
             db.execute("INSERT INTO passages VALUES (?,?,?,?,?,?,?,?)", (*fields, packed))
         batch.clear()
 
-    for row in chain((first,), rows):
+    for row in rows:
         count += 1
         raw = row["content"].encode()
         if row["dimensions"] != dimensions or _hash(raw) != row["content_hash"]:
             raise ValueError("Corrupt canonical chunk")
         known = db.execute("SELECT start,stop,hash,tokens FROM spans WHERE parent=? ORDER BY start",
                            (row["content_hash"],)).fetchall()
-        plan = known or _plan(row["content"], tokenizer, provider.document_prefix, limit)
+        plan = known or _plan(row["content"], tokenizer, provider.document_prefix, limit,
+                              include_first=include_first)
         for number, (start, stop, key, tokens) in enumerate(plan):
             part = raw[start:stop]
             if _hash(part) != key or stop > len(raw) or not 0 < tokens <= limit:
                 raise ValueError("Passage no longer matches its source")
-            extended += number == 0
+            extended += number == int(include_first)
             record = (row["id"], row["content_hash"], start, stop, key, tokens)
             batch.append((record, key, part.decode()))
             windows += 1
             if len(batch) >= provider.batch_size:
                 flush()
+            if not overflow:
+                break
     flush()
-    if count != mod.count_semantic_chunks(conn):
-        raise ValueError("Incomplete primary vector cohort")
     meta = dict(identity=identity, cohort=cohort, dimensions=dimensions, windows=windows,
                 extended=extended, digest=digest.hexdigest())
     db.executemany("INSERT INTO metadata VALUES (?,?)", ((k, str(v)) for k, v in meta.items()))
-    return dict(windows=windows, extendedChunks=extended, embedded=embedded,
+    return dict(documents=count, windows=windows, extendedChunks=extended, embedded=embedded,
                 reused=windows-embedded, tokenLimit=limit, dimensions=dimensions)
 
 

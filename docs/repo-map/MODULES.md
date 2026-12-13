@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Studio supplemental vectors](../../studio/core/extra_index.py) index additional eligible Markdown under `wiki/` and `raw/` without changing the canonical wiki schema. Primary and supplemental vectors share the token window and read verification logic. Retrieval applies raw or wiki scope before merging the two sources.
+
 - [Token windows](../../studio/core/passage_windows.py) count the configured prefix and special tokens. [The optional passage index](../../studio/core/passage_index.py) tracks extra ONNX inputs in derived SQLite state. Its stored byte ranges are checked against current Markdown before a read.
 
 - [Field scoring](../../studio/core/precision.py) weights nearby concepts and titles for the optional large-wiki search policy before [lexical and vector fusion](../../studio/core/sleek_ranking.py). It also locates compact read windows in the original Markdown. The [local wiki query operator](../../.agents/skills/llm-wiki-query/scripts/wiki_query.py) resolves the same saved ONNX configuration but uses its own ranking policy.

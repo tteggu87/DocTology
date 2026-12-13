@@ -20,7 +20,7 @@ def prepare_semantic(root: Path, queries: list[str], limit: int) -> dict[str, li
               closing(mod.provider_from_config(config)) as provider):
             conn.execute("BEGIN")
             health = mod.lightweight_health(root, conn)
-            if health["state"] != "ready" or health["semantic_lane"] != "ready":
+            if health["state"] != "ready" or (health["semantic_lane"] != "ready" and mod.count_semantic_chunks(conn)):
                 reasons = health["stale_reasons"] + health["semantic_reasons"]
                 raise ValueError(", ".join(reasons) or "no semantic vectors")
             results = semantic_batch(conn, queries, provider, max(limit * 2, 12), mod)

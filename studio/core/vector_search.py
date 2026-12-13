@@ -8,6 +8,7 @@ import math
 import sqlite3
 
 from studio.core.passage_index import passage_blocks
+from studio.core.extra_index import extra_blocks
 
 # Avoid importing NumPy on the small-index path. ONNX normally already has it.
 _MIN_CHUNKS = 256
@@ -101,7 +102,7 @@ def _merge_block(previous: list[dict], rows: list[sqlite3.Row], scores, query: l
     return list(best.values())
 
 
-def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit: int, mod) -> dict[str, list[dict]]:
+def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit: int, mod, *, scope: str = "all") -> dict[str, list[dict]]:
     """Share one checked vector scan across unique questions in the caller's snapshot."""
     # Singleton inference preserves the live prefix, padding and query embedding.
     vectors = {q: mod.query_embedding(provider, q) for q in dict.fromkeys(queries)}
@@ -109,6 +110,11 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
         return {}
     reads = _SemanticReads(conn)
     count = mod.count_semantic_chunks(reads)
+    if count == 0 or scope == "raw":
+        hits = _include_passages(conn, provider, mod, vectors, {q: [] for q in vectors}, limit, scope)
+        if not count and not any(hits.values()):
+            raise mod.SemanticLaneUnavailable("no current vectors match this search scope")
+        return hits
     np = None
     if count >= _MIN_CHUNKS and limit > 0:
         try:
@@ -121,7 +127,7 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
                                  limit, provider.preprocessing_identity)
             for q, vector in vectors.items()
         }
-        return _include_passages(conn, provider, mod, vectors, results, limit)
+        return _include_passages(conn, provider, mod, vectors, results, limit, scope)
 
     normalized = {q: mod.normalize_vector(vector) for q, vector in vectors.items()}
     dimensions = len(next(iter(normalized.values())))
@@ -160,34 +166,51 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
         raise mod.SemanticLaneUnavailable("no current vectors match the model, tokenizer, and query dimensions")
     if covered != count:
         raise mod.SemanticLaneUnavailable(f"semantic vector cohort is incomplete ({covered}/{count} chunks)")
-    return _include_passages(conn, provider, mod, vectors, results, limit)
+    return _include_passages(conn, provider, mod, vectors, results, limit, scope)
 
 
-def _include_passages(conn, provider, mod, vectors, primary, limit):
-    """Stage all additional hits privately until every overflow block validates."""
+def _include_passages(conn, provider, mod, vectors, primary, limit, scope):
+    """Validate each optional index in isolation before using its candidates."""
     if limit <= 0:
         return primary
     dimensions = len(next(iter(vectors.values())))
-    merged = None
-    try:
-        for rows in passage_blocks(conn, provider, dimensions, _BLOCK_ROWS):
-            import numpy as np
-            if merged is None:
-                merged = {q: list(rows) for q, rows in primary.items()}
-                normalized = {q: mod.normalize_vector(v) for q, v in vectors.items()}
-            matrix = _validated_block(rows, dimensions, mod, np)
-            tolerance = 8 * dimensions * math.ulp(1.) * math.sqrt(dimensions) * float(np.abs(matrix).max())
-            for q, query in normalized.items():
-                scores = np.einsum("ij,j->i", matrix, query, dtype=np.float64)
-                merged[q] = _merge_block(merged[q], rows, scores, query, tolerance, limit, mod)
-    except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError, ImportError,
-            sqlite3.Error, mod.SemanticLaneUnavailable):
-        # The checked primary cohort is still usable. A partial supplement isn't.
-        for hits in primary.values():
-            if hits:
-                hits[0]["passage_unavailable"] = True
-        return primary
-    return merged or primary
+    sources = []
+    if scope != "raw":
+        sources.append(("passage", passage_blocks(conn, provider, dimensions, _BLOCK_ROWS)))
+    sources.append(("extra", extra_blocks(conn, provider, dimensions, _BLOCK_ROWS, scope)))
+    unavailable = []
+    for name, blocks in sources:
+        merged = None
+        try:
+            for rows in blocks:
+                import numpy as np
+                if merged is None:
+                    merged = {q: list(items) for q, items in primary.items()}
+                    normalized = {q: mod.normalize_vector(v) for q, v in vectors.items()}
+                # The top-k cutoff assumes a constant correction within each
+                # block. Keep first windows separate from discounted tails.
+                for tail in (False, True):
+                    group = [r for r in rows if bool(r.get("passage_hash")) == tail]
+                    if not group:
+                        continue
+                    matrix = _validated_block(group, dimensions, mod, np)
+                    tolerance = 8 * dimensions * math.ulp(1.) * math.sqrt(dimensions) * float(np.abs(matrix).max())
+                    for q, query in normalized.items():
+                        scores = np.einsum("ij,j->i", matrix, query, dtype=np.float64)
+                        merged[q] = _merge_block(merged[q], group, scores, query, tolerance, limit, mod)
+        except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError, ImportError,
+                sqlite3.Error, mod.SemanticLaneUnavailable):
+            unavailable.append(name)
+            continue
+        if merged is not None:
+            primary = merged
+    if unavailable and not any(primary.values()):
+        raise mod.SemanticLaneUnavailable("No valid vectors in the requested scope")
+    for hits in primary.values():
+        if hits:
+            for name in unavailable:
+                hits[0][name + "_unavailable"] = True
+    return primary
 
 
 def semantic_candidates(conn: sqlite3.Connection, args: argparse.Namespace, config, mod) -> list[dict]:
@@ -197,6 +220,6 @@ def semantic_candidates(conn: sqlite3.Connection, args: argparse.Namespace, conf
         # A savepoint also preserves a transaction already owned by the caller.
         conn.execute("SAVEPOINT studio_semantic")
         try:
-            return semantic_batch(conn, [args.query], provider, args.limit, mod)[args.query]
+            return semantic_batch(conn, [args.query], provider, args.limit, mod, scope=getattr(args, "scope", "all"))[args.query]
         finally:
             conn.execute("RELEASE studio_semantic")

@@ -52,6 +52,9 @@ def prepare(root: Path, config: dict | None = None, *, replace: bool = False, pa
     summary = {k: info[k] for k in ("pages", "chunks", "vectors", "dimensions", "model", "durationMs")}
     if info.get("passages"):
         summary["passages"] = info["passages"]
+    if (info.get("extra") or {}).get("documents"):
+        summary["extra"] = info["extra"]
+        summary["vectorCoverage"] = UnifiedRetrieval(root).get_retrieval_status()["vectorCoverage"]
     return summary
 
 

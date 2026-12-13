@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from studio.core.retrieval import WikiBootstrapBinding
 from studio.core.passage_index import INDEX, build_passages
+from studio.core.extra_index import refresh_extra, overflow_enabled
 
 
 def refresh_wiki_retrieval_index(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
@@ -25,20 +27,31 @@ def refresh_wiki_retrieval_index(workspace_root: Path, *, passages: bool | None 
             return {"status": "error", "error": "index_not_current"}
         extension = root / "state" / INDEX
         passage_info = None
-        if info["semantic_status"] == "ready":
-            if passages is False:
+        extra = None
+        empty = not info["chunks"]
+        if not empty and info["semantic_status"] != "ready":
+            with closing(mod.open_index(root)) as conn:
+                empty = not mod.count_semantic_chunks(conn)
+        if info["semantic_status"] == "ready" or empty:
+            if passages is None:
+                passages = overflow_enabled(root)
+            if not passages and (extension.exists() or extension.is_symlink()):
                 with mod.indexer.sqlite_write_lock(root):
                     if extension.is_symlink() or extension.parent.is_symlink():
                         raise ValueError("Unsafe passage index")
                     extension.unlink(missing_ok=True)
-            elif passages or extension.exists():
+            elif passages and not empty:
                 try:
                     passage_info = build_passages(root)
                 except Exception as exc:
                     # The primary index is already complete. Do not discard it.
                     passage_info = {"error": str(exc)}
+            extra = refresh_extra(root, overflow=passages)
+            if empty and extra.get("documents"):
+                info.update(semantic_status="ready", semantic_reason=None, dimensions=extra["dimensions"])
         return {
             "status": "refreshed",
+            "extra": extra,
             "passages": passage_info,
             "pages": info["pages"],
             "chunks": info["chunks"],

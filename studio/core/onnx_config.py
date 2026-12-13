@@ -254,7 +254,11 @@ def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) 
         details = refresh.get("passages")
         if details and "error" in details:
             return {"status": "error", "error": "기본 색인 완료, 긴 문서 색인 실패 · " + details["error"]}
-        return {"status": "ready", "passages": details, "pages": refresh["pages"], "chunks": refresh["chunks"],
+        extra = refresh.get("extra") or {}
+        if extra.get("overflow"):
+            details = dict(details or {}, windows=(details or {}).get("windows", 0) +
+                           extra["windows"] - extra["documents"])
+        return {"status": "ready", "passages": details, "extra": extra, "pages": refresh["pages"], "chunks": refresh["chunks"],
                 "vectors": refresh["embedded"] + refresh["reused"], "dimensions": refresh["dimensions"],
                 "model": status["model"], "durationMs": round((time.monotonic() - t0) * 1000),
                 "onnx": load_onnx_config_state(workspace_root)}

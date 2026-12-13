@@ -26,6 +26,7 @@ from studio.core.precision import FieldScores, passage_offset
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
 from studio.core.source_context import SourceContext
+from studio.core.extra_index import extra_status, vector_coverage
 from studio.core.technical_terms import concepts, concept_score
 from studio.core.vector_search import semantic_candidates
 
@@ -254,7 +255,7 @@ class WikiBootstrapBinding:
         }
 
     @classmethod
-    def probe_onnx_status(cls, workspace_root: Path) -> dict[str, Any]:
+    def probe_onnx_status(cls, workspace_root: Path, *, mode="wiki") -> dict[str, Any]:
         """Non-throwing read-only probe of ONNX packages, model config, files, and vector cohort."""
         packages = cls._probe_packages()
         status = {
@@ -285,6 +286,7 @@ class WikiBootstrapBinding:
             status["modelPresent"] = model_present
             with closing(mod.open_index(workspace_root)) as conn:
                 info = mod.lightweight_health(workspace_root, conn)
+                only_extra = not info.get("semantic_vectors") and not mod.count_semantic_chunks(conn)
                 cohorts = {tuple(row) for row in conn.execute(
                     "SELECT DISTINCT model_identity, tokenizer_identity, preprocessing_identity "
                     "FROM chunk_embeddings"
@@ -298,8 +300,7 @@ class WikiBootstrapBinding:
             packages["allReady"]
             and model_present
             and index_state == "ready"
-            and semantic_lane == "ready"
-            and vectors > 0
+            and ((semantic_lane == "ready" and vectors > 0) or only_extra)
         )
         status.update(vectorsRows=vectors, vectors=vectors)
         if not ready:
@@ -313,6 +314,17 @@ class WikiBootstrapBinding:
                     with closing(mod.open_index(workspace_root)) as conn:
                         status["passages"] = passage_status(conn, provider)
                 expected = (provider.model_identity, provider.tokenizer_identity, provider.preprocessing_identity)
+                extra = extra_status(workspace_root, provider, only_extra=only_extra, mode=mode)
+                status["extra"] = extra
+                if extra.get("overflow"):
+                    main = status["passages"]
+                    status["passages"] = {
+                        "state": "stale" if "stale" in (main["state"], extra["state"]) else "indexed",
+                        "windows": main.get("windows", 0) + extra.get("windows", 0),
+                        "extendedChunks": main.get("extendedChunks", 0) + extra.get("extendedChunks", 0),
+                    }
+            if only_extra and extra.get("documents"):
+                return {**status, "available": True, "state": "ready", "reason": None}
             if expected not in cohorts:
                 return {**status, "state": "stale", "reason": "onnx_vector_identity_mismatch"}
         except Exception as exc:
@@ -325,6 +337,7 @@ class WikiBootstrapBinding:
         workspace_root: Path,
         query: str,
         limit: int,
+        scope: str = "all",
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Run read-only ONNX semantic candidate retrieval when configured and current."""
         mod = cls._load_module(workspace_root)
@@ -337,7 +350,7 @@ class WikiBootstrapBinding:
             if not (model_path and tokenizer_path):
                 return [], None
             with closing(mod.open_current_index(workspace_root)) as conn:
-                args = argparse.Namespace(query=query, limit=max(limit * 2, 12))
+                args = argparse.Namespace(query=query, limit=max(limit * 2, 12), scope=scope)
                 rows = semantic_candidates(conn, args, config, mod)
                 return list(rows or []), None
         except Exception as exc:
@@ -578,6 +591,7 @@ class UnifiedRetrieval:
         inv: Mapping[str, Path],
         limit: int,
         passages: dict[str, PassageRef] | None = None,
+        scope: str = "all",
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
         if not query.strip():
             return {}, []
@@ -590,13 +604,15 @@ class UnifiedRetrieval:
                 warnings.append(f"ONNX 의미 검색 폴백: {exc}")
                 return {}, warnings
         else:
-            raw_rows, warn = WikiBootstrapBinding.query_semantic(self.workspace_root, query, limit)
+            raw_rows, warn = WikiBootstrapBinding.query_semantic(self.workspace_root, query, limit, scope)
             if warn:
                 warnings.append(warn)
 
         hits: dict[str, RankedCandidate] = {}
         if raw_rows and raw_rows[0].get("passage_unavailable"):
             warnings.append("긴 문서 구간 색인을 확인할 수 없어 기본 벡터만 사용했습니다.")
+        if raw_rows and raw_rows[0].get("extra_unavailable"):
+            warnings.append("원문·추가 위키 벡터 색인을 확인할 수 없습니다. 재임베딩이 필요합니다.")
         for row in raw_rows:
             rel = str(row.get("path") or "").replace("\\", "/").lstrip("/")
             if rel not in inv:
@@ -675,7 +691,8 @@ class UnifiedRetrieval:
         sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
         passages: dict[str, PassageRef] = {}
         semantic_hits, sem_warnings = self._probe_semantic_candidates(
-            query, inv, max(limit, 20) if precise else limit, passages
+            query, inv, max(limit, 20) if precise else limit, passages,
+            "wiki" if self.mode == "project" else scope
         )
         warnings.extend(sem_warnings)
 
@@ -958,7 +975,7 @@ class UnifiedRetrieval:
             passage = focus_hint if isinstance(focus_hint, PassageRef) else None
             safe_offset = _focused_offset(text, safe_limit, focus_query, "" if passage else focus_hint,
                                           korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision"),
-                                          precision=profile == "ko_precision")
+                                          precision=profile in ("ko_precision"))
             if passage and len(text) > safe_limit:
                 center = passage.center(raw)
                 if center is not None:
@@ -1097,12 +1114,13 @@ class UnifiedRetrieval:
                 "reason": None,
             }
         else:
-            onnx_status = WikiBootstrapBinding.probe_onnx_status(self.workspace_root)
+            onnx_status = WikiBootstrapBinding.probe_onnx_status(self.workspace_root, mode=self.mode)
 
         return {
             "mode": self.mode,
             "root": str(self.workspace_root),
             "inventoryDocs": len(inv),
+            "vectorCoverage": vector_coverage(self, inv, onnx_status),
             "searchProfile": self.search_profile(),
             "sqlite": {
                 "state": overall,
