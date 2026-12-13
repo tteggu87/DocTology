@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Entrypoints
 
+- [Index setup](../../scripts/prepare_studio_index.py) initializes only missing search schema and local retrieval state. [Policy selection](../../scripts/tune_studio_search.py) accepts `--demo` or disjoint `--train` and `--holdout` files. `--apply` is available only for the latter.
+
 - [Studio v2 document processing](../../studio/README.md) uses an optional [pinned parser](../../studio/package.json) installed with `npm ci --prefix studio --ignore-scripts`. Set `STUDIO_OCR=1` for local OCR or `STUDIO_RERANK=1` for local passage reranking.
 - [Studio evaluation](../../scripts/bench_studio_v2.py) accepts `--root`, `--queries` and `--require-onnx`. The older [ranking benchmark](../../scripts/bench_wiki_query.py) uses injected semantic scores.
 

@@ -7,6 +7,8 @@ updated: 2026-12-13
 
 # Maintenance log
 
+- 2026-12-13 — [Studio v2 retrieval evaluation](../../docs/evidence/2026-12-13-studio-search-tuning.md) connected a local DragonKue E5 bundle, tested four reranker-free policies on separate question families and applied the validated graph profile in this workspace. Model settings, local labels and indexes stay in local state.
+
 - 2026-12-13 — [Studio v2 document intake and evaluation](../../studio/README.md) added Korean documents and spreadsheets via optional kordoc, offline OCR, checks for incomplete conversions, page-specific evidence, table context, selective draft reuse and an offline ranking comparison. Studio retains its own LangGraph runtime. No AutoRAG runtime or external reranking provider was installed.
 
 - 2026-12-13 — [Studio v2](../../studio/README.md) now restores failed writes and marks quarantined sources for retry. Chat uses bounded prior turns and targeted excerpts. Added canonical FTS and ONNX identity checks, paged browsing and session-only project settings. The installer distributes the three public skills and leaves the repository-local query tool in place.

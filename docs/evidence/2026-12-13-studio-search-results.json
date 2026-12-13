@@ -1,0 +1,698 @@
+{
+  "demo": {
+    "applied": false,
+    "baseline": "baseline",
+    "corpusSha256": "70b2b201f0e733163b9ae8ba059e747700323839da1088a232729f00405a4680",
+    "holdout": {
+      "profiles": {
+        "baseline": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "confusable": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 0.33333
+            },
+            "identifier": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 0.75
+            },
+            "multi_target": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "particles": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "phrase": {
+              "queries": 1,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "synonym": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 0.33333
+            },
+            "table": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 1429,
+          "meanReadChars": 1302.96,
+          "mrr": 0.9,
+          "negativeChecks": 30,
+          "onnxUsedQueries": 25,
+          "p95Ms": 6.59,
+          "pageChecks": 30,
+          "pageRecall": 1.0,
+          "readCoverage": 1.0,
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.957143,
+          "tableChecks": 5,
+          "tableRecall": 1.0,
+          "top1": 0.8,
+          "warningQueries": 0
+        },
+        "ko_balanced": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "confusable": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 0.66667
+            },
+            "identifier": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "multi_target": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "particles": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "phrase": {
+              "queries": 1,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "synonym": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "table": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 1441,
+          "meanReadChars": 1274.2,
+          "mrr": 0.98,
+          "negativeChecks": 30,
+          "onnxUsedQueries": 25,
+          "p95Ms": 8.38,
+          "pageChecks": 30,
+          "pageRecall": 1.0,
+          "readCoverage": 1.0,
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.991429,
+          "tableChecks": 5,
+          "tableRecall": 1.0,
+          "top1": 0.96,
+          "warningQueries": 0
+        }
+      },
+      "queries": 25,
+      "semanticPrepMs": 350.84
+    },
+    "limit": 5,
+    "onnx": true,
+    "reasons": [],
+    "recommendedProfile": "ko_balanced",
+    "rerank": false,
+    "selectedOnTrain": "ko_balanced",
+    "train": {
+      "profiles": {
+        "baseline": {
+          "allEntityRecall": 0.975,
+          "byBucket": {
+            "confusable": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 0.75
+            },
+            "identifier": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 0.83333
+            },
+            "multi_target": {
+              "queries": 8,
+              "recallAtK": 0.9375,
+              "top1": 0.75
+            },
+            "particles": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 0.66667
+            },
+            "phrase": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "synonym": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "table": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 0.75
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 1416,
+          "meanReadChars": 1277.17,
+          "mrr": 0.84875,
+          "negativeChecks": 47,
+          "onnxUsedQueries": 40,
+          "p95Ms": 5.54,
+          "pageChecks": 48,
+          "pageRecall": 0.9791666666666666,
+          "readCoverage": 0.9875,
+          "reasons": [],
+          "recallAtK": 0.9875,
+          "scanLimitedQueries": 0,
+          "score": 0.936131,
+          "tableChecks": 8,
+          "tableRecall": 1.0,
+          "top1": 0.775,
+          "warningQueries": 0
+        },
+        "ko_balanced": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "confusable": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "identifier": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "multi_target": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "particles": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "phrase": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "synonym": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "table": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 1424,
+          "meanReadChars": 1283.6,
+          "mrr": 1.0,
+          "negativeChecks": 48,
+          "onnxUsedQueries": 40,
+          "p95Ms": 7.49,
+          "pageChecks": 48,
+          "pageRecall": 1.0,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 1.0,
+          "tableChecks": 8,
+          "tableRecall": 1.0,
+          "top1": 1.0,
+          "warningQueries": 0
+        },
+        "ko_graph": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "confusable": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "identifier": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "multi_target": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "particles": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "phrase": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "synonym": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "table": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 1424,
+          "meanReadChars": 1275,
+          "mrr": 1.0,
+          "negativeChecks": 48,
+          "onnxUsedQueries": 40,
+          "p95Ms": 8.15,
+          "pageChecks": 48,
+          "pageRecall": 1.0,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 1.0,
+          "tableChecks": 8,
+          "tableRecall": 1.0,
+          "top1": 1.0,
+          "warningQueries": 0
+        },
+        "ko_lexical": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "confusable": {
+              "queries": 4,
+              "recallAtK": 1.0,
+              "top1": 0.75
+            },
+            "identifier": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "multi_target": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 0.875
+            },
+            "particles": {
+              "queries": 6,
+              "recallAtK": 1.0,
+              "top1": 0.66667
+            },
+            "phrase": {
+              "queries": 3,
+              "recallAtK": 1.0,
+              "top1": 0.66667
+            },
+            "synonym": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "table": {
+              "queries": 8,
+              "recallAtK": 1.0,
+              "top1": 0.875
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 1417,
+          "meanReadChars": 1274,
+          "mrr": 0.88833,
+          "negativeChecks": 48,
+          "onnxUsedQueries": 40,
+          "p95Ms": 7.31,
+          "pageChecks": 48,
+          "pageRecall": 1.0,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.959047,
+          "tableChecks": 8,
+          "tableRecall": 1.0,
+          "top1": 0.825,
+          "warningQueries": 0
+        }
+      },
+      "queries": 40,
+      "semanticPrepMs": 400.9
+    }
+  },
+  "labelHashes": {
+    "holdout.jsonl": "f2161c8f31b048d16b9aa27721c3817179acffaecb8536696e46e6a94e802623",
+    "train.jsonl": "b806b2375d97fc8945868cdf5c78965e9c11aa0ff4497e98abad01884ec72d86"
+  },
+  "localAggregate": {
+    "applied": true,
+    "baseline": "baseline",
+    "corpusSha256": "44470873480b9b27fbc7fef6d86953fc8b4b810c485a1b7a87bdc940c6fcc792",
+    "holdout": {
+      "profiles": {
+        "baseline": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "concept": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.4
+            },
+            "ingest": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "packaging": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 36272,
+          "meanReadChars": 28066,
+          "mrr": 0.88889,
+          "negativeChecks": 15,
+          "onnxUsedQueries": 15,
+          "p95Ms": 43.87,
+          "pageChecks": 0,
+          "pageRecall": null,
+          "readCoverage": 1.0,
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.937778,
+          "tableChecks": 0,
+          "tableRecall": null,
+          "top1": 0.8,
+          "warningQueries": 0
+        },
+        "ko_graph": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "concept": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "ingest": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "packaging": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 35092,
+          "meanReadChars": 27443.67,
+          "mrr": 0.96667,
+          "negativeChecks": 15,
+          "onnxUsedQueries": 15,
+          "p95Ms": 41.32,
+          "pageChecks": 0,
+          "pageRecall": null,
+          "readCoverage": 1.0,
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.98,
+          "tableChecks": 0,
+          "tableRecall": null,
+          "top1": 0.93333,
+          "warningQueries": 0
+        }
+      },
+      "queries": 15,
+      "semanticPrepMs": 300.59
+    },
+    "limit": 5,
+    "onnx": true,
+    "reasons": [],
+    "recommendedProfile": "ko_graph",
+    "rerank": false,
+    "selectedOnTrain": "ko_graph",
+    "train": {
+      "profiles": {
+        "baseline": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "arch": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.4
+            },
+            "migration": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "query": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.6
+            },
+            "runtime": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 36272,
+          "meanReadChars": 29477.1,
+          "mrr": 0.83333,
+          "negativeChecks": 20,
+          "onnxUsedQueries": 20,
+          "p95Ms": 39.23,
+          "pageChecks": 0,
+          "pageRecall": null,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.906666,
+          "tableChecks": 0,
+          "tableRecall": null,
+          "top1": 0.7,
+          "warningQueries": 0
+        },
+        "ko_balanced": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "arch": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "migration": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "query": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "runtime": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 40582,
+          "meanReadChars": 32463.85,
+          "mrr": 0.95,
+          "negativeChecks": 20,
+          "onnxUsedQueries": 20,
+          "p95Ms": 47.08,
+          "pageChecks": 0,
+          "pageRecall": null,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.97,
+          "tableChecks": 0,
+          "tableRecall": null,
+          "top1": 0.9,
+          "warningQueries": 0
+        },
+        "ko_graph": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "arch": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "migration": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "query": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "runtime": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 40582,
+          "meanReadChars": 30866.65,
+          "mrr": 0.975,
+          "negativeChecks": 20,
+          "onnxUsedQueries": 20,
+          "p95Ms": 44.08,
+          "pageChecks": 0,
+          "pageRecall": null,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.985,
+          "tableChecks": 0,
+          "tableRecall": null,
+          "top1": 0.95,
+          "warningQueries": 0
+        },
+        "ko_lexical": {
+          "allEntityRecall": 1.0,
+          "byBucket": {
+            "arch": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "migration": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            },
+            "query": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 0.8
+            },
+            "runtime": {
+              "queries": 5,
+              "recallAtK": 1.0,
+              "top1": 1.0
+            }
+          },
+          "falseVerificationRate": 0.0,
+          "falseVerifications": 0,
+          "maxReadChars": 36272,
+          "meanReadChars": 30810.55,
+          "mrr": 0.94167,
+          "negativeChecks": 20,
+          "onnxUsedQueries": 20,
+          "p95Ms": 47.77,
+          "pageChecks": 0,
+          "pageRecall": null,
+          "readCoverage": 1.0,
+          "reasons": [],
+          "recallAtK": 1.0,
+          "scanLimitedQueries": 0,
+          "score": 0.968334,
+          "tableChecks": 0,
+          "tableRecall": null,
+          "top1": 0.9,
+          "warningQueries": 0
+        }
+      },
+      "queries": 20,
+      "semanticPrepMs": 469.36
+    }
+  },
+  "uncachedLocalHoldout": {
+    "baseline": {
+      "allEntityRecall": 1.0,
+      "falseVerificationRate": 0.0,
+      "falseVerifications": 0,
+      "maxReadChars": 36272,
+      "meanReadChars": 28066,
+      "mrr": 0.88889,
+      "negativeChecks": 15,
+      "onnxUsedQueries": 15,
+      "p95Ms": 566.63,
+      "pageChecks": 0,
+      "pageRecall": null,
+      "readCoverage": 1.0,
+      "recallAtK": 1.0,
+      "scanLimitedQueries": 0,
+      "tableChecks": 0,
+      "tableRecall": null,
+      "top1": 0.8,
+      "warningQueries": 0
+    },
+    "ko_graph": {
+      "allEntityRecall": 1.0,
+      "falseVerificationRate": 0.0,
+      "falseVerifications": 0,
+      "maxReadChars": 35092,
+      "meanReadChars": 27443.67,
+      "mrr": 0.96667,
+      "negativeChecks": 15,
+      "onnxUsedQueries": 15,
+      "p95Ms": 263.75,
+      "pageChecks": 0,
+      "pageRecall": null,
+      "readCoverage": 1.0,
+      "recallAtK": 1.0,
+      "scanLimitedQueries": 0,
+      "tableChecks": 0,
+      "tableRecall": null,
+      "top1": 0.93333,
+      "warningQueries": 0
+    }
+  }
+}

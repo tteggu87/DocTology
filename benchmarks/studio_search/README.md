@@ -32,3 +32,13 @@ python3 scripts/bench_studio_v2.py --root benchmarks/studio_search/corpus --quer
 - `invalid_citations`는 같은 번호의 다른 제목 유형이나 문서에 두 번 등장하는 제목을 가리킨다. 읽지 못한 경로의 오답 위치는 검증 기회가 없으므로 실제 검사 건수도 함께 본다.
 
 모든 질문에는 답이 있다. 짧은 합성 문서에서 검색과 인용 위치 검증을 비교하는 용도이며 대규모 자료의 지연 시간, 원본 파일 추출 품질, 답변의 사실성이나 답할 수 없는 질문에 대한 대응은 측정하지 않는다.
+
+## 자동 비교
+
+[최적화 도구](../../scripts/tune_studio_search.py)의 `--demo`는 이 문서들을 임시 위키로 복사한다. `--root`로 지정한 폴더의 로컬 모델을 사용하되 원래 폴더의 설정과 데이터는 변경하지 않는다. 리랭커 없이 네 설정을 비교하며 조정용에서 선택한 후보만 기존 설정과 최종 비교한다.
+
+```sh
+.venv/bin/python scripts/tune_studio_search.py --root . --demo --require-onnx --json
+```
+
+[검증 결과](../../docs/evidence/2026-12-13-studio-search-tuning.md)

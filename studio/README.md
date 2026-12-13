@@ -83,3 +83,44 @@ python3 scripts/bench_studio_v2.py --root /path/to/wiki --queries /path/to/label
 ONNX 사용이 확인된 경우에만 의미 검색을 비교합니다. 측정하지 않은 지표는 `null`입니다. 지연 시간은 검색과 문서 읽기까지이며 LLM 생성 시간과 인용 검증 시간은 포함하지 않습니다. 이 도구는 모델 답변의 사실 정확도를 평가하지 않습니다.
 
 [문서 변환·검색·인용 검증 결과와 한계](../docs/evidence/2026-12-13-studio-v2-documents.md)
+
+## 리랭커 없이 검색 최적화하기
+
+상단의 **검색 및 모델 상태**를 열면 현재 위키의 모델, 저장 벡터 수, 검색 설정과 검증 결과를 볼 수 있습니다. 답변 아래의 ONNX 표시는 그 질문에서 의미 후보를 얻었는지 보여 줍니다. 설치 여부나 인용 개수만으로 검색 정확도를 판단할 수는 없습니다.
+
+### 기존 위키에 로컬 E5 연결
+
+Model과 tokenizer가 이미 설치되어 있다면 저장소 루트에서 아래와 같이 연결합니다. 모델 경로와 작업 폴더는 자신의 설치 위치를 사용하세요. macOS와 Windows 실행기는 저장소의 가상 환경을 우선 사용합니다.
+
+```sh
+.venv/bin/python -m pip install numpy onnx onnxruntime tokenizers
+.venv/bin/python scripts/prepare_studio_index.py --root /path/to/wiki \
+  --model /path/to/model_O4.onnx --tokenizer /path/to/tokenizer.json --e5 \
+  --probe '위키 검색과 지식 그래프'
+```
+
+- [색인 준비 도구](../scripts/prepare_studio_index.py)는 `wiki/`가 있는 폴더에서 필요한 SQLite 스키마가 없을 때만 생성합니다. 문서와 기존 도우미 스크립트는 유지합니다. 기존 모델 설정 교체는 `--replace-config`로 명시합니다. 설정한 모델로 다시 색인하려면 `--root`만 지정하세요.
+- `--e5`는 질의에 `query: `, 문서에 `passage: `를 붙입니다. 다른 모델에는 해당 모델에 맞는 옵션을 사용하세요. 실제 의미 후보가 반환되면 `--probe` 결과에 `onnxUsed`가 참으로 표시됩니다.
+- 기본 위키 색인은 concepts, entities, people, projects, timelines, analyses, sources 아래의 Markdown을 대상으로 합니다. 문서 탐색기의 전체 파일 수와 벡터 수는 다를 수 있습니다. 위키 반영 후에는 호환되는 벡터를 재사용하고 변경된 청크의 임베딩을 갱신합니다.
+
+### 검색 설정을 자동으로 비교하고 적용
+
+[최적화 도구](../scripts/tune_studio_search.py)는 기존 Sleek, 한국어·코드 일치, 한국어·의미 균형, 한국어·연결 탐색 네 가지 설정을 비교합니다. 네 설정 모두 사용 가능한 로컬 ONNX를 유지합니다. 이 도구는 리랭커와 외부 LLM을 호출하지 않습니다. Studio에서도 `STUDIO_RERANK`를 설정하지 않은 상태로 사용하세요.
+
+```sh
+.venv/bin/python scripts/tune_studio_search.py --root . --demo --require-onnx
+.venv/bin/python scripts/tune_studio_search.py --root /path/to/wiki \
+  --train /path/to/train.jsonl --holdout /path/to/holdout.jsonl --require-onnx --apply --json
+```
+
+첫 명령은 해당 위키의 모델 설정과 [공통 합성 평가셋](../benchmarks/studio_search/README.md)으로 임시 위키를 만들어 측정합니다. 이 결과는 실제 작업 폴더에 적용할 수 없습니다. 두 번째 명령은 평가 대상 위키의 정답 파일을 직접 사용합니다. `--apply`를 생략하면 보고서만 출력합니다. ONNX가 설정되지 않은 위키에서는 `--require-onnx`를 생략해 어휘 검색만 평가할 수 있습니다.
+
+각 줄의 정답 형식은 아래와 같습니다. 조정용과 최종 검증용에 같은 질문, ID, 주제 또는 정답 문서가 들어가면 중단합니다. `family`는 서로 비슷한 질문을 묶는 주제이며 `bucket`은 식별자, 비교, 표 등 질문 유형입니다.
+
+```json
+{"id":"budget-01","family":"budget","bucket":"table","query":"지원금은 얼마인가요?","expected_paths":["wiki/projects/support.md"],"expected_pages":["wiki/projects/support.md#section-1"],"expected_table_rows":[{"path":"wiki/projects/support.md","cells":["지원금","300"]}],"invalid_citations":["wiki/projects/support.md#page-999"]}
+```
+
+- 조정용 질문에서 고른 후보 한 개만 기존 설정과 최종 비교합니다. 측정 가능한 품질 지표가 하나라도 낮아지거나 잘못된 인용을 승인하면 기존 설정을 유지합니다. 적용에는 각 분할 10문항 이상, 검증 주제 2개 이상, 실제 오답 위치 검사, 본문 검색 한도 내의 평가가 필요합니다.
+- 적용 결과는 현재 위키의 `state/studio_search_profile.json`에 원자적으로 저장됩니다. 모델 경로와 질문 본문은 이 파일에 넣지 않습니다. 색인 교체나 설정 파일 변경이 감지되면 기본 검색으로 복귀합니다. 해당 파일을 다른 위치로 옮겨도 기본값으로 돌아갑니다.
+- [측정 결과와 다음 검증 계획](../docs/evidence/2026-12-13-studio-search-tuning.md)에서 두 평가셋의 차이와 해석 범위를 확인할 수 있습니다.

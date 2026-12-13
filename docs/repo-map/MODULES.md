@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Search policies](../../studio/core/search_profiles.py) and [term matching](../../studio/core/query_terms.py) feed local ranking. [Evaluation vectors](../../studio/core/eval_vectors.py) share one ONNX provider and query results within a benchmark split. [Post-ingest refresh](../../studio/core/retrieval_refresh.py) delegates to the canonical retrieval implementation.
+
 - [Extractors](../../studio/core/extractors.py) emit versioned companions using [kordoc](../../studio/core/kordoc.py) and optional [OCR](../../studio/core/local_ocr.py). [Units](../../studio/core/units.py) track byte ranges for table and outline context.
 - [Impact comparison](../../studio/core/impact.py) is read-only. [Incremental reuse](../../studio/core/incremental.py) requires matching content, context and current output. [Gates](../../studio/core/gates.py) check original and derived text before completion.
 - [Citation resolution](../../studio/core/citations.py) matches distinct answer anchors to the current read window. [Evaluation](../../scripts/bench_studio_v2.py) checks paths, pages, tables and invalid anchors.
