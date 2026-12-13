@@ -11,7 +11,7 @@ superseded_by: N/A
 
 - [Scale evaluation](../../scripts/bench_studio_scale.py) builds a disposable copy of the [pinned document set](../../benchmarks/studio_real/README.md). Use `--split train` before final validation. Studio accepts a session-only `--search-profile ko_technical` override.
 
-- [Index setup](../../scripts/prepare_studio_index.py) initializes missing search schema and local retrieval state. Use `--passages` to opt into overlapping overflow windows, `--no-passages` to turn them off. The scale evaluator accepts `--token-coverage`. [Policy selection](../../scripts/tune_studio_search.py) accepts `--demo` or disjoint `--train` and `--holdout` files. `--apply` is available only for the latter.
+- [Index setup](../../scripts/prepare_studio_index.py) initializes missing search schema and local retrieval state. Use `--passages` to opt into overlapping overflow windows, `--no-passages` to turn them off. The scale evaluator accepts `--token-coverage`. The Studio endpoint `GET /api/v2/retrieval/status` exposes per-source `vectorCoverage` and the active profile. Reindexing covers both wiki and raw Markdown. [Policy selection](../../scripts/tune_studio_search.py) accepts `--demo` or disjoint `--train` and `--holdout` files. `--apply` is available only for the latter.
 
 - [Studio v2 document processing](../../studio/README.md) uses an optional [pinned parser](../../studio/package.json) installed with `npm ci --prefix studio --ignore-scripts`. Set `STUDIO_OCR=1` for local OCR or `STUDIO_RERANK=1` for local passage reranking.
 - [Studio evaluation](../../scripts/bench_studio_v2.py) accepts `--root`, `--queries` and `--require-onnx`. The older [ranking benchmark](../../scripts/bench_wiki_query.py) uses injected semantic scores.

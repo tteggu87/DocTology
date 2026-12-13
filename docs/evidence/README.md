@@ -1,5 +1,7 @@
 # Evidence
 
+- [2026-12-13 Studio v2 live wiki coverage and search policy](2026-12-13-studio-live-coverage.md)
+
 - [2026-12-13 Studio token windows, source context and warning calibration](2026-12-13-studio-passages.md)
 
 - [2026-12-13 Studio first-result failures, CLI and vector contribution](2026-12-13-studio-first-hit.md)

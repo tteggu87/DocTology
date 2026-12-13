@@ -7,6 +7,8 @@ updated: 2026-12-13
 
 # Maintenance log
 
+- 2026-12-13 — [Studio v2 live wiki coverage](../../docs/evidence/2026-12-13-studio-live-coverage.md) added source-aware search, local vectors for additional Markdown, intake refresh and document-level coverage diagnostics. The local wiki now covers 103 eligible documents. Metadata and operating instructions remain outside semantic indexing.
+
 - 2026-12-13 — [Long-document search](../../docs/evidence/2026-12-13-studio-passages.md) added Studio-only overflow vectors and byte-range verification, contextual ranking and Korean warning checks. Tested with 292 answerable questions and 88 negative probes. The optional index remains local to a workspace. The bootstrap embedding provider also reduces CPU pooling overhead without changing the saved format.
 
 - 2026-12-13 — [First-result diagnostics](../../docs/evidence/2026-12-13-studio-first-hit.md) tracked 107 misses and nine unsupported clear decisions. Repaired standalone CLI model detection, improved large-wiki field scoring and local evidence checks, then compared vector contribution on the same 2,431 documents with a separate 48-question audit.
