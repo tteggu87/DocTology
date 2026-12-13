@@ -18,7 +18,7 @@ from studio.core.onnx_config import (  # noqa: E402
 from studio.core.retrieval import UnifiedRetrieval  # noqa: E402
 
 
-def prepare(root: Path, config: dict | None = None, *, replace: bool = False) -> dict:
+def prepare(root: Path, config: dict | None = None, *, replace: bool = False, passages: bool | None = None) -> dict:
     """Create only the missing schema, optional model settings and derived SQLite state."""
     root = root.resolve(strict=True)
     if not (root / "wiki").is_dir() or (root / "wiki").is_symlink():
@@ -46,10 +46,13 @@ def prepare(root: Path, config: dict | None = None, *, replace: bool = False) ->
             out.write(sql)
     if config:
         save_onnx_config(root, config)
-    info = rebuild_onnx_vectors(root)
+    info = rebuild_onnx_vectors(root) if passages is None else rebuild_onnx_vectors(root, passages=passages)
     if info.get("status") != "ready":
         raise ValueError(info.get("error", "Index unavailable"))
-    return {k: info[k] for k in ("pages", "chunks", "vectors", "dimensions", "model", "durationMs")}
+    summary = {k: info[k] for k in ("pages", "chunks", "vectors", "dimensions", "model", "durationMs")}
+    if info.get("passages"):
+        summary["passages"] = info["passages"]
+    return summary
 
 
 def main():
@@ -59,6 +62,8 @@ def main():
     parser.add_argument("--tokenizer", type=Path)
     parser.add_argument("--e5", action="store_true", help="Use E5 query and passage prefixes")
     parser.add_argument("--replace-config", action="store_true")
+    parser.add_argument("--passages", action=argparse.BooleanOptionalAction, default=None,
+                        help="Index overlapping overflow passages, or disable them with --no-passages")
     parser.add_argument("--probe", help="Verify an actual semantic query after rebuilding")
     args = parser.parse_args()
     if bool(args.model) != bool(args.tokenizer) or (args.e5 and not args.model):
@@ -69,7 +74,7 @@ def main():
         if args.e5:
             config.update(queryPrefix="query: ", documentPrefix="passage: ")
     try:
-        info = prepare(args.root, config, replace=args.replace_config)
+        info = prepare(args.root, config, replace=args.replace_config, passages=args.passages)
         if args.probe:
             result = UnifiedRetrieval(args.root).search(args.probe)
             info["onnxUsed"] = result.metadata.get("onnxUsed", False)

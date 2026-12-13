@@ -69,3 +69,14 @@ python3 scripts/stage_studio_work.py --manifest "$LABELS/manifest.json" --target
 .venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --profile ko_precision --questions "$LABELS/questions.jsonl"
 .venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --profile ko_precision --questions "$LABELS/independent-48.jsonl"
 ```
+
+## 토큰 입력 범위 확인
+
+`--token-coverage`를 추가하면 `tokenCoverage.primary`는 기본 모델 입력 한 구간에 정답 인용문 전체가 들어간 횟수를, `combined`는 추가 구간까지 포함한 횟수를 보고한다. 문서 검색 순위와 실제로 읽어 온 근거 회수는 별도 지표다. 줄바꿈을 통일한 뒤 원문 범위를 비교한다.
+
+```sh
+.venv/bin/python scripts/prepare_studio_index.py --root "$WORK" --passages
+.venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --profile ko_precision --token-coverage --questions "$LABELS/token-audit-48.jsonl"
+```
+
+기존 244문항의 정답 문서와 겹치지 않는 비공개 질문 48개는 문서 앞부분과 긴 문서의 뒷부분을 나눠 평가한다. 비공개 질문과 원문의 위치 정보는 저장소에서 배포하지 않는다.

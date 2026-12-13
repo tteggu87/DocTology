@@ -1,0 +1,220 @@
+"""Long-document support must never replace the canonical ONNX cohort."""
+from contextlib import closing
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from scripts.prepare_studio_index import prepare
+from scripts.bench_studio_scale import token_coverage
+from studio.core import passage_index
+from studio.core.eval_vectors import prepare_semantic
+from studio.core.onnx_config import rebuild_onnx_vectors, save_onnx_config
+from studio.core.passage_index import INDEX, build_passages
+from studio.core.passage_windows import PassageRef, token_windows
+from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
+from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
+from studio.core.search_profiles import index_identity
+
+
+class CharacterTokenizer:
+    truncation = padding = None
+
+    def encode(self, text):
+        offsets = [(0, 0)] + [(i, i + 1) for i in range(len(text))] + [(0, 0)]
+        return SimpleNamespace(ids=list(range(len(offsets))), offsets=offsets)
+
+
+class PassageWindowTests(unittest.TestCase):
+    def test_prefix_special_tokens_overlap_unicode_and_progress(self):
+        text = "한글\r\n🍒e\u0301" * 1000
+        tokenizer = CharacterTokenizer()
+        parts = list(token_windows(text, tokenizer, "p: ", 66, overlap=9))
+        self.assertEqual((parts[0].start, parts[0].end, parts[-1].end), (0, 61, len(text)))
+        for a, b in zip(parts, parts[1:]):
+            self.assertEqual(a.end - b.start, 9)
+            self.assertLess(a.start, b.start)
+        for part in parts:
+            self.assertEqual(len(tokenizer.encode("p: " + text[part.start:part.end]).ids), part.tokens)
+            self.assertLessEqual(part.tokens, 66)
+
+    def test_invalid_capacity_or_truncation_never_silently_drops_a_tail(self):
+        tokenizer = CharacterTokenizer()
+        self.assertEqual(list(token_windows("", tokenizer, "p:", 10)), [])
+        with self.assertRaises(ValueError):
+            list(token_windows("content", tokenizer, "p:", 4))
+        tokenizer.truncation = {"max_length": 4}
+        with self.assertRaises(ValueError):
+            list(token_windows("content", tokenizer, "", 8))
+
+    def test_reference_checks_current_bytes_and_unicode_boundary(self):
+        raw = "머리\r\n🍒끝".encode()
+        tail = "🍒끝".encode()
+        start = len(raw)-len(tail)
+        ref = PassageRef(start, len(raw), hashlib.sha256(tail).hexdigest())
+        self.assertEqual(ref.center(raw), len("머리\r\n🍒"))
+        self.assertIsNone(ref.center(raw[:-1] + b"X"))
+        self.assertIsNone(PassageRef(start+1, len(raw), hashlib.sha256(tail[1:]).hexdigest()).center(raw))
+
+
+@unittest.skipUnless(all(importlib.util.find_spec(pkg) for pkg in ("numpy", "onnx", "onnxruntime", "tokenizers")),
+                     "requires optional local ONNX packages")
+class PassageIndexTests(unittest.TestCase):
+    def setUp(self):
+        from onnx import TensorProto, helper, save_model
+        from tokenizers import Tokenizer, models, pre_tokenizers, processors
+        self.enterContext(patch.dict(os.environ))
+        for key in list(os.environ):
+            if key.startswith("WIKI_ONNX_") or key == "WIKI_TOKENIZER":
+                del os.environ[key]
+        self.root = root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        wiki = root / "wiki/sources"
+        wiki.mkdir(parents=True)
+        self.page = wiki / "z.md"
+        self.page.write_bytes(("# 기록\r\n" + "early " * 140 + "late " * 14).encode())
+        (wiki / "a.md").write_text("early early late")
+        tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "early": 1, "late": 2, "query": 3}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        tokenizer.post_processor = processors.TemplateProcessing(single="[CLS] $A [SEP]",
+                                                                  special_tokens=[("[CLS]", 0), ("[SEP]", 0)])
+        tokenizer.save(str(root / "tokenizer.json"))
+        graph = helper.make_graph(
+            [helper.make_node("Gather", ["weights", "input_ids"], ["output"])], "test",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch", 16])],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, ["batch", 16, 2])],
+            [helper.make_tensor("weights", TensorProto.FLOAT, [4, 2], [0, 0, 1, 0, 0, 1, 0, 1])])
+        save_model(helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 13)]),
+                   root / "model.onnx")
+        self.config = dict(modelPath="model.onnx", tokenizerPath="tokenizer.json",
+                           documentPrefix="passage: ", maxSequenceLength=128)
+        prepare(root, self.config)
+        self.path = root / "state" / INDEX
+        self.engine = UnifiedRetrieval(root, profile="ko_precision")
+
+    def test_live_batch_and_late_read_agree_after_opt_in(self):
+        before = index_identity(self.root)
+        primary = prepare_semantic(self.root, ["query"], 1)["query"]
+        self.assertEqual(primary[0]["path"], "wiki/sources/a.md")
+        self.assertFalse(self.path.exists())
+        info = build_passages(self.root)
+        self.assertEqual(info["tokenLimit"], 16)
+        questions = [{"expected_evidence": [{"path": "wiki/sources/z.md", "text": text}
+                                             for text in ("early early", "late late")]}]
+        self.assertEqual(token_coverage(self.root, questions), {"quotes": 2, "primary": 1, "combined": 2})
+        self.assertNotEqual(before, index_identity(self.root))
+        self.assertEqual(info["extendedChunks"], 1)
+        self.assertGreater(info["windows"], info["embedded"])
+        after = prepare_semantic(self.root, ["query"], 1)["query"]
+        self.assertEqual(after[0]["path"], "wiki/sources/z.md")
+        self.assertEqual(len(after), 2)
+        live, warn = WikiBootstrapBinding.query_semantic(self.root, "query", 1)
+        self.assertEqual(live, after)
+        self.assertIsNone(warn)
+        result = self.engine.search("query", limit=1)
+        self.assertEqual(result.metadata["passageHits"], 1)
+        hit = result.candidates[0]
+        excerpt = self.engine.read_document(hit.path, limit=80, focus_query="query", focus_hint=hit.passage)
+        self.assertIn("late late", excerpt.excerpt)
+        self.assertTrue(self.engine.verify_receipt(excerpt)[0])
+        self.assertEqual(self.engine.read_document(hit.path, offset=4, limit=50, focus_hint=hit.passage).offset, 4)
+        disabled = rebuild_onnx_vectors(self.root, passages=False)
+        self.assertEqual(disabled["status"], "ready")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(primary, prepare_semantic(self.root, ["query"], 1)["query"])
+
+    def test_preserve_on_refresh_reuse_change_and_explicit_disable(self):
+        first = rebuild_onnx_vectors(self.root, passages=True)
+        self.assertEqual(first["onnx"]["status"]["passages"]["state"], "indexed")
+        with patch.object(passage_index, "_plan", wraps=passage_index._plan) as plan:
+            again = build_passages(self.root)
+            self.assertEqual(again["embedded"], 0)
+            self.assertEqual(plan.call_count, 1)  # only the page with no overflow
+        self.page.write_bytes(self.page.read_bytes() + b"early early")
+        self.assertEqual(WikiBootstrapBinding.probe_onnx_status(self.root)["passages"]["state"], "stale")
+        update = refresh_wiki_retrieval_index(self.root)
+        self.assertGreater(update["passages"]["reused"], 0)
+        self.assertGreater(update["passages"]["embedded"], 0)
+        save_onnx_config(self.root, {**self.config, "documentPrefix": "new: "})
+        self.assertGreater(rebuild_onnx_vectors(self.root)["passages"]["embedded"], 0)
+
+    def test_failed_rebuild_is_atomic_and_late_corruption_discards_earlier_hits(self):
+        build_passages(self.root)
+        saved = self.path.read_bytes()
+        with patch("studio.core.passage_index._build", side_effect=RuntimeError("stopped")):
+            with self.assertRaisesRegex(RuntimeError, "stopped"):
+                build_passages(self.root)
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertFalse(list(self.path.parent.glob(".passages-*")))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM passages WHERE rowid=1")
+        with patch("studio.core.vector_search._BLOCK_ROWS", 1):
+            result = self.engine.search("query", limit=2)
+        self.assertEqual(result.metadata["passageHits"], 0)
+        self.assertEqual(result.candidates[0].path, "wiki/sources/a.md")
+        self.assertTrue(result.metadata["onnxUsed"])
+        self.assertTrue(result.warnings)
+        self.assertGreater(build_passages(self.root)["embedded"], 0)
+
+    def test_previous_passages_cannot_be_used_after_a_primary_only_refresh(self):
+        build_passages(self.root)
+        self.page.write_text("early " * 30 + "late " * 9)
+        with patch("studio.core.retrieval_refresh.build_passages", side_effect=ValueError("interrupted")):
+            report = refresh_wiki_retrieval_index(self.root)
+        self.assertEqual(report["passages"]["error"], "interrupted")
+        self.assertEqual(report["semanticStatus"], "ready")
+        result = self.engine.search("query")
+        self.assertTrue(result.metadata["onnxUsed"])
+        self.assertFalse(result.metadata["passageHits"])
+        self.assertTrue(result.warnings)
+        self.assertEqual(WikiBootstrapBinding.probe_onnx_status(self.root)["passages"]["state"], "stale")
+
+    def test_same_stat_edit_cannot_publish_a_stale_extension(self):
+        original = passage_index._build
+        def change(*args):
+            result = original(*args)
+            stamp = self.page.stat()
+            self.page.write_bytes(self.page.read_bytes().replace(b"late", b"past"))
+            os.utime(self.page, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return result
+        with patch.object(passage_index, "_build", side_effect=change):
+            with self.assertRaisesRegex(ValueError, "contents changed"):
+                build_passages(self.root)
+        self.assertFalse(self.path.exists())
+
+    def test_dynamic_left_padding_must_not_hide_the_final_tokens(self):
+        from tokenizers import Tokenizer
+        path = self.root / "tokenizer.json"
+        tokenizer = Tokenizer.from_file(str(path))
+        tokenizer.enable_padding(direction="left", length=5)
+        tokenizer.save(str(path))
+        provider = SimpleNamespace(tokenizer_path=path, _fixed_width=None, max_sequence_length=4,
+                                   tokenizer_identity="tok:" + hashlib.sha256(path.read_bytes()).hexdigest())
+        with self.assertRaisesRegex(ValueError, "left padding"):
+            passage_index._unrestricted(provider)
+
+    def test_symlinked_secondary_index_never_followed(self):
+        other = self.root / "other"
+        other.write_bytes(b"unrelated")
+        self.path.symlink_to(other)
+        with self.assertRaises(ValueError):
+            build_passages(self.root)
+        self.assertTrue(self.engine.search("query").warnings)
+        self.assertEqual(rebuild_onnx_vectors(self.root, passages=False)["status"], "error")
+        self.assertEqual(other.read_bytes(), b"unrelated")
+
+    def test_nearly_tied_tail_does_not_replace_page_level_hit(self):
+        from studio.core.vector_search import _merge_block
+        import numpy as np
+        mod = WikiBootstrapBinding._load_module(self.root)
+        vector = mod.pack_vector([1., 0.])
+        row = dict(path="wiki/sources/z.md", page_id="z", chunk_index=1, vector=vector,
+                   embeds_text=True, passage_hash="digest", vector_fingerprint=hashlib.sha256(vector).hexdigest())
+        original = dict(path="wiki/sources/a.md", page_id="a", chunk_index=0, semantic_score=.99)
+        results = _merge_block([original], [row], np.array([1.]), [1., 0.], 0, 2, mod)
+        self.assertEqual(results[0], original)
+        self.assertEqual(results[1]["passage_cosine"], 1.)

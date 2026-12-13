@@ -14,6 +14,7 @@ from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
 from studio.core.retrieval import DocumentInventory, ReadReceipt, UnifiedRetrieval
+from studio.core.passage_windows import PassageRef
 from studio.core.skills import SkillLoader
 from studio.graphs.state import ChatState, GraphEvent
 
@@ -180,7 +181,7 @@ class WikiChatGraph:
         return state
 
     def hybrid_retrieve(
-        self, state: ChatState, *, history: list[dict] | None = None, hints: dict[str, str] | None = None,
+        self, state: ChatState, *, history: list[dict] | None = None, hints: dict[str, str | PassageRef] | None = None,
         inventory: DocumentInventory | None = None,
     ) -> tuple[ChatState, list[GraphEvent]]:
         events: list[GraphEvent] = []
@@ -195,8 +196,8 @@ class WikiChatGraph:
             for label in result.metadata.get("candidateSources", {}).get(cand.path, [cand.source]):
                 if label not in labels:
                     labels.append(label)
-            if hints is not None and cand.snippet:
-                hints.setdefault(cand.path, cand.snippet)
+            if hints is not None and (cand.passage or cand.snippet):
+                hints.setdefault(cand.path, cand.passage or cand.snippet)
         if state.intent == "overview":
             seeds = [p for p in ("wiki/_meta/index.md", "README.md", "README.ko.md", "AGENTS.md") if p in inv]
             merged: list[str] = list(seeds)
@@ -244,7 +245,7 @@ class WikiChatGraph:
                 lanes["scan"] = int(lanes.get("scan", 0)) + 1
 
         meta = getattr(result, "metadata", None) or {}
-        for key in ("onnxUsed", "searchProfile", "searchProfileLabel"):
+        for key in ("onnxUsed", "passageHits", "searchProfile", "searchProfileLabel"):
             if key in meta:
                 state.retrieval_usage[key] = meta[key]
         if meta.get("fusionMode"):
@@ -273,7 +274,7 @@ class WikiChatGraph:
         state: ChatState,
         *,
         cancel_event: threading.Event | None = None,
-        hints: dict[str, str] | None = None,
+        hints: dict[str, str | PassageRef] | None = None,
         inventory: DocumentInventory | None = None,
     ) -> tuple[ChatState, dict[str, ReadReceipt], list[GraphEvent]]:
         events: list[GraphEvent] = []

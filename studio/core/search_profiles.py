@@ -90,7 +90,7 @@ class LocalScores:
 def index_identity(root: Path) -> str:
     """Bind a promoted profile to the local index generation and embedding settings."""
     identity = hashlib.sha256()
-    for name in ("retrieval_config.json", "wiki_index.sqlite", "raw_index.sqlite", "studio_search.sqlite"):
+    for name in ("retrieval_config.json", "wiki_index.sqlite", "raw_index.sqlite", "studio_search.sqlite", "studio_passages.sqlite"):
         path = root / "state" / name
         if path.is_symlink():
             raise ValueError("Unexpected symlink in search state")

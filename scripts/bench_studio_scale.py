@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from math import ceil
@@ -26,7 +26,8 @@ from studio.core.eval_vectors import prepare_semantic  # noqa: E402
 from studio.core.evidence_check import assess_evidence  # noqa: E402
 from studio.core.llm import CallableLLMClient  # noqa: E402
 from studio.core.onnx_config import load_onnx_config_state  # noqa: E402
-from studio.core.retrieval import UnifiedRetrieval  # noqa: E402
+from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding  # noqa: E402
+from studio.core.passage_index import passage_blocks  # noqa: E402
 from studio.core.search_profiles import PROFILES  # noqa: E402
 from studio.graphs.chat_graph import WikiChatGraph  # noqa: E402
 from studio.graphs.state import ChatState  # noqa: E402
@@ -170,8 +171,63 @@ def _work_questions(file: Path, inventory) -> list[dict]:
     return rows
 
 
+def token_coverage(root: Path, rows: list[dict]) -> dict:
+    """Count literal labels inside a single actual model input, independently of ranking."""
+    wanted = defaultdict(set)
+    for row in rows:
+        for item in row.get("expected_evidence", []):
+            wanted[item["path"]].add(item["text"])
+    mod = WikiBootstrapBinding._load_module(root)
+    if mod is None:
+        raise ValueError("Missing ONNX binding")
+    primary, overflow = set(), set()
+    inventory = UnifiedRetrieval(root).inventory()
+
+    def credit(path, text, found):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        found.update((path, quote) for quote in wanted[path] if quote in text)
+
+    config = mod.resolve_onnx_config(root, argparse.Namespace())
+    with closing(mod.open_current_index(root)) as conn, closing(mod.provider_from_config(config)) as provider:
+        provider._load()
+        tokenizer = provider._tokenizer
+        prefix = provider.document_prefix
+        conn.execute("BEGIN")
+        dims = None
+        for row in conn.execute("""
+            SELECT p.path,c.content,e.dimensions FROM chunks c
+            JOIN documents d ON d.id=c.document_id JOIN pages p ON p.id=d.page_id
+            JOIN chunk_embeddings e ON e.chunk_id=c.id AND e.chunk_hash=c.content_hash
+            WHERE e.model_identity=? AND e.tokenizer_identity=? AND e.preprocessing_identity=?
+        """, (provider.model_identity, provider.tokenizer_identity, provider.preprocessing_identity)):
+            dims = row["dimensions"]
+            if row["path"] in wanted:
+                encoded = tokenizer.encode(prefix + row["content"])
+                limit = provider._fixed_width or provider.max_sequence_length
+                end = max((b for _, b in encoded.offsets[:limit]), default=0) - len(prefix)
+                credit(row["path"], row["content"][:max(0, end)], primary)
+        if dims is None:
+            raise ValueError("No matching primary vectors")
+        pages = {}
+        for block in passage_blocks(conn, provider, dims, 1024):
+            for row in block:
+                path = row["path"]
+                if path not in wanted:
+                    continue
+                if path not in pages:
+                    pages[path] = inventory[path].read_bytes()
+                text = pages[path][row["byte_start"]:row["byte_end"]]
+                if hashlib.sha256(text).hexdigest() != row["passage_hash"]:
+                    raise ValueError("Stale passage reference")
+                credit(path, text.decode(), overflow)
+        provider.verify_artifacts(before_use=True)
+    labels = [(q["path"], q["text"]) for row in rows for q in row.get("expected_evidence", [])]
+    return {"quotes": len(labels), "primary": sum(x in primary for x in labels),
+            "combined": sum(x in primary or x in overflow for x in labels)}
+
+
 def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negatives: bool = False,
-            questions: Path | None = None, private: bool = False):
+            questions: Path | None = None, private: bool = False, coverage: bool = False):
     if split not in ("train", "holdout") or not profiles or not 0 <= live <= 48:
         raise ValueError("Invalid evaluation settings")
     inventory = UnifiedRetrieval(root).inventory()
@@ -195,6 +251,8 @@ def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negat
     prepared_ms = round((perf_counter() - start) * 1000, 2)
     output = {"split": split, "questions": len(rows), "rerank": False, "topK": 5,
               "semanticPrepMs": prepared_ms, "profiles": {}}
+    if coverage:
+        output["tokenCoverage"] = token_coverage(root, rows)
     for name in profiles:
         diagnostics = _RankDiagnostics(rows)
         retrieval = UnifiedRetrieval(root, profile=name, rerank=False,
@@ -244,6 +302,7 @@ def main():
     p.add_argument("--size", type=int, help="Total pages, 0 for the original 48 only")
     p.add_argument("--profile", action="append", choices=tuple(PROFILES))
     p.add_argument("--split", choices=("train", "holdout"))
+    p.add_argument("--token-coverage", action="store_true", help="Check full quotes in primary and overflow inputs")
     p.add_argument("--negative", action="store_true", help="Also measure unanswerable questions")
     p.add_argument("--live", type=int, default=0, help="Run a separate live latency sample of up to 48 questions")
     args = p.parse_args()
@@ -256,7 +315,8 @@ def main():
     try:
         with staged(args) as (root, manifest):
             result = measure(root, args.split or "train", args.profile or defaults, live=args.live,
-                             negatives=args.negative, questions=args.questions, private=bool(args.work_root))
+                             negatives=args.negative, questions=args.questions, private=bool(args.work_root),
+                             coverage=args.token_coverage)
             print(json.dumps({"corpus": manifest, **result}, ensure_ascii=False, indent=2))
     except (OSError, ValueError) as exc:
         if args.work_root:

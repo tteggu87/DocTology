@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Token windows](../../studio/core/passage_windows.py) count the configured prefix and special tokens. [The optional passage index](../../studio/core/passage_index.py) tracks extra ONNX inputs in derived SQLite state. Its stored byte ranges are checked against current Markdown before a read.
+
 - [Field scoring](../../studio/core/precision.py) weights nearby concepts and titles for the optional large-wiki search policy before [lexical and vector fusion](../../studio/core/sleek_ranking.py). It also locates compact read windows in the original Markdown. The [local wiki query operator](../../.agents/skills/llm-wiki-query/scripts/wiki_query.py) resolves the same saved ONNX configuration but uses its own ranking policy.
 
 - [Technical concepts](../../studio/core/technical_terms.py) and [blocked vector scoring](../../studio/core/vector_search.py) contribute search candidates. [Evidence checks](../../studio/core/evidence_check.py) assess the live excerpts before generation. [Scale fixtures](../../scripts/studio_scale_corpus.py) build temporary evaluation workspaces.

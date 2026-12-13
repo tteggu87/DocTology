@@ -233,7 +233,7 @@ def clear_onnx_config(workspace_root: Path) -> dict[str, Any]:
         return load_onnx_config_state(workspace_root)
 
 
-def rebuild_onnx_vectors(workspace_root: Path) -> dict[str, Any]:
+def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
     if not (workspace_root / _SCHEMA).is_file():
         return {"status": "skipped", "reason": "sqlite_not_configured",
                 "error": "이 워크스페이스에는 SQLite 검색 스키마가 구성되어 있지 않습니다."}
@@ -246,12 +246,15 @@ def rebuild_onnx_vectors(workspace_root: Path) -> dict[str, Any]:
         if not status["modelPresent"]:
             return {"status": "error", "error": f"ONNX 모델과 토크나이저 설정을 확인하세요. ({status['reason']})"}
         t0 = time.monotonic()
-        refresh = refresh_wiki_retrieval_index(workspace_root)
+        refresh = refresh_wiki_retrieval_index(workspace_root, passages=passages)
         if refresh["status"] != "refreshed":
             return {"status": "error", "error": refresh.get("error") or refresh["reason"]}
         if refresh["semanticStatus"] != "ready":
             return {"status": "error", "error": refresh["semanticReason"] or "semantic_index_not_ready"}
-        return {"status": "ready", "pages": refresh["pages"], "chunks": refresh["chunks"],
+        details = refresh.get("passages")
+        if details and "error" in details:
+            return {"status": "error", "error": "기본 색인 완료, 긴 문서 색인 실패 · " + details["error"]}
+        return {"status": "ready", "passages": details, "pages": refresh["pages"], "chunks": refresh["chunks"],
                 "vectors": refresh["embedded"] + refresh["reused"], "dimensions": refresh["dimensions"],
                 "model": status["model"], "durationMs": round((time.monotonic() - t0) * 1000),
                 "onnx": load_onnx_config_state(workspace_root)}

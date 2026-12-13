@@ -20,6 +20,8 @@ from typing import Any, Callable
 import unicodedata
 
 from studio.core.query_terms import expanded_terms, identifier_span
+from studio.core.passage_windows import PassageRef
+from studio.core.passage_index import INDEX as PASSAGE_INDEX, passage_status
 from studio.core.precision import FieldScores, passage_offset
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
@@ -77,6 +79,7 @@ class SearchCandidate:
     source: str
     snippet: str = ""
     origin: str = "primary"
+    passage: PassageRef | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +263,8 @@ class WikiBootstrapBinding:
             "vectorsRows": 0, "vectors": 0, "model": None,
             "modelPath": "", "tokenizerPath": "", "reason": "onnx_not_configured",
         }
+        extension = workspace_root / "state" / PASSAGE_INDEX
+        status["passages"] = {"state": "stale" if extension.exists() or extension.is_symlink() else "off"}
         mod = cls._load_module(workspace_root)
         if mod is None:
             return {**status, "state": "unavailable", "reason": "skill_binding_missing"}
@@ -304,6 +309,9 @@ class WikiBootstrapBinding:
         # The canonical provider identifies artifacts without creating an inference session.
         try:
             with closing(mod.provider_from_config(config)) as provider:
+                if status["passages"]["state"] != "off":
+                    with closing(mod.open_index(workspace_root)) as conn:
+                        status["passages"] = passage_status(conn, provider)
                 expected = (provider.model_identity, provider.tokenizer_identity, provider.preprocessing_identity)
             if expected not in cohorts:
                 return {**status, "state": "stale", "reason": "onnx_vector_identity_mismatch"}
@@ -569,6 +577,7 @@ class UnifiedRetrieval:
         query: str,
         inv: Mapping[str, Path],
         limit: int,
+        passages: dict[str, PassageRef] | None = None,
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
         if not query.strip():
             return {}, []
@@ -586,6 +595,8 @@ class UnifiedRetrieval:
                 warnings.append(warn)
 
         hits: dict[str, RankedCandidate] = {}
+        if raw_rows and raw_rows[0].get("passage_unavailable"):
+            warnings.append("긴 문서 구간 색인을 확인할 수 없어 기본 벡터만 사용했습니다.")
         for row in raw_rows:
             rel = str(row.get("path") or "").replace("\\", "/").lstrip("/")
             if rel not in inv:
@@ -597,6 +608,11 @@ class UnifiedRetrieval:
             snippet = str(row.get("snippet") or row.get("heading_path") or "")
             existing = hits.get(rel)
             if existing is None or score > existing.score:
+                if passages is not None:
+                    passages.pop(rel, None)
+                    if (row.get("passage_hash") and type(row.get("byte_start")) is int
+                            and type(row.get("byte_end")) is int):
+                        passages[rel] = PassageRef(row["byte_start"], row["byte_end"], row["passage_hash"])
                 hits[rel] = RankedCandidate(
                     path=rel,
                     title=title,
@@ -657,7 +673,10 @@ class UnifiedRetrieval:
             lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
         probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
         sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
-        semantic_hits, sem_warnings = self._probe_semantic_candidates(query, inv, max(limit, 20) if precise else limit)
+        passages: dict[str, PassageRef] = {}
+        semantic_hits, sem_warnings = self._probe_semantic_candidates(
+            query, inv, max(limit, 20) if precise else limit, passages
+        )
         warnings.extend(sem_warnings)
 
         # File names are already in the inventory. An explicitly named file
@@ -844,11 +863,13 @@ class UnifiedRetrieval:
                 source=c.source,
                 snippet=c.snippet,
                 origin=c.origin,
+                passage=passages.get(c.path),
             )
             for c in outcome.candidates
         ]
         meta = {
             "scanLimited": scan_limited,
+            "passageHits": sum(c.passage is not None for c in candidates),
             **trace,
             # Keep all contributing paths through retrieval, even when fusion
             # assigns one winning lane to a document. No document body is retained.
@@ -915,7 +936,7 @@ class UnifiedRetrieval:
 
     def read_document(
         self, relative_path: str, *, offset: int = 0, limit: int = 10000,
-        focus_query: str = "", focus_hint: str = "",
+        focus_query: str = "", focus_hint: str | PassageRef = "",
         inventory: DocumentInventory | None = None,
     ) -> ReadReceipt:
         norm = str(relative_path).replace("\\", "/").lstrip("/")
@@ -934,9 +955,19 @@ class UnifiedRetrieval:
         safe_limit = max(1, min(int(limit), 50000))
         if not safe_offset and (focus_query or focus_hint):
             profile = self.search_profile()["id"]
-            safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint,
+            passage = focus_hint if isinstance(focus_hint, PassageRef) else None
+            safe_offset = _focused_offset(text, safe_limit, focus_query, "" if passage else focus_hint,
                                           korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision"),
                                           precision=profile == "ko_precision")
+            if passage and len(text) > safe_limit:
+                center = passage.center(raw)
+                if center is not None:
+                    # Never test ID boundaries on a clipped excerpt. Keep
+                    # a lexical window when it already covers the central hit.
+                    exact = any(identifier_span(t, text) for t in _extract_terms(focus_query))
+                    near = safe_offset + safe_limit // 4 <= center < safe_offset + 3 * safe_limit // 4
+                    if not exact and not near:
+                        safe_offset = min(len(text) - safe_limit, max(0, center - safe_limit // 2))
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
         links = []

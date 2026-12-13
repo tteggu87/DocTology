@@ -7,9 +7,14 @@ import hashlib
 import math
 import sqlite3
 
+from studio.core.passage_index import passage_blocks
+
 # Avoid importing NumPy on the small-index path. ONNX normally already has it.
 _MIN_CHUNKS = 256
 _BLOCK_ROWS = 4096
+# An extra window has many more chances to match by accident than the
+# original document input. Keep the latter unless a tail is clearly stronger.
+_PASSAGE_MARGIN = .065
 
 
 class _Rows:
@@ -83,6 +88,9 @@ def _merge_block(previous: list[dict], rows: list[sqlite3.Row], scores, query: l
         for key in ("vector", "vector_fingerprint", "embeds_text"):
             del result[key]
         result["semantic_score"] = exact[packed]
+        if result.get("passage_hash"):
+            result["passage_cosine"] = exact[packed]
+            result["semantic_score"] -= _PASSAGE_MARGIN
         previous.append(result)
     previous.sort(key=lambda item: (-item["semantic_score"], item["path"], item["chunk_index"]))
     best = {}
@@ -108,11 +116,12 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
         except ImportError:
             pass
     if np is None:
-        return {
+        results = {
             q: mod.semantic_rows(reads, vector, provider.model_identity, provider.tokenizer_identity,
                                  limit, provider.preprocessing_identity)
             for q, vector in vectors.items()
         }
+        return _include_passages(conn, provider, mod, vectors, results, limit)
 
     normalized = {q: mod.normalize_vector(vector) for q, vector in vectors.items()}
     dimensions = len(next(iter(normalized.values())))
@@ -151,7 +160,34 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
         raise mod.SemanticLaneUnavailable("no current vectors match the model, tokenizer, and query dimensions")
     if covered != count:
         raise mod.SemanticLaneUnavailable(f"semantic vector cohort is incomplete ({covered}/{count} chunks)")
-    return results
+    return _include_passages(conn, provider, mod, vectors, results, limit)
+
+
+def _include_passages(conn, provider, mod, vectors, primary, limit):
+    """Stage all additional hits privately until every overflow block validates."""
+    if limit <= 0:
+        return primary
+    dimensions = len(next(iter(vectors.values())))
+    merged = None
+    try:
+        for rows in passage_blocks(conn, provider, dimensions, _BLOCK_ROWS):
+            import numpy as np
+            if merged is None:
+                merged = {q: list(rows) for q, rows in primary.items()}
+                normalized = {q: mod.normalize_vector(v) for q, v in vectors.items()}
+            matrix = _validated_block(rows, dimensions, mod, np)
+            tolerance = 8 * dimensions * math.ulp(1.) * math.sqrt(dimensions) * float(np.abs(matrix).max())
+            for q, query in normalized.items():
+                scores = np.einsum("ij,j->i", matrix, query, dtype=np.float64)
+                merged[q] = _merge_block(merged[q], rows, scores, query, tolerance, limit, mod)
+    except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError, ImportError,
+            sqlite3.Error, mod.SemanticLaneUnavailable):
+        # The checked primary cohort is still usable. A partial supplement isn't.
+        for hits in primary.values():
+            if hits:
+                hits[0]["passage_unavailable"] = True
+        return primary
+    return merged or primary
 
 
 def semantic_candidates(conn: sqlite3.Connection, args: argparse.Namespace, config, mod) -> list[dict]:
