@@ -65,8 +65,8 @@ class LLMSettingsTest(unittest.TestCase):
         self.start_server(self.remote)
         return f"http://127.0.0.1:{self.remote.server_port}/v1"
 
-    def studio(self, llm=None):
-        self.app = StudioServerApp(workspace_root=self.root, llm=llm or CallableLLMClient(lambda req: "ok"))
+    def studio(self, llm=None, *, mode="wiki"):
+        self.app = StudioServerApp(workspace_root=self.root, mode=mode, llm=llm or CallableLLMClient(lambda req: "ok"))
         self.addCleanup(self.app.close)
         server = create_server(self.app)
         self.port = server.server_port
@@ -85,6 +85,16 @@ class LLMSettingsTest(unittest.TestCase):
             return resp.status, json.loads(data)
         finally:
             conn.close()
+
+    def test_project_settings_are_session_only_even_for_older_clients(self):
+        self.studio(OpenAICompatibleClient("http://localhost/v1"), mode="project")
+        status, config = self.request("llm/config", {"defaultModel": "temporary", "apiKey": "sample"})
+        self.assertEqual((status, config["source"]), (200, "runtime"))
+        self.assertEqual(self.request("llm/config", {"persist": True, "defaultModel": "bad"})[0], 403)
+        self.assertEqual(self.request("llm/config")[1], config)
+        status, config = self.request("llm/config", {"persist": False, "clearApiKey": True})
+        self.assertEqual((status, config["hasApiKey"]), (200, False))
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_http_settings_preserve_clear_and_mask_keys(self):
         url = self.provider()

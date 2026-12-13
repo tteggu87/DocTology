@@ -9,6 +9,7 @@ import threading
 import unittest
 
 from studio.api.server import StudioServerApp, create_server
+from studio.core import kordoc, local_ocr
 from studio.core.gates import file_digest
 from studio.core.llm import CallableLLMClient, OpenAICompatibleClient
 
@@ -271,6 +272,8 @@ class TestStudioPowerups(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(health, {
             "status": "ok", "mode": "wiki", "workspaceRoot": str(self.root), "tokenRequired": True,
+            "extraction": {"kordoc": kordoc.engine_identity(), "ocr": local_ocr.ocr_identity()},
+            "rerank": self.app.retrieval.rerank,
             "llm": {"provider": "openai-compatible", "defaultModel": "model-a", "baseUrl": "https://example.org",
                     "configured": True, "defaultReasoningEffort": "", "hasApiKey": True}})
         self.app.llm = OpenAICompatibleClient("https://api.openai.com/v1", default_model="model-a")

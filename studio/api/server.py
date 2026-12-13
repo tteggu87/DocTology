@@ -23,10 +23,13 @@ from typing import Any, Iterable
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 import uuid
 
+from studio.core import kordoc, local_ocr
 from studio.core.checkpoint import create_checkpointer
+from studio.core.impact import source_impact
 from studio.core.extractors import (
     ALL_INTAKE_EXTS, CONVERTIBLE_SOURCE_EXTS, MAX_BINARY_FILE_BYTES, TEXT_SOURCE_EXTS,
-    companion_extracted_relpath, extract_to_markdown, parse_original_source_meta,
+    body_digest_matches, companion_extracted_relpath, extract_to_markdown,
+    extraction_issues, parse_original_source_meta,
 )
 from studio.core.gates import file_digest, validate_source_path
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
@@ -35,6 +38,7 @@ from studio.core.onnx_config import (
 )
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.skills import SkillLoader
+from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
 from studio.graphs.chat_graph import WikiChatGraph
 from studio.graphs.ingest_graph import WikiIngestGraph, unit_drafted_event
@@ -277,7 +281,30 @@ def _staged_bytes(base: Path, parent: int | None, data: bytes):
             handle.write(data)
         yield temp
     finally:
-        os.unlink(temp, dir_fd=parent)
+        try:
+            os.unlink(temp, dir_fd=parent)
+        except FileNotFoundError:
+            pass  # An atomic refresh may have moved the staged file into place.
+
+
+def _extraction_details(root: Path, relative: str, meta: dict[str, Any] | None) -> dict[str, Any]:
+    """The live original and companion determine whether the displayed extraction is usable."""
+    try:
+        issues = extraction_issues(root, relative)
+    except (OSError, ValueError):
+        issues = ["INVALID_EXTRACTION_META"]
+    if not meta and not issues:
+        return {}
+    meta = meta or {}
+    return {
+        "pageCount": meta.get("page_count", meta.get("slide_count")),
+        "pageMode": meta.get("page_mode", "unknown"),
+        "extractionStatus": "partial" if issues else meta.get("extraction_status", "unknown"),
+        "extractionVersion": meta.get("extraction_version"),
+        "extractionEngine": meta.get("extraction_engine"),
+        "extractionWarnings": meta.get("extraction_warnings", []),
+        "extractionIssues": issues,
+    }
 
 
 def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) -> dict[str, Any]:
@@ -317,18 +344,25 @@ def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) ->
 
             companion = base / companion_extracted_relpath(name)
             result.update(path=companion_extracted_relpath(rel), originalPath=rel, sourceFormat=relative.suffix[1:].lower())
+            previous = previous_meta = None
             try:
                 previous = _read_intake_file(companion, parent, _MAX_FILE_BYTES)
+                prior_text = previous.decode("utf-8")
             except FileNotFoundError:
                 pass
             except ValueError:
                 continue  # An unrelated entry occupies the companion's name.
             else:
-                meta = parse_original_source_meta(previous[:24000].decode("utf-8", errors="replace"))
-                if existing and meta and meta["original_source"] == rel and meta.get("original_sha256") == digest:
-                    return {**result, "skipped": True, "sha256": "sha256:" + hashlib.sha256(previous).hexdigest(),
-                            "pageCount": meta.get("page_count", meta.get("slide_count"))}
-                continue
+                previous_meta = parse_original_source_meta(prior_text)
+                if not (existing and previous_meta and previous_meta["original_source"] == rel
+                        and previous_meta.get("original_sha256") == digest and body_digest_matches(prior_text)):
+                    # An old unverified companion or a user's edits must survive re-import.
+                    continue
+                if previous_meta.get("extraction_status") == "complete":
+                    details = _extraction_details(root, result["path"], previous_meta)
+                    if not details["extractionIssues"]:
+                        return {**result, **details, "skipped": True,
+                                "sha256": "sha256:" + hashlib.sha256(previous).hexdigest()}
 
             # Extract from the exact submitted snapshot, never reopen a swappable workspace path in a converter.
             with tempfile.TemporaryDirectory() as staging:
@@ -336,18 +370,34 @@ def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) ->
                 snapshot.write_bytes(data)
                 extraction = extract_to_markdown(snapshot, rel)
             markdown = extraction["markdown"].encode("utf-8")
+            if (previous_meta and previous_meta.get("extraction_status") == "complete"
+                    and extraction["extractionStatus"] != "complete"):
+                raise ValueError("Re-extraction is incomplete. Previous companion preserved.")
+            meta = parse_original_source_meta(extraction["markdown"])
+            result["sha256"] = "sha256:" + hashlib.sha256(markdown).hexdigest()
             with _staged_bytes(base, parent, markdown) as staged_markdown:
-                if not existing:
-                    with _staged_bytes(base, parent, data) as temp:
-                        os.link(temp, dest, src_dir_fd=parent, dst_dir_fd=parent)
-                try:
-                    os.link(staged_markdown, companion, src_dir_fd=parent, dst_dir_fd=parent)
-                except OSError:
+                if existing and _read_intake_file(dest, parent, _intake_limit(relative)) != data:
+                    raise ValueError("Original changed during extraction. Please re-import the current file.")
+                if previous is not None:
+                    # Recheck after the (possibly slow) conversion, before replacing only our generated file.
+                    if _read_intake_file(companion, parent, _MAX_FILE_BYTES) != previous:
+                        raise ValueError("Companion changed during extraction. Edits were preserved.")
+                    if previous == markdown:
+                        result["skipped"] = True
+                    else:
+                        os.replace(staged_markdown, companion, src_dir_fd=parent, dst_dir_fd=parent)
+                        result["reextracted"] = True
+                else:
                     if not existing:
-                        os.unlink(dest, dir_fd=parent)
-                    raise
-            return {**result, "sha256": "sha256:" + hashlib.sha256(markdown).hexdigest(),
-                    "pageCount": extraction["pageCount"]}
+                        with _staged_bytes(base, parent, data) as temp:
+                            os.link(temp, dest, src_dir_fd=parent, dst_dir_fd=parent)
+                    try:
+                        os.link(staged_markdown, companion, src_dir_fd=parent, dst_dir_fd=parent)
+                    except OSError:
+                        if not existing:
+                            os.unlink(dest, dir_fd=parent)
+                        raise
+            return {**result, **_extraction_details(root, result["path"], meta)}
 
 
 def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, Any]:
@@ -377,7 +427,7 @@ def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, An
             data.decode("utf-8")
     else:
         content = body.get("content")
-        if not isinstance(content, str) or ext not in TEXT_SOURCE_EXTS | {".csv", ".html", ".htm", ".rtf"}:
+        if not isinstance(content, str) or ext not in TEXT_SOURCE_EXTS | {".csv", ".html", ".htm", ".rtf", ".hml", ".hwpml"}:
             raise ValueError("Provide contentBase64 for binary documents or content for text")
         data = content.encode("utf-8")
     if len(data) > limit:
@@ -389,7 +439,7 @@ def _record_intake(report: dict, category: str, entry: dict) -> None:
     if entry.get("skipped"):
         skipped = {"path": entry["path"], "sha256": entry["sha256"], "reason": "duplicate_hash"}
         if "originalPath" in entry:
-            skipped.update({key: entry[key] for key in ("originalPath", "sourceFormat", "pageCount", "size")})
+            skipped.update({key: value for key, value in entry.items() if key != "skipped"})
         report["skipped"].append(skipped)
     else:
         report[category].append(entry)
@@ -538,10 +588,30 @@ def _original_file(root: Path, path: str, meta: dict[str, Any]) -> dict[str, Any
     fmt = original.suffix.lower().lstrip(".")
     url = "/api/v2/files/raw?" + urlencode({"path": path})
     return {"path": path, "format": fmt, "pageCount": meta.get("page_count", meta.get("slide_count")),
+            "pageMode": meta.get("page_mode", "unknown"),
+            "originalSha256": meta.get("original_sha256"),
             "inlinePreview": fmt == "pdf", "viewUrl": url, "downloadUrl": url + "&download=1"}
 
 
-def _read_document(app: "StudioServerApp", path: str) -> dict[str, Any]:
+_PREVIEW_CHARS = 24_000
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _focused_preview(text: str, focus: int) -> tuple[str, int, int]:
+    """Match the citation index's Unicode offsets and one-based splitlines numbering."""
+    focus = min(focus, len(text) - 1)  # A previously cited file may have shrunk.
+    start = max(0, min(focus - _PREVIEW_CHARS // 2, len(text) - _PREVIEW_CHARS))
+    if not start:
+        return text[:_PREVIEW_CHARS], 0, 1
+    # Prefer a complete first line, retaining the focus even in a very long line.
+    boundary = _LINE_BREAK.search(text, start - 1, focus)
+    if boundary:
+        start = boundary.end()
+    line = 1 + sum(1 for _ in _LINE_BREAK.finditer(text, 0, start))
+    return text[start:start + _PREVIEW_CHARS], start, line
+
+
+def _read_document(app: "StudioServerApp", path: str, *, focus_offset: int = 0) -> dict[str, Any]:
     root = app.workspace_root
     direct = path.startswith("raw/") and Path(path).suffix.lower() in CONVERTIBLE_SOURCE_EXTS
     original = None
@@ -553,20 +623,28 @@ def _read_document(app: "StudioServerApp", path: str) -> dict[str, Any]:
             title = Path(path).name
             content = f"# {title}\n\n[Open original document]({original['viewUrl']})\n"
             return {"path": path, "title": title, "sha256": hashlib.sha256(content.encode()).hexdigest(),
-                    "content": content, "totalChars": len(content), "truncated": False,
+                    "content": content, "totalChars": len(content), "truncated": False, "offset": 0, "firstLine": 1,
                     "originalFile": original, "relations": _document_relations(app, path)}
         _workspace_document(root, companion)
         read_path = companion
-    receipt = app.retrieval.read_document(read_path, limit=24000)
+    receipt = app.retrieval.read_document(read_path, limit=_PREVIEW_CHARS)
     meta = parse_original_source_meta(receipt.excerpt)
-    if meta and (not direct or meta["original_source"] == path):
+    content, offset, first_line = receipt.excerpt, 0, 1
+    if receipt.truncated and focus_offset > _PREVIEW_CHARS // 2:
+        text, reason = app.retrieval.verified_receipt_text(receipt)
+        if text is None:
+            raise ValueError(f"Document changed while loading preview: {reason}")
+        content, offset, first_line = _focused_preview(text, focus_offset)
+    if meta and companion_extracted_relpath(meta["original_source"]) == read_path:
         try:
             original = _original_file(root, meta["original_source"], meta)
         except (OSError, ValueError):
             pass
     result = {"path": path if direct else receipt.path, "title": receipt.title, "sha256": receipt.sha256,
-              "totalChars": receipt.total_chars, "truncated": receipt.truncated, "content": receipt.excerpt,
+              "totalChars": receipt.total_chars, "truncated": receipt.truncated, "content": content,
+              "offset": offset, "firstLine": first_line,
               "relations": _document_relations(app, receipt.path)}
+    result.update(_extraction_details(root, read_path, meta))
     if original:
         result["originalFile"] = original
     return result
@@ -582,6 +660,11 @@ def _open_native_file(abs_path: Path) -> None:
 
 
 _RAW_MIME = {
+    ".hwp": "application/x-hwp", ".hwpx": "application/hwp+zip",
+    ".hml": "text/plain; charset=utf-8", ".hwpml": "text/plain; charset=utf-8",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
     ".pdf": "application/pdf", ".doc": "application/msword", ".rtf": "application/rtf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -604,26 +687,7 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
             "summary": {"total": 0, "certified": 0, "needsAttention": 0, "progressPct": 0},
         }
 
-    runs = app.store.list_graph_runs(graph_id="wiki_ingest", limit=200)
-    latest_by_source: dict[str, dict[str, Any]] = {}
-    certified_by_source: dict[str, dict[str, Any]] = {}
-    for run in runs:
-        run_state = run.get("state") or {}
-        run_status = str(run.get("status") or "")
-        src_hashes = run_state.get("source_hashes") or {}
-        receipts_by_path = {str(r.get("rawPath")): r for r in (run_state.get("coverage_receipts") or [])}
-        for src_path, src_hash in src_hashes.items():
-            entry = {
-                "runId": run.get("id"),
-                "status": run_status,
-                "sha256": str(src_hash),
-                "receipt": receipts_by_path.get(src_path),
-            }
-            if src_path not in latest_by_source:
-                latest_by_source[src_path] = entry
-            if run_status == "certified" and src_path not in certified_by_source:
-                certified_by_source[src_path] = entry
-
+    outcomes = source_outcomes(app.workspace_root, app.store)
     items: list[dict[str, Any]] = []
     for dirpath, dirnames, filenames in os.walk(raw_dir, followlinks=False):
         cur = Path(dirpath)
@@ -639,30 +703,20 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                 if not fpath.is_file():
                     continue
                 with fpath.open("rb") as stream:
-                    meta = parse_original_source_meta(stream.read(8192).decode("utf-8", errors="replace"))
+                    meta = parse_original_source_meta(stream.read(24000).decode("utf-8", errors="replace"))
                 live_sha = file_digest(fpath)
                 size = fpath.stat().st_size
             except OSError:
                 continue
 
-            latest = latest_by_source.get(rel)
-            cert = certified_by_source.get(rel)
-            if latest and latest["status"] in {"interrupted", "failed"}:
+            outcome = outcomes.get(rel)
+            board_status = outcome.status(live_sha) if outcome else "new"
+            details = _extraction_details(app.workspace_root, rel, meta)
+            if details.get("extractionIssues"):
                 board_status = "needs_review"
-                ref = latest
-            elif cert and cert["sha256"] == live_sha:
-                board_status = "certified"
-                ref = cert
-            elif cert and cert["sha256"] != live_sha:
-                board_status = "changed"
-                ref = cert
-            else:
-                board_status = "new"
-                ref = latest
-
-            receipt = (ref or {}).get("receipt") or {}
+            receipt = outcome.receipt if outcome else {}
             original_info = {}
-            if meta:
+            if meta and companion_extracted_relpath(meta["original_source"]) == rel:
                 try:
                     source = _original_file(app.workspace_root, meta["original_source"], meta)
                     original_info = {"sourceFormat": source["format"], "originalPath": source["path"]}
@@ -671,11 +725,12 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
             items.append(
                 {
                     **original_info,
+                    **details,
                     "path": rel,
                     "size": size,
                     "sha256": live_sha,
                     "status": board_status,
-                    "lastRunId": (ref or {}).get("runId"),
+                    "lastRunId": outcome.run_id if outcome else None,
                     "totalUnits": receipt.get("totalUnits", 0),
                     "projectedUnits": receipt.get("projectedUnits", 0),
                     "omittedUnits": receipt.get("omittedUnits", 0),
@@ -762,9 +817,18 @@ def _promote_conversation_to_raw(app: "StudioServerApp", conv: dict[str, Any], *
     }
 
 
-def _list_workspace_files(workspace_root: Path, *, mode: str, limit: int = 500) -> list[dict[str, Any]]:
+def _list_workspace_files(
+    workspace_root: Path, *, mode: str, offset: int = 0, limit: int = 500, query: str = ""
+) -> dict[str, Any]:
+    """Filter the entire visible inventory while keeping only a single page in memory."""
+    import unicodedata
+
+    if offset < 0 or not 1 <= limit <= 500:
+        raise ValueError("offset must be non-negative and limit must be between 1 and 500")
+    needle = unicodedata.normalize("NFC", query.strip()).casefold()
     root = Path(workspace_root).resolve()
     files: list[dict[str, Any]] = []
+    total = matched = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur_dir = Path(dirpath)
         dirnames[:] = sorted(
@@ -774,22 +838,31 @@ def _list_workspace_files(workspace_root: Path, *, mode: str, limit: int = 500) 
             if fname.startswith("."):
                 continue
             fpath = cur_dir / fname
-            if fpath.is_symlink() or fpath.suffix.lower() not in _ALLOWED_EXTS:
+            if fpath.suffix.lower() not in _ALLOWED_EXTS:
                 continue
+            try:
+                info = fpath.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            total += 1
             rel = fpath.relative_to(root).as_posix()
+            if needle and needle not in unicodedata.normalize("NFC", rel).casefold():
+                continue
+            matched += 1
+            if matched <= offset or len(files) >= limit:
+                continue
             top = rel.split("/", 1)[0] if "/" in rel else "root"
             if mode == "wiki":
                 group = top if top in {"wiki", "raw", "docs"} else "other"
             else:
                 group = top if top in {"docs", "wiki"} else "project"
-            try:
-                size = fpath.stat().st_size
-            except OSError:
-                continue
-            files.append({"path": rel, "group": group, "size": size})
-            if len(files) >= limit:
-                return files
-    return files
+            files.append({"path": rel, "group": group, "size": info.st_size})
+    return {
+        "files": files, "total": total, "matched": matched, "offset": offset, "limit": limit,
+        "nextOffset": offset + limit if offset + limit < matched else None,
+    }
 
 
 class StudioServerApp:
@@ -808,7 +881,7 @@ class StudioServerApp:
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.mode = mode
-        self.retrieval = UnifiedRetrieval(self.workspace_root, mode=mode)
+        self.retrieval = UnifiedRetrieval(self.workspace_root, mode=mode, rerank=os.getenv("STUDIO_RERANK") == "1")
         self.llm = llm
         self._llm_lock = threading.Lock()
         self._llm_source = llm_source
@@ -858,7 +931,9 @@ class StudioServerApp:
         with self._llm_lock:
             candidate = self._resolve_llm_settings(body)
             config = candidate.private_config()
-            persist = body.get("persist", True)
+            persist = body.get("persist", self.mode == "wiki")
+            if persist and self.mode != "wiki":
+                raise PermissionError("Project mode only supports session-only LLM settings")
             if persist:
                 save_llm_config(self.workspace_root, config)
             if isinstance(self.llm, OpenAICompatibleClient):
@@ -1007,6 +1082,8 @@ def _make_handler(app: StudioServerApp):
                         "workspaceRoot": str(app.workspace_root),
                         "tokenRequired": True,
                         "llm": _llm_health(app.llm),
+                        "extraction": {"kordoc": kordoc.engine_identity(), "ocr": local_ocr.ocr_identity()},
+                        "rerank": app.retrieval.rerank,
                     }
                 )
             if route == "/api/v2/session":
@@ -1027,8 +1104,17 @@ def _make_handler(app: StudioServerApp):
             if route == "/api/v2/graph":
                 return self._send_json(app.retrieval.build_knowledge_graph())
             if route == "/api/v2/files":
-                files = _list_workspace_files(app.workspace_root, mode=app.mode)
-                return self._send_json({"files": files})
+                qs = parse_qs(parsed_url.query, keep_blank_values=True)
+                try:
+                    page = _list_workspace_files(
+                        app.workspace_root, mode=app.mode,
+                        offset=int(qs.get("offset", ["0"])[0]),
+                        limit=int(qs.get("limit", ["500"])[0]),
+                        query=qs.get("q", [""])[0],
+                    )
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                return self._send_json(page)
             if route in {"/api/v2/files/read", "/api/v2/files/raw"}:
                 qs = parse_qs(parsed_url.query)
                 rel_path = (qs.get("path") or [""])[0].strip()
@@ -1037,7 +1123,10 @@ def _make_handler(app: StudioServerApp):
                 if route.endswith("/raw"):
                     return self._send_raw(rel_path, qs.get("download") == ["1"])
                 try:
-                    document = _read_document(app, rel_path)
+                    value = qs.get("focusOffset", ["0"])[0]
+                    if not re.fullmatch(r"[0-9]{1,7}", value) or int(value) > _MAX_FILE_BYTES:
+                        raise ValueError("Invalid focusOffset")
+                    document = _read_document(app, rel_path, focus_offset=int(value))
                 except FileNotFoundError as exc:
                     return self._send_json({"error": str(exc)}, code=404)
                 except (ValueError, OSError) as exc:
@@ -1060,6 +1149,14 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"report": latest})
             if route == "/api/v2/ingest/sources":
                 return self._send_json(_build_raw_source_board(app))
+            if route == "/api/v2/ingest/impact":
+                if app.mode != "wiki":
+                    return self._send_json({"error": "Source comparison requires wiki mode"}, code=403)
+                path = parse_qs(parsed_url.query).get("path", [""])[0]
+                try:
+                    return self._send_json(source_impact(app.workspace_root, app.store, path))
+                except (OSError, ValueError) as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
             if route == "/api/v2/ingest/runs":
                 runs = app.store.list_graph_runs(graph_id="wiki_ingest")
                 return self._send_json({"runs": runs})
@@ -1299,6 +1396,10 @@ def _make_handler(app: StudioServerApp):
                     config = app.configure_llm(body)
                 except ValueError as exc:
                     return self._send_json({"error": str(exc)}, code=400)
+                except PermissionError:
+                    if app.mode != "wiki":
+                        return self._send_json({"error": "Project mode requires persist=false"}, code=403)
+                    return self._send_json({"error": "Cannot save workspace LLM settings"}, code=500)
                 except OSError:
                     return self._send_json({"error": "Cannot save workspace LLM settings"}, code=500)
                 return self._send_json(config)
@@ -1400,6 +1501,10 @@ def _make_handler(app: StudioServerApp):
 
             cancel_event = threading.Event()
             try:
+                try:
+                    history = app.store.chat_context(conversation_id, str(app.workspace_root))
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, code=409)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -1413,6 +1518,7 @@ def _make_handler(app: StudioServerApp):
                 for event, state in graph.run_stream(
                     query=query,
                     conversation_id=conversation_id,
+                    history=history,
                     model=model,
                     reasoning_effort=_requested_reasoning_effort(body),
                     cancel_event=cancel_event,
