@@ -28,7 +28,7 @@ PROFILES = {
     "ko_balanced": SearchProfile("한국어·의미 균형", True, .42, .55, .15, .75),
     "ko_graph": SearchProfile("한국어·연결 탐색", True, .60, .45, .08, .55),
     "ko_technical": SearchProfile("한영 기술 문서", True, .42, .75, .20, .70),
-    "ko_precision": SearchProfile("제목·본문 정밀 검색", True, .35, .76, .20, .70),
+    "ko_precision": SearchProfile("제목·본문 정밀 검색", True, .35, .82, .20, .70),
 }
 _VERSION = 1
 _NAME = "studio_search_profile.json"

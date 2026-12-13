@@ -20,7 +20,7 @@ from typing import Any, Callable
 import unicodedata
 
 from studio.core.query_terms import expanded_terms, identifier_span
-from studio.core.precision import FieldScores
+from studio.core.precision import FieldScores, passage_offset
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
 from studio.core.technical_terms import concepts, concept_score
@@ -157,7 +157,7 @@ def _snippet(text: str, terms: list[str], limit: int = 280) -> str:
 
 
 def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: bool = False,
-                    technical: bool = False) -> int:
+                    technical: bool = False, precision: bool = False) -> int:
     """Choose a character window in the current text, never in a normalized copy."""
     if len(text) <= limit:
         return 0
@@ -169,6 +169,10 @@ def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: boo
             span = identifier_span(term, text)
             if span:
                 return max(0, min(span[0] - limit // 3, len(text) - limit))
+    if precision:
+        center = passage_offset(text, limit, query)
+        if center is not None:
+            return center
     # Semantic candidates can carry a heading path instead of a literal query hit.
     anchor = _normalize(hint.rsplit(" > ", 1)[-1].strip()[:240])
     aliases = concepts(query) if technical else ()
@@ -368,12 +372,14 @@ class UnifiedRetrieval:
         semantic_search_fn: Callable[[str, int], list[dict[str, Any]]] | None = None,
         rerank: bool = False,
         profile: str | None = None,
+        candidate_observer: Callable[..., None] | None = None,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"Unsupported workspace mode: {mode!r}")
         self.workspace_root = Path(workspace_root).resolve()
         self.mode = mode
         self._semantic_search_fn = semantic_search_fn
+        self._candidate_observer = candidate_observer
         self.rerank = rerank
         if profile is not None and profile not in PROFILES:
             raise ValueError("Unknown local search profile")
@@ -632,21 +638,24 @@ class UnifiedRetrieval:
         if profile["id"] == "ko_precision" and not use_fields:
             policy = PROFILES["ko_technical"]
         groups = concepts(query) if profile["id"] in ("ko_technical", "ko_precision") else ()
-        precise = FieldScores(_normalize(query)) if groups and use_fields else None
+        precise = FieldScores(_normalize(query)) if terms and use_fields else None
+        if precise and not precise.groups:
+            precise = None
+            policy = PROFILES["ko_technical"]
         trace["fieldScoring"] = precise is not None
         if groups:
             # Preserve explicit Latin flags/codes, including Korean postpositions.
             terms = list(dict.fromkeys([*re.findall(r"[a-z][a-z0-9_+-]+", _normalize(query)),
-                                        *(term for term in terms if len(term) > 1)]))[:16]
+                                        *(term for term in terms if len(term) > 1)]))[:16] or terms
         local = LocalScores(terms) if terms and profile["id"] != "baseline" else None
         lookup = expanded_terms(terms) if local else terms
         if groups:
             lookup = list(dict.fromkeys([*lookup, *(word for group in groups for word in group.split())]))
         if precise:
-            lookup = list(dict.fromkeys([*lookup, *(w for g in precise.groups for w in g.variants)]))[:80]
-        probe_limit = max(limit, 40) if precise else max(limit, 24) if groups else limit
+            lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
+        probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
         sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
-        semantic_hits, sem_warnings = self._probe_semantic_candidates(query, inv, limit)
+        semantic_hits, sem_warnings = self._probe_semantic_candidates(query, inv, max(limit, 20) if precise else limit)
         warnings.extend(sem_warnings)
 
         # File names are already in the inventory. An explicitly named file
@@ -655,7 +664,12 @@ class UnifiedRetrieval:
         if len(inv) > max_scan_files and ".md" in query.casefold():
             mentions = {m.casefold() for m in re.findall(r"[\w.-]+\.md\b", query, re.I)}
             named = [rel for rel, path in inv.items() if path.name.casefold() in mentions]
-        priority = list(dict.fromkeys([*named, *semantic_hits, *sqlite_hits]))
+        if precise:
+            # Bound metadata-only discovery to a fraction of the body budget.
+            anchors = precise.filename_candidates(inv, max_scan_files // 5)
+        else:
+            anchors = []
+        priority = list(dict.fromkeys([*named, *semantic_hits, *sqlite_hits, *anchors]))
         priority_set = set(priority)
         ordered_paths = priority + [rel for rel in inv if rel not in priority_set]
         scan_limited = limited = len(ordered_paths) > max_scan_files
@@ -690,7 +704,8 @@ class UnifiedRetrieval:
             norm_body = _normalize(text)
 
             doc_titles[rel] = title
-            doc_snippets[rel] = _snippet(text, lookup)
+            if not precise:
+                doc_snippets[rel] = _snippet(text, lookup)
             doc_chars[rel] = len(text)
 
             outbound = self._resolve_outbound_links(rel, text, inv)
@@ -706,6 +721,7 @@ class UnifiedRetrieval:
                 score = local.observe(rel, norm_title, norm_path, norm_headings, norm_body)
                 if precise:
                     precise.observe(rel, norm_title, norm_headings, norm_body, groups)
+                    doc_snippets[rel] = precise.preview(rel, text)
                 elif groups:
                     score += concept_score(groups, norm_title, norm_headings, norm_body)
                 if rel in sqlite_hits and score > 0:
@@ -738,6 +754,9 @@ class UnifiedRetrieval:
                 if rel in sqlite_hits and score > 0:
                     score += 5.0
 
+            if precise and rel not in named and rel not in precise.code_paths:
+                # Do not mix unnormalized scan counts with field scores.
+                continue
             if score > 0:
                 lexical_candidates[rel] = RankedCandidate(
                     path=rel,
@@ -779,7 +798,7 @@ class UnifiedRetrieval:
         if precise:
             for path, relevance in precise.scores():
                 # Keep exact product/document numbers above coincidental topical hits.
-                score = relevance + (400 if path in precise.code_paths else 0)
+                score = relevance + (400 if path in precise.code_paths or path in named else 0)
                 lexical_candidates[path] = RankedCandidate(
                     path=path, title=doc_titles[path], score=score, lexical_score=score,
                     source=sqlite_hits.get(path, "lexical_scan"), snippet=doc_snippets[path],
@@ -797,12 +816,18 @@ class UnifiedRetrieval:
             doc_snippets=doc_snippets,
             limit=limit,
             rerank=self.rerank,
-            mean_idf_threshold=0 if exact_code or groups else policy.idf_threshold,
+            mean_idf_threshold=0 if exact_code or groups or precise else policy.idf_threshold,
+            calibrate_semantic=bool(precise),
             lexical_weight=.75 if exact_code else policy.lexical_weight,
             ppr_min_confidence=policy.bridge_ratio,
             scr_floor_ratio=policy.anchor_floor,
         )
 
+        # Offline diagnostics see only paths, after ranking. Never expose
+        # the full candidate pool to the UI or persist it in chat records.
+        if self._candidate_observer is not None:
+            self._candidate_observer(query, scanned=tuple(doc_titles),
+                                     lexical=tuple(lexical_candidates), semantic=tuple(semantic_hits))
         total_pool_size = len(set(lexical_candidates.keys()) | set(semantic_hits.keys()))
         if total_pool_size > limit:
             limited = True
@@ -906,7 +931,8 @@ class UnifiedRetrieval:
         if not safe_offset and (focus_query or focus_hint):
             profile = self.search_profile()["id"]
             safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint,
-                                          korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision"))
+                                          korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision"),
+                                          precision=profile == "ko_precision")
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
         links = []

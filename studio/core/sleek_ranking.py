@@ -434,6 +434,7 @@ def rank_sleek_v3(
     scr_floor_ratio: float = DEFAULT_SCR_FLOOR_RATIO,
     rerank: bool = False,
     lexical_weight: float = .45,
+    calibrate_semantic: bool = False,
 ) -> SleekOutcome:
     """Run Sleek v3 (Mean-IDF Gate + Vector-Backbone + Local PPR + SCR-Lite)."""
     has_semantic = bool(semantic_candidates)
@@ -449,6 +450,13 @@ def rank_sleek_v3(
     max_lex = max((c.score for c in lexical_candidates.values()), default=1.0) or 1.0
     max_sem = max((c.score for c in semantic_candidates.values()), default=1.0) or 1.0
 
+    # Closely spaced cosine values otherwise award nearly the same
+    # bonus to the first and last vector candidates. Retain a floor on
+    # the spread so that tiny numerical differences cannot dominate.
+    sem_floor = 0.0
+    if calibrate_semantic and len(semantic_candidates) >= 4:
+        sem_floor = min(max_sem * .95, min(c.score for c in semantic_candidates.values()))
+
     pool: list[RankedCandidate] = []
     for path in all_paths:
         lex = lexical_candidates.get(path)
@@ -456,7 +464,7 @@ def rank_sleek_v3(
         lex_raw = lex.score if lex else 0.0
         sem_raw = sem.score if sem else 0.0
         lex_norm = (lex_raw / max_lex) if lex_raw > 0.0 else 0.0
-        sem_norm = (sem_raw / max_sem) if sem_raw > 0.0 else 0.0
+        sem_norm = (sem_raw - sem_floor) / (max_sem - sem_floor) if sem_raw > 0.0 else 0.0
 
         if fusion_mode == "vector_backbone":
             # No-fuse: preserve pure semantic ranking; lexical-only items stay strictly below semantic hits.

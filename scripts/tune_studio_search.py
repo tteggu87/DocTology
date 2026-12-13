@@ -91,12 +91,13 @@ def _check(baseline: dict, candidate: dict, rows: list[dict], semantic: bool) ->
 
 def _measure(root, questions, names, limit, semantic):
     start = perf_counter()
-    candidates = prepare_semantic(root, [q["query"] for q in questions], limit) if semantic else {}
+    depth = max(limit, 20) if "ko_precision" in names else limit
+    candidates = prepare_semantic(root, [q["query"] for q in questions], depth) if semantic else {}
     prep_ms = round(1000 * (perf_counter() - start), 2)
     metrics = {}
     for name in names:
         retrieval = UnifiedRetrieval(root, profile=name, rerank=False,
-                                     semantic_search_fn=lambda query, _: candidates.get(query, []))
+                                     semantic_search_fn=lambda query, n: candidates.get(query, [])[:n])
         graph = WikiChatGraph(retrieval, CallableLLMClient(lambda _: ""))
         rows = []
         m = _evaluate(graph, questions, limit, observations=rows)

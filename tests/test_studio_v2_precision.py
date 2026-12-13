@@ -57,3 +57,55 @@ class PrecisionSearchTests(unittest.TestCase):
         self.write("c.md", "# Other")
         result = self.engine.search("AB-12 검색", limit=1, max_scan_files=2)
         self.assertEqual(result.candidates[0].path, "wiki/b.md")
+
+    def test_compound_and_qualifiers_prefer_matching_api_title(self):
+        self.write("a.md", "# 해외결제 실시간 확인\n해외결제 확인 API")
+        self.write("b.md", "# 해외결제 시간외 실시간 확인\n해외결제 확인 API")
+        self.write("c.md", "Index")
+        result = self.engine.search("해외결제 실시간 확인 API", limit=1, max_scan_files=2)
+        self.assertEqual(result.candidates[0].path, "wiki/a.md")
+        self.assertIn("선물옵션", {g.variants[0] for g in groups_for("선물옵션 분봉")})
+
+    def test_filename_discovery_and_source_hints_require_body_support(self):
+        for i in range(8):
+            self.write(f"doc{i}.md", "plain")
+        self.write("zeta-export.md", "# Data\nexport details zeta")
+        self.write("zeta-empty.md", "no relevant words")
+        result = self.engine.search("zeta export", limit=3, max_scan_files=5)
+        self.assertTrue(result.metadata["fieldScoring"])
+        self.assertEqual([c.path for c in result.candidates], ["wiki/zeta-export.md"])
+        fields = FieldScores("orion 5월 12일 export")
+        for path in ("wiki/orion/2026-05-12-a.md", "wiki/other/2026-06-12-a.md"):
+            fields.observe(path, "", "", "export", ())
+        scores = dict(fields.scores())
+        self.assertGreater(scores["wiki/orion/2026-05-12-a.md"], scores["wiki/other/2026-06-12-a.md"])
+
+    def test_wide_vector_lane_and_post_ranking_observer(self):
+        for i in range(45):
+            self.write(f"x{i}.md", "independent content")
+        observed = []
+        calls = []
+
+        def provider(query, count):
+            calls.append(count)
+            return [{"path": f"wiki/x{i}.md", "semantic_score": .9 - i * .003} for i in range(count)]
+
+        engine = UnifiedRetrieval(self.root, profile="ko_precision", semantic_search_fn=provider,
+                                  candidate_observer=lambda q, **data: observed.append(data))
+        hit = engine.search("obscure phrase", limit=5, max_scan_files=41)
+        self.assertEqual(calls, [40])
+        self.assertEqual(len(observed[0]["semantic"]), 40)
+        self.assertEqual(len(observed[0]["scanned"]), 41)
+        self.assertNotIn("scanned", hit.metadata)
+        self.assertEqual(hit.candidates[0].path, "wiki/x0.md")
+        self.assertFalse(hit.metadata["rerank"])
+
+    def test_local_excerpt_uses_original_offsets_and_keeps_explicit_offsets(self):
+        body = "시작\n" + "따로 기록. " * 300 + "Server permissions and folder settings." + " end" * 900
+        self.write("policy.md", body)
+        receipt = self.engine.read_document("wiki/policy.md", limit=700, focus_query="서버 권한 폴더 설정")
+        self.assertIn("Server permissions and folder settings.", receipt.excerpt)
+        self.assertEqual(receipt.excerpt, body[receipt.offset:receipt.offset + receipt.length])
+        self.assertTrue(self.engine.verify_receipt(receipt)[0])
+        manual = self.engine.read_document("wiki/policy.md", offset=10, limit=700, focus_query="서버 권한 폴더 설정")
+        self.assertEqual(manual.offset, 10)
