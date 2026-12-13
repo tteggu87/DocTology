@@ -7,6 +7,8 @@ updated: 2026-12-13
 
 # Maintenance log
 
+- 2026-12-13 — [Studio v2 search at 10,000 documents](../../docs/evidence/2026-12-13-studio-real-search.md) measured reranker-free retrieval and evidence checks on 109 answerable and 64 unsupported questions. Added an optional Korean–English technical policy, blockwise vector scoring, and explicit abstention. Existing workspace search settings remain unchanged.
+
 - 2026-12-13 — [Studio v2 retrieval evaluation](../../docs/evidence/2026-12-13-studio-search-tuning.md) connected a local DragonKue E5 bundle, tested four reranker-free policies on separate question families and applied the validated graph profile in this workspace. Model settings, local labels and indexes stay in local state.
 
 - 2026-12-13 — [Studio v2 document intake and evaluation](../../studio/README.md) added Korean documents and spreadsheets via optional kordoc, offline OCR, checks for incomplete conversions, page-specific evidence, table context, selective draft reuse and an offline ranking comparison. Studio retains its own LangGraph runtime. No AutoRAG runtime or external reranking provider was installed.

@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+[Real-document verification](evidence/2026-12-13-studio-real-search.md) compares 48 tracked documents with up to 9,952 synthetic distractors. The optional `ko_technical` policy expands Korean technical concepts to English terms. A session override leaves the saved policy unchanged and disables reranking. Retrieval validates vector blocks and current file excerpts. Chat with insufficient evidence skips generation. Partial matches remain advisory and can still reach the model.
+
 Studio v2 can use an existing local E5 bundle with [index preparation](../scripts/prepare_studio_index.py). Post-ingest refresh reuses compatible vectors and embeds changed chunks. [Local search tuning](../scripts/tune_studio_search.py) compares four policies without a reranker and validates the selected challenger against held-out document families. Only explicit application persists the winner in the evaluated workspace. See [measurements and limits](evidence/2026-12-13-studio-search-tuning.md).
 
 The [document intake guide](../studio/README.md) covers optional kordoc 4.25.83 and local OCR. Extraction metadata, integrity, and completeness checks apply before incremental skips, during review and verification, and immediately before completion. An incomplete extraction cannot certify the original. Change previews use the last complete manifest. Reuse additionally checks the live target and the section's structural context. Deleted sections require review and never trigger automatic deletion.

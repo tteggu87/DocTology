@@ -1,0 +1,1077 @@
+{
+  "revision": "323580f",
+  "reference": "4597f50",
+  "model": "DragonKue KoEn E5 Tiny model_O4.onnx",
+  "dimensions": 384,
+  "queryPrefix": "query: ",
+  "documentPrefix": "passage: ",
+  "rerank": false,
+  "labelSha256": {
+    "holdout.jsonl": "f1da580343c4ba388a9a21c0c8cf9b0daeea105176215814b5e734ee970ca3c4",
+    "negative_audit.jsonl": "6ca0d6145d6d22a62705c7f95a522049903f3d4de16f01539f6a00fa17edeba8",
+    "train.jsonl": "5d5f8265bb9780f223a117cd3ce2d545e15178359ca390117d386016751d7f9b",
+    "unanswerable.jsonl": "88ec44ce011a501506253e0c4dd816c703c1e1bb262fa1e38cd71c3623fa6f6f"
+  },
+  "scales": [
+    {
+      "corpus": {
+        "size": 0,
+        "real_docs": 48,
+        "distractors": 0,
+        "total_docs": 48,
+        "sha256": "f2913fa8cc546f278f0705da15fd04dff84d143cb47df329c768ca0f268676c2",
+        "revision": "4597f50abe22e2a6ec010b17e82099eb842852fc",
+        "index": {
+          "pages": 48,
+          "chunks": 48,
+          "vectors": 48,
+          "dimensions": 384,
+          "model": "model_O4.onnx",
+          "durationMs": 5580
+        }
+      },
+      "split": "holdout",
+      "questions": 48,
+      "rerank": false,
+      "topK": 5,
+      "semanticPrepMs": 1208.32,
+      "profiles": {
+        "ko_graph": {
+          "retrieval": {
+            "top1": 0.52083,
+            "recallAtK": 0.69792,
+            "mrr": 0.58681,
+            "allEntityRecall": 0.66667,
+            "readCoverage": 0.69792,
+            "evidenceChecks": 58,
+            "evidenceHits": 39,
+            "evidenceRecall": 0.6724137931034483,
+            "allEvidenceRecall": 0.6666666666666666,
+            "pageChecks": 58,
+            "pageRecall": 0.6724137931034483,
+            "tableChecks": 8,
+            "tableRecall": 0.75,
+            "negativeChecks": 39,
+            "falseVerifications": 0,
+            "falseVerificationRate": 0.0,
+            "meanReadChars": 22426.98,
+            "maxReadChars": 34590,
+            "p95Ms": 18.96,
+            "onnxUsedQueries": 48,
+            "scanLimitedQueries": 0,
+            "warningQueries": 0
+          },
+          "allQuoteMissIds": [
+            "ho-016",
+            "ho-018",
+            "ho-019",
+            "ho-021",
+            "ho-022",
+            "ho-023",
+            "ho-025",
+            "ho-026",
+            "ho-028",
+            "ho-029",
+            "ho-030",
+            "ho-036",
+            "ho-037",
+            "ho-038",
+            "ho-041",
+            "ho-048"
+          ],
+          "chatAnswerable": {
+            "questions": 48,
+            "counts": {
+              "uncertain": 48
+            },
+            "byBucket": {
+              "table": {
+                "uncertain": 8
+              },
+              "confusable": {
+                "uncertain": 10
+              },
+              "exact_number": {
+                "uncertain": 9
+              },
+              "paraphrase": {
+                "uncertain": 11
+              },
+              "multi_doc": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 48
+            }
+          },
+          "chatUnanswerable": {
+            "questions": 40,
+            "counts": {
+              "uncertain": 21,
+              "insufficient": 19
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 6,
+                "insufficient": 4
+              },
+              "absent_id": {
+                "insufficient": 10
+              },
+              "near_miss": {
+                "insufficient": 5,
+                "uncertain": 5
+              },
+              "missing_detail": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 21,
+              "no_overlap": 4,
+              "missing_identifier": 15
+            }
+          },
+          "chatNegativeAudit": {
+            "questions": 24,
+            "counts": {
+              "uncertain": 12,
+              "insufficient": 11,
+              "supported": 1
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 2,
+                "insufficient": 4
+              },
+              "absent_id": {
+                "insufficient": 5,
+                "uncertain": 1
+              },
+              "near_miss": {
+                "insufficient": 2,
+                "uncertain": 4
+              },
+              "missing_detail": {
+                "supported": 1,
+                "uncertain": 5
+              }
+            },
+            "reasons": {
+              "partial_overlap": 12,
+              "no_overlap": 4,
+              "missing_identifier": 7,
+              "term_overlap": 1
+            }
+          }
+        },
+        "ko_technical": {
+          "retrieval": {
+            "top1": 0.60417,
+            "recallAtK": 0.79167,
+            "mrr": 0.68576,
+            "allEntityRecall": 0.75,
+            "readCoverage": 0.79167,
+            "evidenceChecks": 58,
+            "evidenceHits": 45,
+            "evidenceRecall": 0.7758620689655172,
+            "allEvidenceRecall": 0.75,
+            "pageChecks": 58,
+            "pageRecall": 0.7758620689655172,
+            "tableChecks": 8,
+            "tableRecall": 0.875,
+            "negativeChecks": 45,
+            "falseVerifications": 0,
+            "falseVerificationRate": 0.0,
+            "meanReadChars": 26369.31,
+            "maxReadChars": 35992,
+            "p95Ms": 28.45,
+            "onnxUsedQueries": 48,
+            "scanLimitedQueries": 0,
+            "warningQueries": 0
+          },
+          "allQuoteMissIds": [
+            "ho-005",
+            "ho-010",
+            "ho-016",
+            "ho-018",
+            "ho-019",
+            "ho-022",
+            "ho-025",
+            "ho-028",
+            "ho-029",
+            "ho-030",
+            "ho-041",
+            "ho-048"
+          ],
+          "chatAnswerable": {
+            "questions": 48,
+            "counts": {
+              "uncertain": 48
+            },
+            "byBucket": {
+              "table": {
+                "uncertain": 8
+              },
+              "confusable": {
+                "uncertain": 10
+              },
+              "exact_number": {
+                "uncertain": 9
+              },
+              "paraphrase": {
+                "uncertain": 11
+              },
+              "multi_doc": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 48
+            }
+          },
+          "chatUnanswerable": {
+            "questions": 40,
+            "counts": {
+              "uncertain": 22,
+              "insufficient": 18
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 7,
+                "insufficient": 3
+              },
+              "absent_id": {
+                "insufficient": 10
+              },
+              "near_miss": {
+                "insufficient": 5,
+                "uncertain": 5
+              },
+              "missing_detail": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 22,
+              "no_overlap": 3,
+              "missing_identifier": 15
+            }
+          },
+          "chatNegativeAudit": {
+            "questions": 24,
+            "counts": {
+              "uncertain": 12,
+              "insufficient": 11,
+              "supported": 1
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 2,
+                "insufficient": 4
+              },
+              "absent_id": {
+                "insufficient": 5,
+                "uncertain": 1
+              },
+              "near_miss": {
+                "insufficient": 2,
+                "uncertain": 4
+              },
+              "missing_detail": {
+                "supported": 1,
+                "uncertain": 5
+              }
+            },
+            "reasons": {
+              "partial_overlap": 12,
+              "no_overlap": 4,
+              "missing_identifier": 7,
+              "term_overlap": 1
+            }
+          }
+        }
+      },
+      "originalRetrieval": {
+        "top1": 0.52083,
+        "recallAtK": 0.69792,
+        "mrr": 0.58681,
+        "allEntityRecall": 0.66667,
+        "readCoverage": 0.69792,
+        "evidenceChecks": 58,
+        "evidenceHits": 39,
+        "evidenceRecall": 0.6724137931034483,
+        "allEvidenceRecall": 0.6666666666666666,
+        "pageChecks": 58,
+        "pageRecall": 0.6724137931034483,
+        "tableChecks": 8,
+        "tableRecall": 0.75,
+        "negativeChecks": 39,
+        "falseVerifications": 0,
+        "falseVerificationRate": 0.0,
+        "meanReadChars": 22426.98,
+        "maxReadChars": 34590,
+        "p95Ms": 21.67,
+        "onnxUsedQueries": 48,
+        "scanLimitedQueries": 0,
+        "warningQueries": 0
+      }
+    },
+    {
+      "corpus": {
+        "size": 1000,
+        "real_docs": 48,
+        "distractors": 952,
+        "total_docs": 1000,
+        "sha256": "ec9fcbe46cc917321521c89f0de81f8ac275941fad088a704d4cee122dcf82dc",
+        "revision": "4597f50abe22e2a6ec010b17e82099eb842852fc",
+        "index": {
+          "pages": 1000,
+          "chunks": 1000,
+          "vectors": 1000,
+          "dimensions": 384,
+          "model": "model_O4.onnx",
+          "durationMs": 9339
+        }
+      },
+      "split": "holdout",
+      "questions": 48,
+      "rerank": false,
+      "topK": 5,
+      "semanticPrepMs": 1108.4,
+      "profiles": {
+        "ko_graph": {
+          "retrieval": {
+            "top1": 0.35417,
+            "recallAtK": 0.48958,
+            "mrr": 0.41667,
+            "allEntityRecall": 0.45833,
+            "readCoverage": 0.48958,
+            "evidenceChecks": 58,
+            "evidenceHits": 27,
+            "evidenceRecall": 0.46551724137931033,
+            "allEvidenceRecall": 0.4583333333333333,
+            "pageChecks": 58,
+            "pageRecall": 0.46551724137931033,
+            "tableChecks": 8,
+            "tableRecall": 0.25,
+            "negativeChecks": 27,
+            "falseVerifications": 0,
+            "falseVerificationRate": 0.0,
+            "meanReadChars": 9318.46,
+            "maxReadChars": 25250,
+            "p95Ms": 63.75,
+            "onnxUsedQueries": 48,
+            "scanLimitedQueries": 48,
+            "warningQueries": 0
+          },
+          "allQuoteMissIds": [
+            "ho-001",
+            "ho-002",
+            "ho-004",
+            "ho-010",
+            "ho-016",
+            "ho-017",
+            "ho-018",
+            "ho-019",
+            "ho-020",
+            "ho-021",
+            "ho-022",
+            "ho-023",
+            "ho-025",
+            "ho-026",
+            "ho-027",
+            "ho-028",
+            "ho-030",
+            "ho-032",
+            "ho-033",
+            "ho-036",
+            "ho-037",
+            "ho-038",
+            "ho-039",
+            "ho-041",
+            "ho-043",
+            "ho-048"
+          ],
+          "chatAnswerable": {
+            "questions": 48,
+            "counts": {
+              "uncertain": 48
+            },
+            "byBucket": {
+              "table": {
+                "uncertain": 8
+              },
+              "confusable": {
+                "uncertain": 10
+              },
+              "exact_number": {
+                "uncertain": 9
+              },
+              "paraphrase": {
+                "uncertain": 11
+              },
+              "multi_doc": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 48
+            }
+          },
+          "chatUnanswerable": {
+            "questions": 40,
+            "counts": {
+              "insufficient": 25,
+              "uncertain": 15
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "insufficient": 9,
+                "uncertain": 1
+              },
+              "absent_id": {
+                "insufficient": 10
+              },
+              "near_miss": {
+                "insufficient": 5,
+                "uncertain": 5
+              },
+              "missing_detail": {
+                "uncertain": 9,
+                "insufficient": 1
+              }
+            },
+            "reasons": {
+              "no_overlap": 10,
+              "partial_overlap": 15,
+              "missing_identifier": 15
+            }
+          },
+          "chatNegativeAudit": {
+            "questions": 24,
+            "counts": {
+              "insufficient": 13,
+              "uncertain": 10,
+              "supported": 1
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "insufficient": 6
+              },
+              "absent_id": {
+                "insufficient": 5,
+                "uncertain": 1
+              },
+              "near_miss": {
+                "insufficient": 2,
+                "uncertain": 4
+              },
+              "missing_detail": {
+                "supported": 1,
+                "uncertain": 5
+              }
+            },
+            "reasons": {
+              "no_overlap": 6,
+              "missing_identifier": 7,
+              "partial_overlap": 10,
+              "term_overlap": 1
+            }
+          }
+        },
+        "ko_technical": {
+          "retrieval": {
+            "top1": 0.45833,
+            "recallAtK": 0.77083,
+            "mrr": 0.59618,
+            "allEntityRecall": 0.72917,
+            "readCoverage": 0.77083,
+            "evidenceChecks": 58,
+            "evidenceHits": 44,
+            "evidenceRecall": 0.7586206896551724,
+            "allEvidenceRecall": 0.7291666666666666,
+            "pageChecks": 58,
+            "pageRecall": 0.7586206896551724,
+            "tableChecks": 8,
+            "tableRecall": 0.625,
+            "negativeChecks": 44,
+            "falseVerifications": 0,
+            "falseVerificationRate": 0.0,
+            "meanReadChars": 24242.38,
+            "maxReadChars": 38632,
+            "p95Ms": 76.08,
+            "onnxUsedQueries": 48,
+            "scanLimitedQueries": 48,
+            "warningQueries": 0
+          },
+          "allQuoteMissIds": [
+            "ho-001",
+            "ho-005",
+            "ho-016",
+            "ho-017",
+            "ho-018",
+            "ho-019",
+            "ho-022",
+            "ho-023",
+            "ho-025",
+            "ho-028",
+            "ho-038",
+            "ho-044",
+            "ho-048"
+          ],
+          "chatAnswerable": {
+            "questions": 48,
+            "counts": {
+              "uncertain": 48
+            },
+            "byBucket": {
+              "table": {
+                "uncertain": 8
+              },
+              "confusable": {
+                "uncertain": 10
+              },
+              "exact_number": {
+                "uncertain": 9
+              },
+              "paraphrase": {
+                "uncertain": 11
+              },
+              "multi_doc": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 48
+            }
+          },
+          "chatUnanswerable": {
+            "questions": 40,
+            "counts": {
+              "uncertain": 21,
+              "insufficient": 19
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 6,
+                "insufficient": 4
+              },
+              "absent_id": {
+                "insufficient": 10
+              },
+              "near_miss": {
+                "insufficient": 5,
+                "uncertain": 5
+              },
+              "missing_detail": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 21,
+              "no_overlap": 4,
+              "missing_identifier": 15
+            }
+          },
+          "chatNegativeAudit": {
+            "questions": 24,
+            "counts": {
+              "uncertain": 11,
+              "insufficient": 12,
+              "supported": 1
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 1,
+                "insufficient": 5
+              },
+              "absent_id": {
+                "insufficient": 5,
+                "uncertain": 1
+              },
+              "near_miss": {
+                "insufficient": 2,
+                "uncertain": 4
+              },
+              "missing_detail": {
+                "supported": 1,
+                "uncertain": 5
+              }
+            },
+            "reasons": {
+              "partial_overlap": 11,
+              "no_overlap": 5,
+              "missing_identifier": 7,
+              "term_overlap": 1
+            }
+          }
+        }
+      },
+      "originalRetrieval": {
+        "top1": 0.35417,
+        "recallAtK": 0.48958,
+        "mrr": 0.41667,
+        "allEntityRecall": 0.45833,
+        "readCoverage": 0.48958,
+        "evidenceChecks": 58,
+        "evidenceHits": 27,
+        "evidenceRecall": 0.46551724137931033,
+        "allEvidenceRecall": 0.4583333333333333,
+        "pageChecks": 58,
+        "pageRecall": 0.46551724137931033,
+        "tableChecks": 8,
+        "tableRecall": 0.25,
+        "negativeChecks": 27,
+        "falseVerifications": 0,
+        "falseVerificationRate": 0.0,
+        "meanReadChars": 9318.46,
+        "maxReadChars": 25250,
+        "p95Ms": 75.2,
+        "onnxUsedQueries": 48,
+        "scanLimitedQueries": 48,
+        "warningQueries": 0
+      }
+    },
+    {
+      "corpus": {
+        "size": 10000,
+        "real_docs": 48,
+        "distractors": 9952,
+        "total_docs": 10000,
+        "sha256": "d84b13a3eb9d6a62bc1148e2a38cdae9c87e5f47a2ca5610b1eea8100ad8b283",
+        "revision": "4597f50abe22e2a6ec010b17e82099eb842852fc",
+        "index": {
+          "pages": 10000,
+          "chunks": 10000,
+          "vectors": 10000,
+          "dimensions": 384,
+          "model": "model_O4.onnx",
+          "durationMs": 64155
+        }
+      },
+      "split": "holdout",
+      "questions": 48,
+      "rerank": false,
+      "topK": 5,
+      "semanticPrepMs": 1960.45,
+      "profiles": {
+        "ko_graph": {
+          "retrieval": {
+            "top1": 0.1875,
+            "recallAtK": 0.29167,
+            "mrr": 0.22986,
+            "allEntityRecall": 0.27083,
+            "readCoverage": 0.29167,
+            "evidenceChecks": 58,
+            "evidenceHits": 15,
+            "evidenceRecall": 0.25862068965517243,
+            "allEvidenceRecall": 0.2708333333333333,
+            "pageChecks": 58,
+            "pageRecall": 0.25862068965517243,
+            "tableChecks": 8,
+            "tableRecall": 0.0,
+            "negativeChecks": 15,
+            "falseVerifications": 0,
+            "falseVerificationRate": 0.0,
+            "meanReadChars": 4957.81,
+            "maxReadChars": 24550,
+            "p95Ms": 93.48,
+            "onnxUsedQueries": 48,
+            "scanLimitedQueries": 48,
+            "warningQueries": 0
+          },
+          "allQuoteMissIds": [
+            "ho-001",
+            "ho-002",
+            "ho-004",
+            "ho-006",
+            "ho-007",
+            "ho-010",
+            "ho-012",
+            "ho-013",
+            "ho-014",
+            "ho-016",
+            "ho-017",
+            "ho-018",
+            "ho-019",
+            "ho-020",
+            "ho-021",
+            "ho-022",
+            "ho-023",
+            "ho-025",
+            "ho-026",
+            "ho-027",
+            "ho-028",
+            "ho-030",
+            "ho-032",
+            "ho-033",
+            "ho-034",
+            "ho-035",
+            "ho-036",
+            "ho-037",
+            "ho-038",
+            "ho-039",
+            "ho-041",
+            "ho-042",
+            "ho-043",
+            "ho-044",
+            "ho-048"
+          ],
+          "chatAnswerable": {
+            "questions": 48,
+            "counts": {
+              "uncertain": 48
+            },
+            "byBucket": {
+              "table": {
+                "uncertain": 8
+              },
+              "confusable": {
+                "uncertain": 10
+              },
+              "exact_number": {
+                "uncertain": 9
+              },
+              "paraphrase": {
+                "uncertain": 11
+              },
+              "multi_doc": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 48
+            }
+          },
+          "chatUnanswerable": {
+            "questions": 40,
+            "counts": {
+              "insufficient": 26,
+              "uncertain": 14
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "insufficient": 10
+              },
+              "absent_id": {
+                "insufficient": 10
+              },
+              "near_miss": {
+                "insufficient": 5,
+                "uncertain": 5
+              },
+              "missing_detail": {
+                "uncertain": 9,
+                "insufficient": 1
+              }
+            },
+            "reasons": {
+              "no_overlap": 11,
+              "missing_identifier": 15,
+              "partial_overlap": 14
+            }
+          },
+          "chatNegativeAudit": {
+            "questions": 24,
+            "counts": {
+              "insufficient": 16,
+              "uncertain": 8
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "insufficient": 6
+              },
+              "absent_id": {
+                "insufficient": 5,
+                "uncertain": 1
+              },
+              "near_miss": {
+                "insufficient": 4,
+                "uncertain": 2
+              },
+              "missing_detail": {
+                "uncertain": 5,
+                "insufficient": 1
+              }
+            },
+            "reasons": {
+              "no_overlap": 8,
+              "missing_identifier": 8,
+              "partial_overlap": 7,
+              "cross_language": 1
+            }
+          },
+          "live": {
+            "queries": 12,
+            "p50Ms": 1009.7,
+            "p95Ms": 1199.122,
+            "includesInference": true
+          }
+        },
+        "ko_technical": {
+          "retrieval": {
+            "top1": 0.35417,
+            "recallAtK": 0.73958,
+            "mrr": 0.53194,
+            "allEntityRecall": 0.6875,
+            "readCoverage": 0.73958,
+            "evidenceChecks": 58,
+            "evidenceHits": 43,
+            "evidenceRecall": 0.7413793103448276,
+            "allEvidenceRecall": 0.6875,
+            "pageChecks": 58,
+            "pageRecall": 0.7413793103448276,
+            "tableChecks": 8,
+            "tableRecall": 0.625,
+            "negativeChecks": 43,
+            "falseVerifications": 0,
+            "falseVerificationRate": 0.0,
+            "meanReadChars": 22539.75,
+            "maxReadChars": 37320,
+            "p95Ms": 80.15,
+            "onnxUsedQueries": 48,
+            "scanLimitedQueries": 48,
+            "warningQueries": 0
+          },
+          "allQuoteMissIds": [
+            "ho-001",
+            "ho-002",
+            "ho-005",
+            "ho-010",
+            "ho-016",
+            "ho-017",
+            "ho-018",
+            "ho-019",
+            "ho-022",
+            "ho-023",
+            "ho-025",
+            "ho-028",
+            "ho-038",
+            "ho-042",
+            "ho-048"
+          ],
+          "chatAnswerable": {
+            "questions": 48,
+            "counts": {
+              "uncertain": 48
+            },
+            "byBucket": {
+              "table": {
+                "uncertain": 8
+              },
+              "confusable": {
+                "uncertain": 10
+              },
+              "exact_number": {
+                "uncertain": 9
+              },
+              "paraphrase": {
+                "uncertain": 11
+              },
+              "multi_doc": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 48
+            }
+          },
+          "chatUnanswerable": {
+            "questions": 40,
+            "counts": {
+              "uncertain": 21,
+              "insufficient": 19
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 6,
+                "insufficient": 4
+              },
+              "absent_id": {
+                "insufficient": 10
+              },
+              "near_miss": {
+                "insufficient": 5,
+                "uncertain": 5
+              },
+              "missing_detail": {
+                "uncertain": 10
+              }
+            },
+            "reasons": {
+              "partial_overlap": 21,
+              "no_overlap": 4,
+              "missing_identifier": 15
+            }
+          },
+          "chatNegativeAudit": {
+            "questions": 24,
+            "counts": {
+              "uncertain": 11,
+              "insufficient": 13
+            },
+            "byBucket": {
+              "out_of_scope": {
+                "uncertain": 1,
+                "insufficient": 5
+              },
+              "absent_id": {
+                "insufficient": 5,
+                "uncertain": 1
+              },
+              "near_miss": {
+                "insufficient": 2,
+                "uncertain": 4
+              },
+              "missing_detail": {
+                "uncertain": 5,
+                "insufficient": 1
+              }
+            },
+            "reasons": {
+              "partial_overlap": 11,
+              "no_overlap": 6,
+              "missing_identifier": 7
+            }
+          },
+          "live": {
+            "queries": 12,
+            "p50Ms": 1012.64,
+            "p95Ms": 1062.863,
+            "includesInference": true
+          }
+        }
+      },
+      "originalRetrieval": {
+        "top1": 0.1875,
+        "recallAtK": 0.29167,
+        "mrr": 0.22986,
+        "allEntityRecall": 0.27083,
+        "readCoverage": 0.29167,
+        "evidenceChecks": 58,
+        "evidenceHits": 15,
+        "evidenceRecall": 0.25862068965517243,
+        "allEvidenceRecall": 0.2708333333333333,
+        "pageChecks": 58,
+        "pageRecall": 0.25862068965517243,
+        "tableChecks": 8,
+        "tableRecall": 0.0,
+        "negativeChecks": 15,
+        "falseVerifications": 0,
+        "falseVerificationRate": 0.0,
+        "meanReadChars": 4957.81,
+        "maxReadChars": 24550,
+        "p95Ms": 71.61,
+        "onnxUsedQueries": 48,
+        "scanLimitedQueries": 48,
+        "warningQueries": 0
+      },
+      "originalLive": {
+        "queries": 12,
+        "p50Ms": 1770.59,
+        "p95Ms": 2179.41,
+        "includesInference": true
+      }
+    }
+  ],
+  "development": {
+    "technical10000": {
+      "top1": 0.5082,
+      "recallAtK": 0.78689,
+      "mrr": 0.62077,
+      "allEntityRecall": 0.7541,
+      "readCoverage": 0.78689,
+      "evidenceChecks": 67,
+      "evidenceHits": 52,
+      "evidenceRecall": 0.7761194029850746,
+      "allEvidenceRecall": 0.7540983606557377,
+      "pageChecks": 67,
+      "pageRecall": 0.7761194029850746,
+      "tableChecks": 0,
+      "tableRecall": null,
+      "negativeChecks": 52,
+      "falseVerifications": 0,
+      "falseVerificationRate": 0.0,
+      "meanReadChars": 21608.2,
+      "maxReadChars": 36090,
+      "p95Ms": 84.44,
+      "onnxUsedQueries": 61,
+      "scanLimitedQueries": 61,
+      "warningQueries": 0
+    },
+    "original10000": {
+      "top1": 0.21311,
+      "recallAtK": 0.27869,
+      "mrr": 0.24235,
+      "allEntityRecall": 0.2623,
+      "readCoverage": 0.27869,
+      "evidenceChecks": 67,
+      "evidenceHits": 18,
+      "evidenceRecall": 0.26865671641791045,
+      "allEvidenceRecall": 0.26229508196721313,
+      "pageChecks": 67,
+      "pageRecall": 0.26865671641791045,
+      "tableChecks": 0,
+      "tableRecall": null,
+      "negativeChecks": 18,
+      "falseVerifications": 0,
+      "falseVerificationRate": 0.0,
+      "meanReadChars": 6143.84,
+      "maxReadChars": 26536,
+      "p95Ms": 86.97,
+      "onnxUsedQueries": 61,
+      "scanLimitedQueries": 61,
+      "warningQueries": 0
+    },
+    "original48": {
+      "top1": 0.11475,
+      "recallAtK": 0.42623,
+      "mrr": 0.24098,
+      "allEntityRecall": 0.40984,
+      "readCoverage": 0.42623,
+      "evidenceChecks": 67,
+      "evidenceHits": 27,
+      "evidenceRecall": 0.40298507462686567,
+      "allEvidenceRecall": 0.4098360655737705,
+      "pageChecks": 67,
+      "pageRecall": 0.40298507462686567,
+      "tableChecks": 0,
+      "tableRecall": null,
+      "negativeChecks": 27,
+      "falseVerifications": 0,
+      "falseVerificationRate": 0.0,
+      "meanReadChars": 21031.25,
+      "maxReadChars": 29974,
+      "p95Ms": 19.91,
+      "onnxUsedQueries": 61,
+      "scanLimitedQueries": 0,
+      "warningQueries": 0
+    },
+    "shortChunkTrial48": {
+      "top1": 0.09836,
+      "recallAtK": 0.33607,
+      "mrr": 0.18443,
+      "allEntityRecall": 0.32787,
+      "readCoverage": 0.33607,
+      "evidenceChecks": 67,
+      "evidenceHits": 22,
+      "evidenceRecall": 0.3283582089552239,
+      "allEvidenceRecall": 0.32786885245901637,
+      "pageChecks": 67,
+      "pageRecall": 0.3283582089552239,
+      "tableChecks": 0,
+      "tableRecall": null,
+      "negativeChecks": 22,
+      "falseVerifications": 0,
+      "falseVerificationRate": 0.0,
+      "meanReadChars": 25521.57,
+      "maxReadChars": 37798,
+      "p95Ms": 27.73,
+      "onnxUsedQueries": 61,
+      "scanLimitedQueries": 0,
+      "warningQueries": 0
+    }
+  }
+}
