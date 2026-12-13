@@ -137,6 +137,51 @@ class EvidenceCheckTests(unittest.TestCase):
         query = "폴더 열기 도중 다른 프로젝트로 옮기면 이전 화면이 남는 이유가 뭔가요?"
         self.assertEqual(assess_evidence(query, docs)["status"], "uncertain")
 
+    def test_concrete_fields_and_actions_must_be_supported_in_the_same_passage(self):
+        subject = "Server configuration change history. "
+        for query, unrelated, related in (
+            ("서버 설정 변경 기록의 메타데이터는 어느 필드에 들어가나요?", "Field notes.", "Metadata field."),
+            ("서버 설정 변경을 적용한 뒤 응답이 롤백됐다고 판단해도 되나요?",
+             "Response sent.", "Response after rollback."),
+            ("서버 설정 변경 기록에서 첫 단계는 어떻게 확인하나요?",
+             "First request. Last stage.", "First stage."),
+            ("이전 서버 설정 변경 기록을 어디서 확인하나요?",
+             "Previous query.", "Previous server."),
+            ("서버 설정 변경 기록은 어느 필드에 저장하나요?",
+             "Field change_metadata. Rejected.", "Field change_metadata."),
+        ):
+            with self.subTest(query=query):
+                separate = {**evidence(subject + unrelated), **evidence(related, "wiki/other.md")}
+                self.assertEqual(assess_evidence(query, separate)["status"], "uncertain")
+                self.assertEqual(assess_evidence(query, evidence(subject + related))["status"], "supported")
+
+    def test_date_is_one_condition_and_capability_does_not_require_a_count(self):
+        query = "서버 설정 변경 기록의 12월 10일 요청은 몇 건인가요?"
+        unrelated = evidence("서버 설정 변경 기록 요청 12건, 10일 처리 완료, 4건 누락.")
+        related = evidence("서버 설정 변경 기록 12월 10일 요청 4건 처리 완료.")
+        self.assertEqual(assess_evidence(query, unrelated)["status"], "uncertain")
+        self.assertEqual(assess_evidence(query, related)["status"], "supported")
+        capability = "서버 설정 변경을 대시보드에서 확인할 수 있나요?"
+        self.assertEqual(assess_evidence(capability, evidence("Dashboard server settings changed."))["status"],
+                         "supported")
+
+    def test_partial_evidence_for_separate_phases_remains_advisory(self):
+        docs = evidence("서버 설정 변경 기록은 대시보드에 표시한다.")
+        for query in ("서버 설정 변경 기록은 처음에 어떻게 표시했어? 후속 변경은 어디에 표시해?",
+                      "서버 설정 변경 기록만으로 대시보드 설정을 확인할 수 있나요?"):
+            self.assertEqual(assess_evidence(query, docs)["reason"], "qualified_request")
+
+    def test_order_must_bind_the_requested_object_not_the_next_clause(self):
+        query = "서버 설정 변경 기록에서 체크포인트를 남기기 전에 뭘 확인해?"
+        prefix = "Server configuration change history. "
+        for body, status in (
+            ("Before restarting, verify the checkpoint.", "uncertain"),
+            ("Before saving a checkpoint, verify settings.", "supported"),
+            ("체크포인트를 남기기 전에 설정을 확인합니다.", "supported"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(assess_evidence(query, evidence(prefix + body))["status"], status)
+
     def test_totals_are_not_individual_measurements(self):
         docs = evidence("서버 설정 변경 시간은 총 42초입니다.")
         for query in ("서버 설정 변경 시간은 각각 몇 초야?", "서버 설정 변경을 시간순으로 정리해 줘"):

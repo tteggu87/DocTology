@@ -12,7 +12,7 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from studio.core.query_terms import identifier_matches, particle_base
-from studio.core.technical_terms import concepts
+from studio.core.technical_terms import _TERMS, concepts
 
 if TYPE_CHECKING:
     from studio.core.retrieval import ReadReceipt
@@ -51,13 +51,16 @@ _FOLLOW_UP = re.compile(
 _QUALIFIED = re.compile(
     r"않|없|못한|못했|없이|제외|아니|(?:^|\s)안\s|(?:켠|켜면|끄면|끄고|끈)\b|비활성|활성화|"
     r"\b(?:not|never|without|except|excluding|disabled?|enabled?|no)\b|"
+    r"(?:처음|초기|이전|당초)[^?]{0,120}\?\s*(?:후속|나중|이후|변경|수정)|"
+    r"하기만|만으로|만\s+(?:넘겨|전달해|제공해|지정해)|만\s*해도|\b(?:solely|only by)\b|"
+    r"때마다|어느\s*순서|다르게|비었|비어\s*있|서로\s*다른|"
     r"별로|각각|나열|순서대로|순으로|\s중(?:에서)?\s|가장\s|최[댓솟]값|정확[한히]|원문[을은]?\s*(?:그대로|인용|보여|가져)|전체\s*경로|"
     r"몇[^?]{1,45}몇|차이[가는를]?\s*얼마|\bhow (?:much )?(?:faster|slower|higher|lower)\b|"
     r"(?:중|가운데|중에서)\s.{0,36}(?:몇|얼마)|(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\s*(?:개|건|명|회)[로가를씩의 ]|"
     r"\b(?:each|per|breakdown|exact|verbatim|individual|slowest|fastest)\b"
 )
 _ASK_VALUE = re.compile(
-    r"몇|얼마|\s(?:수|개수|횟수)(?:[를는가와의]|\b)|중앙값|평균|합계|번호|"
+    r"몇|얼마|\s(?:수(?!\s*있)|개수|횟수)(?:[를는가와의]|\b)|중앙값|평균|합계|번호|"
     r"\b(?:how (?:much|many|long)|number|count|median|average|total|duration)\b"
 )
 _NUMBER = re.compile(r"(?<![a-z0-9_.-])\d+(?:,\d{3})*(?:\.\d+)?(?![\d_]|[.-]\d)")
@@ -72,7 +75,7 @@ _UNITS = (
     (r"포트\s*번호|\bport number", r"(?:\bport\b|포트)\D{0,12}\d{1,5}\b|:\d{2,5}\b"),
 )
 _UNAVAILABLE = re.compile(
-    r"기록되지 않|확인되지 않|미확인|확인 불가|자료가 없|"
+    r"기각|철회|반려(?:\b|되|된)|폐기된|거부된|\b(?:rejected|withdrawn|discarded)\b|기록되지 않|확인되지 않|미확인|확인 불가|자료가 없|"
     r"\bnot (?:a |an )?(?:speed\s+|performance\s+)?(?:claim|estimate|prediction|benchmark)\b|"
     r"\b(?:unverified|unknown|not (?:recorded|available|documented|tested|measured))\b"
 )
@@ -81,6 +84,7 @@ _METRICS = frozenset("순위 평균 중앙값 최대값 최댓값 최솟값 최�
 # Additional common terms for attributes and operations in read prose.
 # Keep these local to triage: they do not change ranking or expand a search.
 _ATTRIBUTES = {
+    "폴더": "folder directory", "체크포인트": "checkpoint checkpoints", "명령줄": "cli command",
     "열기": "open opening", "프로젝트": "project projects",
     "위치": "location anchor", "엑셀": "excel xlsx", "한글": "hwp hwpx korean",
     "시험": "test tests testing", "검사": "check checks", "계획": "plan planning",
@@ -97,6 +101,81 @@ _ATTRIBUTES = {
     "예산": "budget", "비용": "cost", "가격": "price", "일정": "schedule",
     "최대값": "maximum max", "최소값": "minimum min", "정확도": "accuracy", "비율": "ratio rate",
 }
+
+
+# A topic match alone says little about a requested field or a conditional
+# action. Preserve concrete roles locally, without adding votes to coverage.
+_ROLES = {
+    "테이블": "table tables", "필드": "field fields", "메타데이터": "metadata",
+    "페이지": "page pages", "컬럼": "column columns", "속성": "attribute attributes",
+    "변수": "variable variables", "옵션": "option options flag flags",
+    "세션": "session sessions", "파일명": "filename filenames",
+    "서버": "server servers", "주소": "address url", "경로": "path paths",
+    "설정": "settings configuration config", "권한": "permission permissions",
+    "교체": "replace replaced replacing replacement", "롤백": "rollback revert reverted",
+    "수집": "collect collection collected ingest ingestion fetch download",
+    "삭제": "remove delete deleted deletion", "저장": "store storage save saved",
+    "변경": "change changed update updated", "복구": "recovery recover restore",
+    "설치": "installation installed install", "승인": "approval approve approved",
+    "실패": "fail failed failure", "검증": "validate validation verify verification",
+    "쓰기": "write writes writing", "체크포인트": "checkpoint checkpoints",
+    "제출": "submit submission submitted", "배포": "deploy deployment release",
+    "업그레이드": "upgrade upgrading", "조회": "query lookup read search",
+    "시작": "start started startup", "종료": "stop exit shutdown",
+}
+_ROLE = re.compile(
+    r"(?:어떤|어느|무슨|여러|다른)\s+([가-힣]{2,})|"
+    r"\b([가-힣]{2,})(?:는|은)(?=\s+(?:어느|어떤|무슨))|"
+    r"\b([가-힣]{2,})(?:를|을)\s+(?:적용|사용|실행|완료|허용|검증|시도|수행)|"
+    r"\b([가-힣]{2,})\s+(?:전|후)(?:에|까지|부터|\b)|"
+    r"\b([가-힣]{2,}?)(?:하면|되면|됐다면|됐다고|된다고|했다면|한\s*뒤|한\s*후|할\s*때)"
+)
+_ORDER = {
+    "첫": r"(?:첫(?:\s*번째)?|최초|처음|\b(?:first|initial)\b)",
+    "이전": r"(?:이전|기존|직전|종전|\b(?:prior|earlier|previous|former|old)\b)",
+}
+
+
+def _required_roles(query: str) -> dict[str, set[str]]:
+    roles = {}
+    for match in _ROLE.finditer(query):
+        word = particle_base(match[match.lastindex])
+        if word in _ROLES:
+            roles[word] = set(_ROLES[word].split())
+    # A named attribute of a second entity cannot be inferred from the
+    # first entity. Use the original noun before Korean case particles.
+    for word in re.findall(r"\b([가-힣]{2,})(?:에서|의|에|를|을|과|와|이|가)\b", query):
+        if word in _ATTRIBUTES:
+            names = (*concepts(word), _ATTRIBUTES[word])
+            roles[word] = {term for name in names for term in name.split()}
+    return roles
+
+
+def _scoped_terms(query: str) -> list[re.Pattern[str]]:
+    """Keep modifiers adjacent to their subject instead of crediting unrelated hits."""
+    required = []
+    for marker, word in re.findall(r"\b(첫|이전)\s+([가-힣]{2,})", query):
+        word = particle_base(word)
+        if word in _GENERIC:
+            continue
+        aliases = (_TERMS.get(word, ""), _ATTRIBUTES.get(word, ""))
+        terms = {term for group in aliases for term in group.split()}
+        if terms:
+            variants = "|".join(re.escape(term) for term in sorted(terms))
+            required.append(re.compile(rf"{_ORDER[marker]}\s*(?:{word}|(?:{variants})\b)"))
+    # An event that must precede another needs evidence of that order
+    # and of the action's object in the same clause.
+    for noun in re.findall(r"\b([가-힣]{2,})(?:을|를)\s+\w+기\s*전(?:에|까지|\b)", query):
+        names = {noun, *_TERMS.get(noun, "").split(), *_ROLES.get(noun, "").split()}
+        subject = "|".join(re.escape(n) for n in sorted(names))
+        required.append(re.compile(
+            rf"(?:{subject})[^.,?!\n]{{0,36}}(?:기\s*전|에\s*앞서)|"
+            rf"\b(?:before|prior to)\b[^.,?!\n]{{0,48}}(?:{subject})\b"
+        ))
+    # Month and day cannot be supplied by unrelated counts in the window.
+    for month, day in re.findall(r"(?<!\d)(\d{1,2})월\s*(\d{1,2})일", query):
+        required.append(re.compile(rf"(?<!\d)0?{int(month)}월\s*0?{int(day)}일"))
+    return required
 
 
 def _literals(text: str) -> set[str]:
@@ -165,6 +244,8 @@ def _local_support(query: str, words: list[str], passages: dict[str, str], codes
     coverage = .30 if len(known) >= 3 else .40
     threshold = len(groups) if complete else max(3, ceil(len(groups) * coverage))
     attribute = re.search(r"([가-힣]{2,})(?:은|는|이|가|을|를)\s*(?:뭐|얼마|몇|알려|찾아|무엇|[?]|$)", query)
+    roles = _required_roles(query)
+    scoped = _scoped_terms(query)
     reason = "partial_overlap"
     width = 480 if units else 960
     # A specific initial noun may be the only named subject of a long question.
@@ -192,6 +273,10 @@ def _local_support(query: str, words: list[str], passages: dict[str, str], codes
                 continue
             if quantitative and any(g & {"network", "wireless", "remote", "removable"} and g not in hits
                                     for g in groups):
+                continue
+            if any(word not in span and terms.isdisjoint(tokens) for word, terms in roles.items()):
+                continue
+            if any(not marker.search(span) for marker in scoped):
                 continue
             values = _numbers(span)
             if (not numbers.issubset(values) or any(not re.search(unit, span) for unit in units)
