@@ -389,7 +389,11 @@
   <dialog id="status-dialog" class="studio-dialog" aria-labelledby="status-title">
     <header><h2 id="status-title">검색 및 모델 상태</h2><form method="dialog"><button aria-label="상태 창 닫기">닫기</button></form></header>
     <div id="status-details" role="region" aria-labelledby="status-title" tabindex="0"></div>
-    <footer><button id="status-llm-settings-btn" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button><button id="refresh-status-btn" type="button">상태 다시 확인</button></footer>
+    <footer>
+      <button id="status-llm-settings-btn" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
+      <button id="status-onnx-settings-btn" type="button" aria-haspopup="dialog" aria-controls="onnx-settings-dialog" hidden>ONNX 설정</button>
+      <button id="refresh-status-btn" type="button">상태 다시 확인</button>
+    </footer>
   </dialog>
   <dialog id="llm-settings-dialog" class="studio-dialog llm-settings" aria-labelledby="llm-settings-title">
     <header>
@@ -489,10 +493,11 @@
           <p id="onnx-passages-help">모델의 입력 한도를 넘는 부분을 나눠 색인합니다. 시간과 저장 공간이 더 필요합니다. 변경하려면 ‘벡터 재임베딩’을 누르세요.</p>
         </section>
       </fieldset>
+      <p id="onnx-index-help">벡터 재임베딩 시 위키와 원문 Markdown을 이 기기에서 색인합니다. 전체 색인 범위는 ‘검색 및 모델 상태’에서 확인하세요.</p>
       <p id="onnx-action-status" role="status"></p>
       <footer class="onnx-dialog-footer">
         <button id="onnx-clear-btn" class="btn-sm btn-danger-ghost" type="button">설정 해제</button>
-        <button id="onnx-reindex-btn" class="btn-secondary" type="button">벡터 재임베딩</button>
+        <button id="onnx-reindex-btn" class="btn-secondary" type="button" aria-describedby="onnx-index-help">벡터 재임베딩</button>
         <button id="onnx-save-btn" class="btn-primary" type="submit">저장</button>
       </footer>
     </form>

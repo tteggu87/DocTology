@@ -681,6 +681,33 @@ function onnxModelName(onnx) {
     ? "DragonKue KoEn E5 Tiny · " + file : file;
 }
 
+function retrievalCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString("ko-KR") : null;
+}
+
+function documentCount(value) {
+  const count = retrievalCount(value);
+  return count == null ? "미확인" : `${count}개`;
+}
+
+function indexedRatio(counts) {
+  const indexed = retrievalCount(counts?.indexed);
+  const eligible = retrievalCount(counts?.eligible);
+  if (indexed == null || eligible == null || counts.indexed > counts.eligible) return null;
+  return counts.eligible ? `${indexed}/${eligible}` : "대상 없음";
+}
+
+function rerankLabel(status) {
+  const enabled = status?.searchProfile?.rerank ?? state.health?.rerank;
+  return enabled === true ? "켜짐" : enabled === false ? "꺼짐" : "확인되지 않음";
+}
+
+function coverageLabel(coverage) {
+  return ({
+    current: "최신", partial: "일부 미색인", stale: "갱신 필요", off: "꺼짐", unavailable: "사용 불가",
+  })[coverage?.state] || "미확인";
+}
+
 function renderRetrievalStatusBadge(status) {
   const badge = $("retrieval-badge");
   if (!status) {
@@ -689,20 +716,28 @@ function renderRetrievalStatusBadge(status) {
     badge.title = "검색 및 모델 상태 다시 확인";
     return;
   }
-  const { onnx, sqlite, searchProfile } = status;
+  const { onnx, sqlite, searchProfile, vectorCoverage: coverage } = status;
   const model = onnxModelName(onnx);
   const configured = onnx?.modelConfigured || model;
   const lexical = sqlite?.fts ? "FTS 준비" : sqlite?.state === "current" ? "SQLite 준비" : "본문 스캔";
   const ready = sqlite?.fts ? "ONNX+FTS 준비" : "ONNX 준비";
   const summary = onnx?.available ? ready : configured ? "ONNX 점검 필요" : lexical;
   const fallback = searchProfile?.source === "fallback";
-  const warning = fallback || (configured && !onnx?.available);
+  const ratio = indexedRatio(coverage);
+  const needsRefresh = ["partial", "stale", "unavailable"].includes(coverage?.state) ||
+    onnx?.passages?.state === "stale";
+  const warning = fallback || (configured && !onnx?.available) || needsRefresh;
+  const showCoverage = ratio && onnx?.available && (coverage.state === "partial" ||
+    (coverage.state === "current" && !needsRefresh));
+  const compact = showCoverage ? `벡터 ${ratio}` : needsRefresh ? "벡터 점검 필요" : summary;
   badge.className = warning ? "badge badge-warn" : "badge";
-  badge.textContent = [fallback ? "기본값 복귀" : searchProfile?.label, summary].filter(Boolean).join(" · ");
+  badge.textContent = [fallback ? "기본값 복귀" : searchProfile?.label, compact].filter(Boolean).join(" · ");
   badge.title = [
     "검색 및 모델 상태 보기", lexical, model,
-    onnx?.vectors != null && `벡터 ${onnx.vectors.toLocaleString("ko-KR")}개`,
-    status.inventoryDocs != null && `문서 ${status.inventoryDocs.toLocaleString("ko-KR")}개`,
+    `리랭커 ${rerankLabel(status)}`,
+    coverage && `벡터 색인 ${coverageLabel(coverage)}`,
+    ratio && `색인 문서 ${ratio}`,
+    status.inventoryDocs != null && `탐색 문서 ${documentCount(status.inventoryDocs)}`,
   ].filter(Boolean).join(" · ");
 }
 
@@ -2274,7 +2309,7 @@ async function finishIntake(added, skipped, failures, truncated = false) {
   }
   if (truncated) summary += " · 500개 한도 도달";
   try {
-    await Promise.all([refreshFiles(), refreshRawBoard()]);
+    await Promise.all([refreshFiles(), refreshRawBoard(), refreshCoverageAfterWrite()]);
     const blocked = new Set(state.rawBoard.sources.filter(s => s.extractionIssues?.length).map(s => s.path));
     const held = added.filter(item => blocked.has(item.path));
     if (held.length) summary += ` · 추출 확인 필요 ${held.length}개`;
@@ -2485,7 +2520,7 @@ async function promoteActiveConversation(buildWiki = false) {
       });
       card.links.append(build);
       showToast("원문 저장 완료 · " + path);
-      await Promise.all([refreshFiles(), refreshRawBoard()]);
+      await Promise.all([refreshFiles(), refreshRawBoard(), refreshCoverageAfterWrite()]);
     }
   } finally {
     promotingChat = false;
@@ -2546,12 +2581,64 @@ async function refreshRetrievalStatus() {
   renderRetrievalStatusBadge(data);
 }
 
+async function refreshCoverageAfterWrite() {
+  // Do not let a failed status request turn a successful upload into a reported failure.
+  try {
+    await refreshRetrievalStatus();
+  } catch {
+    state.retrievalStatus = null;
+    renderRetrievalStatusBadge(null);
+  }
+}
+
+function renderVectorCoverage(host, retrieval, section) {
+  const data = retrieval?.vectorCoverage;
+  if (!data) {
+    if (retrieval) host.append(element("p", "이 서버는 문서별 벡터 색인 범위를 제공하지 않습니다.", "status-note"));
+    return;
+  }
+  const ratio = indexedRatio(data);
+  const stale = data.state === "stale" || data.state === "unavailable";
+  const panel = element("section", null, "vector-coverage" + (stale || data.state === "partial" ? " needs-check" : ""));
+  const heading = element("div", null, "coverage-heading");
+  heading.append(element("h3", "벡터 색인 범위"), element("strong", coverageLabel(data)));
+  panel.append(heading);
+  const summary = element("div", null, "coverage-summary");
+  summary.append(element("strong", ratio || "미확인"), element("span", "색인 문서 / 대상 문서"));
+  panel.append(summary);
+  if (ratio && data.eligible > 0 && ["current", "partial"].includes(data.state)) {
+    const meter = element("progress");
+    meter.max = data.eligible;
+    meter.value = data.indexed;
+    meter.ariaLabel = "대상 문서 중 벡터가 있는 문서";
+    panel.append(meter);
+  }
+  const split = element("div", null, "coverage-breakdown");
+  for (const [label, group] of [["위키", data.wiki], ["원문", data.raw]]) {
+    split.append(element("span", `${label} ${indexedRatio(group) || "미확인"}`));
+  }
+  panel.append(split);
+  if (stale || data.missing > 0) {
+    const note = stale ? "최신 상태를 확인할 수 없습니다." : `대상 문서 중 ${documentCount(data.missing)}에 벡터가 없습니다.`;
+    panel.append(element("p", note + (state.mode === "wiki" ? " ONNX 설정에서 벡터를 재임베딩하세요." : ""), "status-note"));
+  }
+  host.append(panel);
+  const exclusions = [["메타 문서", "metadata"], ["작업 지침", "instructions"], ["빈 문서 등", "other"]]
+    .filter(([, key]) => data.exclusions?.[key] > 0)
+    .map(([name, key]) => `${name} ${documentCount(data.exclusions[key])}`);
+  section("문서 구성", [
+    ["탐색 문서", documentCount(retrieval.inventoryDocs)],
+    ["색인 제외", [documentCount(data.excluded), ...exclusions].join(" · ")],
+  ]);
+}
+
 function renderDiagnostics() {
   const host = $("status-details");
   host.replaceChildren();
   const retrieval = state.retrievalStatus;
   const profile = retrieval?.searchProfile;
   const onnx = retrieval?.onnx;
+  const coverage = retrieval?.vectorCoverage;
   const llm = state.health?.llm;
   const yesNo = value => value == null ? "확인되지 않음" : value ? "예" : "아니요";
   const statusLabel = value => ({
@@ -2566,13 +2653,19 @@ function renderDiagnostics() {
     }
     host.append(element("h3", title), list);
   }
-  if (profile) {
+  if (retrieval) {
     const source = { default: "기본값", session: "이번 실행만", validated: "검증 후 적용", fallback: "기본값으로 복귀" };
-    section("검색 설정", [
-      ["프로필", [profile.label || profile.id, source[profile.source]].filter(Boolean).join(" · ")],
-      ["후보 재정렬", yesNo(profile.rerank)],
-      ...(profile.reason ? [["사유", profile.reason]] : [])
+    const engines = [onnx?.available && "ONNX 의미 검색", retrieval.sqlite?.fts && "SQLite FTS",
+      retrieval.lanes?.scan && "본문 스캔"].filter(Boolean);
+    section("현재 검색 설정", [
+      ["검색 엔진", engines.join(" · ") || null],
+      ["프로필", [profile?.label, profile?.id, source[profile?.source]].filter(Boolean).join(" · ") || null],
+      ["리랭커", rerankLabel(retrieval)],
+      ...(profile?.reason ? [["사유", profile.reason]] : [])
     ]);
+    renderVectorCoverage(host, retrieval, section);
+  }
+  if (profile) {
     const result = profile.validation;
     if (profile.source === "validated" && Number.isInteger(result?.queries) && result.queries > 0) {
       const pct = new Intl.NumberFormat("ko-KR", { style: "percent", maximumFractionDigits: 2 });
@@ -2602,14 +2695,20 @@ function renderDiagnostics() {
   section("ONNX 의미 검색", [
     ["준비 상태", onnx?.available ? "사용 가능" : statusLabel(onnx?.state) || (onnx ? "사용 불가" : null)],
     ["설정한 모델", onnxModelName(onnx) || (onnx?.modelConfigured === false ? "미설정" : null)],
-    ["저장 벡터", (onnx?.vectorsRows ?? onnx?.vectors)?.toLocaleString("ko-KR")],
-    ...(onnx?.passages ? [["긴 문서 검색", passageStatusLabel(onnx.passages)]] : []),
+    ["저장 벡터", retrievalCount(coverage ? coverage.totalVectors : onnx?.vectorsRows ?? onnx?.vectors)],
+    ...(coverage ? [
+      ["기본 위키", retrievalCount(coverage.primaryVectors)],
+      ["원문·추가 위키", retrievalCount(coverage.additionalVectors)],
+      ["긴 문서 추가 구간", retrievalCount(coverage.passageVectors)]
+    ] : []),
+    ...(onnx?.passages ? [["긴 문서 검색", passageStatusLabel(onnx.passages, coverage?.passageVectors)]] : []),
     ["패키지 준비", yesNo(onnx?.packages?.allReady)], ["모델 파일 확인", yesNo(onnx?.modelPresent)],
     ...(reason ? [["상세", reason]] : [])
   ]);
-  host.append(element("p", "모든 프로필에서 준비된 ONNX 벡터를 활용할 수 있습니다. 실제 후보 사용 여부는 각 답변 아래에 표시됩니다.", "status-note"));
+  host.append(element("p", "한 문서가 여러 벡터로 나뉠 수 있습니다. 실제 ONNX 후보 사용 여부는 각 답변 아래에 표시됩니다.", "status-note"));
   section("SQLite", [
-    ["인덱스 상태", statusLabel(retrieval?.sqlite?.state)], ["문서 수", retrieval?.inventoryDocs],
+    ["인덱스 상태", statusLabel(retrieval?.sqlite?.state)],
+    ...(!coverage ? [["탐색 문서", retrievalCount(retrieval?.inventoryDocs)]] : []),
     ["전문 검색 가능", yesNo(retrieval?.sqlite?.fts)],
     ...(retrieval?.sqlite?.indexes || []).map(i => [i.name, `${statusLabel(i.state)} · ${i.rows}행`])
   ]);
@@ -2883,12 +2982,12 @@ let savedOnnxFields = "";
 // An explicit choice applies to the next rebuild, independently of model settings.
 let pendingPassages;
 
-function passageStatusLabel(passages) {
+function passageStatusLabel(passages, totalWindows) {
   if (passages?.state === "off") return "꺼짐";
   if (passages?.state === "stale") return "갱신 필요";
   if (passages?.state === "indexed") {
-    return Number.isInteger(passages.windows)
-      ? `사용 중 · 추가 구간 ${passages.windows.toLocaleString("ko-KR")}개` : "사용 중";
+    const windows = retrievalCount(totalWindows ?? passages.windows);
+    return windows == null ? "사용 중" : `사용 중 · 추가 구간 ${windows}개`;
   }
   return "상태 미확인";
 }
@@ -2935,7 +3034,12 @@ function renderOnnxConfig(config) {
   $("onnx-passages-status").dataset.state = passageState || "unknown";
   const name = status.model || config.modelPath?.split(/[\\/]/).pop();
   let label = "미설정";
-  if (status.available) label = `준비 완료 · ${Number(status.vectors ?? 0).toLocaleString()} 벡터`;
+  if (status.available) label = [
+    "준비 완료",
+    status.vectors != null && `기본 위키 벡터 ${documentCount(status.vectors)}`,
+    status.extra?.state === "indexed" && `원문·추가 위키 벡터 ${documentCount(status.extra.documents)}`,
+    status.extra?.state === "stale" && "원문·추가 위키 갱신 필요",
+  ].filter(Boolean).join(" · ");
   else if (config.configured && status.modelPresent === false) label = "모델 파일 확인 필요";
   else if (config.configured && status.packages?.allReady === false) label = "패키지 설치 필요";
   else if (config.configured) label = "모델 설정됨 (재임베딩 필요)";
@@ -3092,10 +3196,13 @@ async function reindexOnnx() {
     const result = res.body;
     const ready = res.ok && result.status === "ready";
     if (ready) pendingPassages = undefined;
-    const count = Number.isInteger(result.vectors) ? ` ${result.vectors.toLocaleString()}개` : "";
-    const windows = result.passages?.windows;
-    const coverage = Number.isInteger(windows) ? ` · 추가 구간 ${windows.toLocaleString("ko-KR")}개` : "";
-    const message = ready ? `벡터${count} 생성 완료${coverage}` :
+    const counts = [
+      "벡터 생성 완료",
+      result.vectors != null && `기본 위키 ${documentCount(result.vectors)}`,
+      result.extra?.documents != null && `원문·추가 위키 ${documentCount(result.extra.documents)}`,
+      result.passages?.windows != null && `추가 구간 ${documentCount(result.passages.windows)}`,
+    ];
+    const message = ready ? counts.filter(Boolean).join(" · ") :
       result.error || result.reason || (result.status === "skipped" ? "벡터 생성을 건너뛰었습니다." : `벡터 생성 실패 (HTTP ${res.status})`);
     $("onnx-action-status").textContent = message;
     showToast(message, ready || result.status === "skipped" ? "info" : "error");
@@ -3120,6 +3227,7 @@ async function bootstrap() {
     state.workspaceRoot = health.workspaceRoot || "";
     state.token = session.token || "";
     $("onnx-settings-btn").hidden = state.mode !== "wiki" || !state.token || !state.workspaceRoot;
+    $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
     state.graphs = graphsData.graphs || [];
 
     const modeBadge = $("mode-badge");
@@ -3280,6 +3388,10 @@ $("retrieval-badge").addEventListener("click", () => {
   refreshDiagnostics();
 });
 $("refresh-status-btn").addEventListener("click", refreshDiagnostics);
+$("status-onnx-settings-btn").addEventListener("click", () => {
+  $("status-dialog").close();
+  openOnnxSettings();
+});
 $("onnx-settings-btn").addEventListener("click", openOnnxSettings);
 $("onnx-close-btn").addEventListener("click", () => $("onnx-settings-dialog").close());
 $("onnx-scan-folder-btn").addEventListener("click", () => runOnnxAction(scanOnnxFolder, "onnx-scan-status"));
