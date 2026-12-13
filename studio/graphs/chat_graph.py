@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from studio.core.citations import CitationIndex, answer_links
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
-from studio.core.retrieval import ReadReceipt, UnifiedRetrieval
+from studio.core.retrieval import DocumentInventory, ReadReceipt, UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.graphs.state import ChatState, GraphEvent
 
@@ -115,7 +115,10 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "hybrid_retrieve"}))
-        state, retrieve_events = self.hybrid_retrieve(state, history=ctx["history"], hints=ctx["hints"])
+        ctx["inventory"] = self.retrieval.inventory()
+        state, retrieve_events = self.hybrid_retrieve(
+            state, history=ctx["history"], hints=ctx["hints"], inventory=ctx["inventory"],
+        )
         for ev in retrieve_events:
             self._emit(ev)
         self._emit(GraphEvent("node_end", {"node": "hybrid_retrieve"}))
@@ -127,7 +130,7 @@ class WikiChatGraph:
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "read_and_expand"}))
         state, excerpts, read_events = self.read_and_expand(
-            state, cancel_event=ctx["cancel_event"], hints=ctx["hints"]
+            state, cancel_event=ctx["cancel_event"], hints=ctx["hints"], inventory=ctx.pop("inventory"),
         )
         ctx["excerpts"] = excerpts
         for ev in read_events:
@@ -177,10 +180,11 @@ class WikiChatGraph:
 
     def hybrid_retrieve(
         self, state: ChatState, *, history: list[dict] | None = None, hints: dict[str, str] | None = None,
+        inventory: DocumentInventory | None = None,
     ) -> tuple[ChatState, list[GraphEvent]]:
         events: list[GraphEvent] = []
-        inv = self.retrieval.inventory()
-        result = self.retrieval.search(state.query, limit=8, scope="all")
+        inv = self.retrieval.inventory() if inventory is None else inventory
+        result = self.retrieval.search(state.query, limit=8, scope="all", inventory=inv)
         state.warnings.extend(result.warnings)
         if result.metadata.get("scanLimited"):
             state.warnings.append("본문 검색 범위가 제한되어 일부 문서의 내용을 확인하지 못했습니다.")
@@ -264,6 +268,7 @@ class WikiChatGraph:
         *,
         cancel_event: threading.Event | None = None,
         hints: dict[str, str] | None = None,
+        inventory: DocumentInventory | None = None,
     ) -> tuple[ChatState, dict[str, ReadReceipt], list[GraphEvent]]:
         events: list[GraphEvent] = []
         excerpts: dict[str, ReadReceipt] = {}
@@ -309,8 +314,11 @@ class WikiChatGraph:
                     elif issues:
                         state.warnings.append(f"추출본을 답변 근거에서 제외했습니다 ({rel}) · {', '.join(issues)}")
                         continue
+                if inventory is None:
+                    inventory = self.retrieval.inventory()
                 receipt = self.retrieval.read_document(
                     rel, limit=per_doc_limit, focus_query=state.query, focus_hint=(hints or {}).get(rel, ""),
+                    inventory=inventory,
                 )
             except (OSError, ValueError) as exc:
                 state.warnings.append(f"문서 읽기 생략 ({rel}): {exc}")

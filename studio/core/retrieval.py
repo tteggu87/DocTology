@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
+from functools import cached_property
 import hashlib
 import importlib.util
+from itertools import islice
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -314,6 +317,32 @@ class WikiBootstrapBinding:
             return [], f"ONNX 의미 검색 폴백: {exc}"
 
 
+class DocumentInventory(Mapping[str, Path]):
+    """One request's discovery hints. Never cache file contents or read permissions."""
+
+    def __init__(self, owner: UnifiedRetrieval, paths: dict[str, Path]) -> None:
+        self.owner = owner
+        self._paths = paths
+
+    def __getitem__(self, key: str) -> Path:
+        return self._paths[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._paths)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    @cached_property
+    def by_stem(self) -> dict[str, str | None]:
+        # A bare wikilink must never choose among duplicate names.
+        lookup: dict[str, str | None] = {}
+        for relative, path in self._paths.items():
+            stem = path.stem
+            lookup[stem] = None if stem in lookup else relative
+        return lookup
+
+
 class UnifiedRetrieval:
     """Strictly read-only retrieval across vault SQLite indexes, ONNX vectors, and Markdown surfaces."""
 
@@ -369,7 +398,7 @@ class UnifiedRetrieval:
             return True
         return False
 
-    def inventory(self) -> dict[str, Path]:
+    def inventory(self) -> DocumentInventory:
         found: dict[str, Path] = {}
         if self.mode == "wiki":
             roots = [self.workspace_root / "wiki", self.workspace_root / "raw"]
@@ -387,19 +416,26 @@ class UnifiedRetrieval:
             ]
         for single in singles:
             if self._is_safe_regular_file(single):
-                rel = single.resolve().relative_to(self.workspace_root).as_posix()
+                rel = single.relative_to(self.workspace_root).as_posix()
                 if self._admitted_relatives_for_path(rel):
-                    found[rel] = single.resolve()
+                    found[rel] = single
         for base in roots:
             if not base.exists() or base.is_symlink() or not base.is_dir():
                 continue
-            for path in sorted(base.rglob("*.md")):
+            for path in base.rglob("*.md"):
                 if not self._is_safe_regular_file(path):
                     continue
-                rel = path.resolve().relative_to(self.workspace_root).as_posix()
+                rel = path.relative_to(self.workspace_root).as_posix()
                 if self._admitted_relatives_for_path(rel):
-                    found[rel] = path.resolve()
-        return dict(sorted(found.items()))
+                    found[rel] = path
+        return DocumentInventory(self, dict(sorted(found.items())))
+
+    def _request_inventory(self, inventory: DocumentInventory | None) -> DocumentInventory:
+        if inventory is None:
+            return self.inventory()
+        if inventory.owner is not self:
+            raise ValueError("Document inventory belongs to another retrieval instance")
+        return inventory
 
     def _safe_sqlite_ro(self, db_path: Path) -> sqlite3.Connection | None:
         # SQLite reads pages on demand. The Markdown byte budget does not apply.
@@ -419,7 +455,7 @@ class UnifiedRetrieval:
     def _probe_sqlite_candidates(
         self,
         terms: list[str],
-        inv: dict[str, Path],
+        inv: Mapping[str, Path],
         scope: str,
         limit: int,
     ) -> tuple[dict[str, str], list[str]]:
@@ -479,7 +515,7 @@ class UnifiedRetrieval:
     def _probe_semantic_candidates(
         self,
         query: str,
-        inv: dict[str, Path],
+        inv: Mapping[str, Path],
         limit: int,
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
         if not query.strip():
@@ -534,9 +570,12 @@ class UnifiedRetrieval:
         limit: int = 12,
         scope: str = "all",
         max_scan_files: int = 400,
+        inventory: DocumentInventory | None = None,
     ) -> SearchResult:
         terms = _extract_terms(query)
-        inv = {rel: path for rel, path in self.inventory().items() if self._in_scope(rel, scope)}
+        inv = self._request_inventory(inventory)
+        if scope != "all":
+            inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
             return SearchResult(candidates=[], limited=False, warnings=[], metadata={})
 
@@ -561,6 +600,8 @@ class UnifiedRetrieval:
 
         for rel in scan_paths:
             path = inv[rel]
+            if not self._is_safe_regular_file(path):
+                continue
             try:
                 raw = path.read_bytes()
                 if len(raw) > MAX_FILE_BYTES:
@@ -697,7 +738,7 @@ class UnifiedRetrieval:
         }
         return SearchResult(candidates=candidates, limited=limited, warnings=warnings, metadata=meta)
 
-    def _resolve_outbound_links(self, relative: str, text: str, inv: dict[str, Path]) -> list[str]:
+    def _resolve_outbound_links(self, relative: str, text: str, inv: DocumentInventory) -> list[str]:
         found: list[str] = []
         seen: set[str] = set()
         current_dir = PurePosixPath(relative).parent
@@ -723,32 +764,26 @@ class UnifiedRetrieval:
 
         if "[[" not in text:
             return found
-        by_stem: dict[str, list[str]] = {}
-        for rel in inv:
-            stem = PurePosixPath(rel).stem
-            by_stem.setdefault(stem, []).append(rel)
-
         for match in _WIKI_LINK_RE.finditer(text):
             target = match.group(1).strip()
             if not target:
                 continue
-            candidates = []
             if target in inv:
-                candidates = [target]
+                candidate = target
             elif f"{target}.md" in inv:
-                candidates = [f"{target}.md"]
-            elif target in by_stem and len(by_stem[target]) == 1:
-                candidates = by_stem[target]
-            for candidate in candidates:
-                if candidate != relative and candidate not in seen:
-                    seen.add(candidate)
-                    found.append(candidate)
+                candidate = f"{target}.md"
+            else:
+                candidate = inv.by_stem.get(target)
+            if candidate and candidate != relative and candidate not in seen:
+                seen.add(candidate)
+                found.append(candidate)
 
         return found
 
     def read_document(
         self, relative_path: str, *, offset: int = 0, limit: int = 10000,
         focus_query: str = "", focus_hint: str = "",
+        inventory: DocumentInventory | None = None,
     ) -> ReadReceipt:
         norm = str(relative_path).replace("\\", "/").lstrip("/")
         if not self._admitted_relatives_for_path(norm):
@@ -768,8 +803,13 @@ class UnifiedRetrieval:
             safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint)
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
-        inv = self.inventory()
-        links = self._resolve_outbound_links(norm, text, inv)
+        links = []
+        if "[[" in text or "](" in text:
+            inv = self._request_inventory(inventory)
+            links = [
+                target for target in self._resolve_outbound_links(norm, text, inv)
+                if self._is_safe_regular_file(inv[target])
+            ]
         return ReadReceipt(
             path=norm,
             title=_extract_title(text, resolved.stem),
@@ -813,7 +853,7 @@ class UnifiedRetrieval:
         text, status = self.verified_receipt_text(receipt)
         return text is not None, status
 
-    def _index_status(self, name: str, inv: dict[str, Path]) -> dict[str, Any]:
+    def _index_status(self, name: str, inv: Mapping[str, Path]) -> dict[str, Any]:
         db_path = self.workspace_root / "state" / f"{name}.sqlite"
         record = {"name": name, "state": "missing", "fts": False, "rows": 0}
         if not db_path.exists():
@@ -911,15 +951,14 @@ class UnifiedRetrieval:
             },
         }
 
-    def build_knowledge_graph(self, *, max_nodes: int = 200) -> dict:
+    def build_knowledge_graph(self, *, max_nodes: int = 200, inventory: DocumentInventory | None = None) -> dict:
         """Build a read-only document link graph across admitted workspace documents."""
-        inv = self.inventory()
-        rel_paths = sorted(inv.keys())[: max(1, int(max_nodes))]
+        inv = self._request_inventory(inventory)
+        rel_paths = list(islice(inv, max(1, int(max_nodes))))
         selected = set(rel_paths)
         nodes_map: dict[str, dict] = {}
         edges: list[dict] = []
         seen_edges: set[tuple[str, str]] = set()
-        degrees: dict[str, int] = {p: 0 for p in rel_paths}
 
         for rel in rel_paths:
             fpath = inv[rel]
@@ -945,13 +984,13 @@ class UnifiedRetrieval:
                     continue
                 seen_edges.add(pair)
                 edges.append({"source": rel, "target": target})
-                degrees[rel] = degrees.get(rel, 0) + 1
-                degrees[target] = degrees.get(target, 0) + 1
 
-        nodes = []
-        for rel, node in nodes_map.items():
-            node["degree"] = degrees.get(rel, 0)
-            nodes.append(node)
+        # A discovered target may have disappeared or become unsafe before its read.
+        edges = [edge for edge in edges if edge["target"] in nodes_map]
+        for edge in edges:
+            nodes_map[edge["source"]]["degree"] += 1
+            nodes_map[edge["target"]]["degree"] += 1
+        nodes = list(nodes_map.values())
 
         return {
             "mode": self.mode,

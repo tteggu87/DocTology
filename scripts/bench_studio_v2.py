@@ -74,7 +74,8 @@ def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int) -> dict:
     coverage = []
     for q in questions:
         start = perf_counter()
-        result = graph.retrieval.search(q["query"], limit=limit)
+        inventory = graph.retrieval.inventory()
+        result = graph.retrieval.search(q["query"], limit=limit, inventory=inventory)
         paths = [item.path for item in result.candidates]
         state = ChatState("benchmark", str(graph.retrieval.workspace_root), "wiki", "offline", q["query"])
         graph.classify_query(state)
@@ -82,7 +83,9 @@ def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int) -> dict:
         state.retrieval_usage["candidateChars"] = result.metadata.get("candidateChars", {})
         # The evaluated read set is exactly the top K. Do not credit off-list link expansion.
         state.budget.max_docs = len(paths)
-        _, excerpts, _ = graph.read_and_expand(state, hints={c.path: c.snippet for c in result.candidates})
+        _, excerpts, _ = graph.read_and_expand(
+            state, hints={c.path: c.snippet for c in result.candidates}, inventory=inventory,
+        )
         times.append((perf_counter() - start) * 1000)
         sizes.append(state.budget.used_chars)
         ranks.append(_eval_query_metrics(paths, q["expected_paths"], required_all=q.get("required_all")))

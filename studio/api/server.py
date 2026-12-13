@@ -36,7 +36,7 @@ from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient
 from studio.core.onnx_config import (
     clear_onnx_config, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
 )
-from studio.core.retrieval import UnifiedRetrieval
+from studio.core.retrieval import DocumentInventory, UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
@@ -94,8 +94,10 @@ def _llm_health(client: LLMClient) -> dict[str, Any]:
             "defaultReasoningEffort": effort, "hasApiKey": has_key}
 
 
-def _document_relations(app: "StudioServerApp", path: str) -> dict[str, list[dict[str, str]]]:
-    graph = app.retrieval.build_knowledge_graph()
+def _document_relations(
+    app: "StudioServerApp", path: str, inventory: DocumentInventory | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    graph = app.retrieval.build_knowledge_graph(inventory=inventory)
     titles = {node["id"]: node["title"] for node in graph["nodes"]}
     outgoing, incoming, raw = set(), set(), set()
     for edge in graph["edges"]:
@@ -627,7 +629,8 @@ def _read_document(app: "StudioServerApp", path: str, *, focus_offset: int = 0) 
                     "originalFile": original, "relations": _document_relations(app, path)}
         _workspace_document(root, companion)
         read_path = companion
-    receipt = app.retrieval.read_document(read_path, limit=_PREVIEW_CHARS)
+    inventory = app.retrieval.inventory()
+    receipt = app.retrieval.read_document(read_path, limit=_PREVIEW_CHARS, inventory=inventory)
     meta = parse_original_source_meta(receipt.excerpt)
     content, offset, first_line = receipt.excerpt, 0, 1
     if receipt.truncated and focus_offset > _PREVIEW_CHARS // 2:
@@ -643,7 +646,7 @@ def _read_document(app: "StudioServerApp", path: str, *, focus_offset: int = 0) 
     result = {"path": path if direct else receipt.path, "title": receipt.title, "sha256": receipt.sha256,
               "totalChars": receipt.total_chars, "truncated": receipt.truncated, "content": content,
               "offset": offset, "firstLine": first_line,
-              "relations": _document_relations(app, receipt.path)}
+              "relations": _document_relations(app, receipt.path, inventory)}
     result.update(_extraction_details(root, read_path, meta))
     if original:
         result["originalFile"] = original
