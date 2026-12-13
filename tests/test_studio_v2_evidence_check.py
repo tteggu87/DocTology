@@ -137,6 +137,36 @@ class EvidenceCheckTests(unittest.TestCase):
         query = "폴더 열기 도중 다른 프로젝트로 옮기면 이전 화면이 남는 이유가 뭔가요?"
         self.assertEqual(assess_evidence(query, docs)["status"], "uncertain")
 
+    def test_polite_endings_and_bilingual_roles_are_not_missing_evidence(self):
+        for query, body in (
+            ("서버 설정은 뭔가요?", "Server settings are in the installer."),
+            ("서버 설정과 롤백은 무엇인가요?", "Server configuration rollback is supported."),
+            ("세션 메타데이터의 필드는 뭐예요?", "Session metadata includes a field for the owner."),
+            ("Python 3.13 설치는 어떻게 하나요?", "Python installation uses 3.13."),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(assess_evidence(query, evidence(body))["status"], "supported")
+
+    def test_polite_requests_still_require_the_named_field_and_identifier(self):
+        cases = (
+            ("서버 설정과 롤백은 무엇인가요?", "Server configuration changes are logged."),
+            ("세션 메타데이터의 필드는 뭐예요?", "Session metadata is compressed."),
+            ("서버 재시도 옵션과 기본값은 뭐예요?", "Server retries default to 15 seconds."),
+            ("Python 3.13 설치는 어떻게 하나요?", "Python 3.13 introduced new features."),
+            ("Python 3.13 설치는 어떻게 하나요?", "Python installation uses 3.12."),
+        )
+        for query, body in cases:
+            with self.subTest(query=query):
+                self.assertNotEqual(assess_evidence(query, evidence(body))["status"], "supported")
+
+    def test_alternative_actions_and_disagreeing_conditions_remain_advisory(self):
+        for query, response in (
+            ("서버 설정을 위해 별도 도구를 추가해야 하나요?", "서버 설정을 위해 별도 도구를 추가했습니다."),
+            ("서버 설정과 계정 설정이 다르면 어느 설정이 적용되나요?", "서버 설정과 계정 설정이 다르면 확인합니다."),
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(assess_evidence(query, evidence(response))["reason"], "qualified_request")
+
     def test_concrete_fields_and_actions_must_be_supported_in_the_same_passage(self):
         subject = "Server configuration change history. "
         for query, unrelated, related in (
@@ -170,6 +200,14 @@ class EvidenceCheckTests(unittest.TestCase):
         for query in ("서버 설정 변경 기록은 처음에 어떻게 표시했어? 후속 변경은 어디에 표시해?",
                       "서버 설정 변경 기록만으로 대시보드 설정을 확인할 수 있나요?"):
             self.assertEqual(assess_evidence(query, docs)["reason"], "qualified_request")
+
+    def test_unassessed_or_comparative_results_do_not_clear_the_gate(self):
+        query = "서버 설정 변경 기록은 어느 필드에 저장하나요?"
+        docs = evidence("Server configuration change history. Field change_metadata. Status=not_assessed.")
+        self.assertEqual(assess_evidence(query, docs)["status"], "uncertain")
+        result = assess_evidence("서버 설정 변경이 더 느려진 실험은 몇 건인가요?",
+                                 evidence("서버 설정 변경 실험은 10건입니다."))
+        self.assertEqual(result["reason"], "qualified_request")
 
     def test_order_must_bind_the_requested_object_not_the_next_clause(self):
         query = "서버 설정 변경 기록에서 체크포인트를 남기기 전에 뭘 확인해?"

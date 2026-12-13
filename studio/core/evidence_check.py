@@ -38,6 +38,8 @@ _GENERIC = frozenset(
     "위키 문서 자료 파일 전체 요약 요약해줘 요약해주세요 개요 구조 목록 내용 원문 출처 근거 비교 각각 차이 설명 설명해줘 "
     "어떻게 무엇 무엇인가 무슨 어떤 언제 어디 왜 뭐야 알려줘 알려주세요 찾아줘 해줘 대한 대해 "
     "한 할 수 때 몇 또 좀 다 된 되는 중 등 이 그 저 있는 있어 있나 인가 가능해 했어 어떤지 "
+    "어디서 어디에 되나요 되죠 돼요 되나 돼 뭔가요 뭐예요 뭐였죠 뭐지 무엇인가요 무엇인지 무엇일까요 "
+    "궁금해요 궁금해 있어요 있나요 있죠 하죠 하나요 인가요 주세요 "
     "줘 알려 알려줄래 정리해 설명해 설명해주세요 보여줘 확인해 알려줄래요 "
     "describe briefly could would should work works used using many much".split()
 )
@@ -53,6 +55,8 @@ _QUALIFIED = re.compile(
     r"\b(?:not|never|without|except|excluding|disabled?|enabled?|no)\b|"
     r"(?:처음|초기|이전|당초)[^?]{0,120}\?\s*(?:후속|나중|이후|변경|수정)|"
     r"하기만|만으로|만\s+(?:넘겨|전달해|제공해|지정해)|만\s*해도|\b(?:solely|only by)\b|"
+    r"다르(?:면|다면)|별도(?:의)?\s+[^?]{1,40}?(?:추가|제거|도입|교체|설치)|"
+    r"더\s*(?:빠르|느리|느려|빨라|높아|낮아|많아|적어)|"
     r"때마다|어느\s*순서|다르게|비었|비어\s*있|서로\s*다른|"
     r"별로|각각|나열|순서대로|순으로|\s중(?:에서)?\s|가장\s|최[댓솟]값|정확[한히]|원문[을은]?\s*(?:그대로|인용|보여|가져)|전체\s*경로|"
     r"몇[^?]{1,45}몇|차이[가는를]?\s*얼마|\bhow (?:much )?(?:faster|slower|higher|lower)\b|"
@@ -77,7 +81,7 @@ _UNITS = (
 _UNAVAILABLE = re.compile(
     r"기각|철회|반려(?:\b|되|된)|폐기된|거부된|\b(?:rejected|withdrawn|discarded)\b|기록되지 않|확인되지 않|미확인|확인 불가|자료가 없|"
     r"\bnot (?:a |an )?(?:speed\s+|performance\s+)?(?:claim|estimate|prediction|benchmark)\b|"
-    r"\b(?:unverified|unknown|not (?:recorded|available|documented|tested|measured))\b"
+    r"\b(?:unverified|unknown|not[ _-](?:assessed|recorded|available|documented|tested|measured))\b"
 )
 _METRICS = frozenset("순위 평균 중앙값 최대값 최댓값 최솟값 최소값 가격 비용 예산 일정 날짜 유사도 비율 정확도".split())
 
@@ -104,8 +108,16 @@ _ATTRIBUTES = {
 
 
 # A topic match alone says little about a requested field or a conditional
-# action. Preserve concrete roles locally, without adding votes to coverage.
+# action. Require the role in the matching window and count each concept once.
 _ROLES = {
+    "조건": "condition conditions criteria criterion", "타임아웃": "timeout",
+    "예외": "exception exceptions", "태스크": "task tasks", "파서": "parser parsers",
+    "혼합": "hybrid", "필터": "filter filters", "플러그인": "plugin plugins",
+    "합성": "synthetic", "동시성": "concurrent concurrency", "최신성": "recency",
+    "업데이트": "update updated", "프로토콜": "protocol", "메시지": "message messages",
+    "런타임": "runtime runtimes", "프레임워크": "framework", "플랫폼": "platform",
+    "서비스": "service", "전송": "transport", "베타": "beta",
+    "지침": "guidance guidelines instructions", "절차": "procedure steps",
     "테이블": "table tables", "필드": "field fields", "메타데이터": "metadata",
     "페이지": "page pages", "컬럼": "column columns", "속성": "attribute attributes",
     "변수": "variable variables", "옵션": "option options flag flags",
@@ -125,8 +137,8 @@ _ROLES = {
 }
 _ROLE = re.compile(
     r"(?:어떤|어느|무슨|여러|다른)\s+([가-힣]{2,})|"
-    r"\b([가-힣]{2,})(?:는|은)(?=\s+(?:어느|어떤|무슨))|"
-    r"\b([가-힣]{2,})(?:를|을)\s+(?:적용|사용|실행|완료|허용|검증|시도|수행)|"
+    r"\b([가-힣]{2,})(?:는|은)(?=\s+(?:어느|어떤|무슨|어디))|"
+    r"\b([가-힣]{2,})(?:를|을)\s+(?:적용|사용|실행|완료|허용|검증|시도|수행|조회)|"
     r"\b([가-힣]{2,})\s+(?:전|후)(?:에|까지|부터|\b)|"
     r"\b([가-힣]{2,}?)(?:하면|되면|됐다면|됐다고|된다고|했다면|한\s*뒤|한\s*후|할\s*때)"
 )
@@ -134,6 +146,12 @@ _ORDER = {
     "첫": r"(?:첫(?:\s*번째)?|최초|처음|\b(?:first|initial)\b)",
     "이전": r"(?:이전|기존|직전|종전|\b(?:prior|earlier|previous|former|old)\b)",
 }
+
+
+def _aliases(word: str) -> set[str]:
+    """Keep role and bilingual signal matching consistent across both gates."""
+    groups = (*concepts(word), _ATTRIBUTES.get(word, ""), _ROLES.get(word, ""))
+    return {term for group in groups for term in group.split()}
 
 
 def _required_roles(query: str) -> dict[str, set[str]]:
@@ -146,8 +164,7 @@ def _required_roles(query: str) -> dict[str, set[str]]:
     # first entity. Use the original noun before Korean case particles.
     for word in re.findall(r"\b([가-힣]{2,})(?:에서|의|에|를|을|과|와|이|가)\b", query):
         if word in _ATTRIBUTES:
-            names = (*concepts(word), _ATTRIBUTES[word])
-            roles[word] = {term for name in names for term in name.split()}
+            roles[word] = _aliases(word)
     return roles
 
 
@@ -190,10 +207,7 @@ def _groups(words: list[str]) -> list[set[str]]:
     for word in words:
         if len(word) < 2 or word[0].isdigit():
             continue
-        choices = {word}
-        for group in concepts(word):
-            choices.update(group.split())
-        choices.update(_ATTRIBUTES.get(word, "").split())
+        choices = {word, *_aliases(word)}
         for existing in groups:
             if existing & choices:
                 existing.update(choices)
@@ -361,7 +375,7 @@ def assess_evidence(
     def has_signal(word: str) -> bool:
         if word.isascii():
             return word in tokens
-        return word in text or any(t in tokens for g in (*concepts(word), _ATTRIBUTES.get(word, "")) for t in g.split())
+        return word in text or not _aliases(word).isdisjoint(tokens)
 
     hits = sum(has_signal(word) for word in words)
     count = len(codes) + len(words) + len(requested) + len(identifiers)
