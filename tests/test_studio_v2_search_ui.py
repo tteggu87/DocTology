@@ -54,8 +54,8 @@ class TestStudioV2SearchUi(unittest.TestCase):
 
     def test_readiness_and_paired_validation(self):
         self.run_js(r"""
-const named = render({...status, onnx:{...status.onnx, modelPath:"/home/private/dragonkue-koen-e5-tiny/onnx/model_O4.onnx"}});
-assert.match(named, /DragonKue KoEn E5 Tiny/);
+const named = render({...status, onnx:{...status.onnx, activeProfile:"우리 위키", modelPath:"/home/private/models/onnx/selected.onnx"}});
+assert.match(named, /우리 위키 · selected.onnx/);
 assert.doesNotMatch(named, /private/);
 const validation = {queries:17, limit:5, negativeChecks:4, baselineTop1:0, top1:0.75, baselineRecall:0.875, recall:1, falseVerifications:0};
 profile.validation = validation;

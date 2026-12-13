@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
+from studio.core.model_preferences import disabled
 from studio.core.extractors import extraction_issues
 from studio.core.passage_index import (
     INDEX as LONG_INDEX, _checked_rows, _hash, _identity, _path, _reader, _write_windows,
@@ -71,6 +72,8 @@ def refresh_extra(root: Path, *, overflow: bool | None = None) -> dict:
     from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
 
     root = root.resolve(strict=True)
+    if disabled(root):
+        return {"status": "off"}
     engine = UnifiedRetrieval(root)
     file = root / "state" / INDEX
     if file.is_symlink() or file.parent.is_symlink():
@@ -289,7 +292,7 @@ def vector_coverage(engine, inv, status):
     passages = status.get("passages", {})
     tails = passages.get("windows", 0) if status["available"] else 0
     missing = len(eligible - indexed)
-    state = ("off" if not status.get("modelConfigured") else "stale" if stale else
+    state = ("off" if status.get("disabled") or not status.get("modelConfigured") else "stale" if stale else
              "unavailable" if not status["available"] else "partial" if missing else "current")
     def subset(prefix):
         return {"eligible": sum(p.startswith(prefix) for p in eligible),

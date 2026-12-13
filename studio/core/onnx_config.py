@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import stat
-import tempfile
+import threading
+import runpy
 import time
 from typing import Any
 
+from studio.core.model_preferences import FILENAME, preferences, profile_name, write_json
 from studio.core.retrieval import WikiBootstrapBinding
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 
@@ -140,7 +142,16 @@ def _config_path(workspace_root: Path) -> Path:
     return path
 
 
+_PREFERENCE_LOCK = threading.RLock()
+
+
+@contextmanager
 def _config_write_lock(root: Path):
+    with _PREFERENCE_LOCK, _index_lock(root):
+        yield
+
+
+def _index_lock(root: Path):
     # SQLite-enabled vaults share their writer lock with the CLI and vector rebuilds.
     if _regular(root / _SCHEMA):
         mod = WikiBootstrapBinding._load_module(root)
@@ -169,7 +180,11 @@ def load_onnx_config_state(workspace_root: Path) -> dict[str, Any]:
     tokenizer = Path(config["tokenizerPath"]) if config["tokenizerPath"] else None
     folder = _model_folder(Path(config["modelPath"]), tokenizer) if config["modelPath"] else None
     config["folderPath"] = str(folder) if folder else ""
-    return {**config, "configured": status["modelConfigured"], "envOverrides": overrides, "status": status,
+    saved = preferences(workspace_root)
+    profiles = [{"name": name, **{v: settings.get(k) for k, v in _API_KEYS.items()}}
+                for name, settings in sorted(saved["profiles"].items())]
+    return {**config, "activeProfile": status.get("activeProfile"), "disabled": saved["disabled"],
+            "profiles": profiles, "configured": status["modelConfigured"], "envOverrides": overrides, "status": status,
             "sqliteConfigured": (workspace_root / _SCHEMA).is_file()}
 
 
@@ -193,8 +208,7 @@ def _integer(payload: dict[str, Any], key: str, default: int, minimum: int, maxi
     return value
 
 
-def save_onnx_config(workspace_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    path = _config_path(workspace_root)
+def _validated_config(workspace_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
     pooling = payload.get("pooling", "attention_mask_mean")
     if pooling not in ("attention_mask_mean", "cls"):
         raise ValueError("pooling 값은 attention_mask_mean 또는 cls여야 합니다.")
@@ -212,39 +226,111 @@ def save_onnx_config(workspace_root: Path, payload: dict[str, Any]) -> dict[str,
         if not isinstance(prefix, str):
             raise ValueError(f"{_API_KEYS[key]} 값은 문자열이어야 합니다.")
         config[key] = prefix
+    return config
+
+
+def save_onnx_config(workspace_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Write named settings and the compatible active model under the workspace lock."""
+    path = _config_path(workspace_root)
+    catalog = path.with_name(FILENAME)
+    save_only = payload.get("saveOnly", False)
+    if type(save_only) is not bool or (save_only and "profileName" not in payload):
+        raise ValueError("프로필만 저장하려면 이름이 필요합니다.")
+    actions = [k for k in ("activateProfile", "deleteProfile", "disabled", "clear") if k in payload]
+    if len(actions) > 1 or (actions and ("profileName" in payload or "modelPath" in payload)):
+        raise ValueError("한 번에 한 가지 모델 작업만 요청하세요.")
     with _config_write_lock(workspace_root):
-        path.parent.mkdir(exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".retrieval_config-", dir=path.parent)
+        saved = preferences(workspace_root)
+        updated = {**saved, "profiles": dict(saved["profiles"])}
+        profiles = updated["profiles"]
+        config = None
+        if "disabled" in actions:
+            if type(payload["disabled"]) is not bool:
+                raise ValueError("disabled must be a boolean")
+            updated["disabled"] = payload["disabled"]
+        elif "clear" in actions:
+            if payload["clear"] is not True:
+                raise ValueError("clear must be true")
+            updated["active"] = None
+        elif "deleteProfile" in actions:
+            name = profile_name(payload["deleteProfile"])
+            if name not in profiles:
+                raise ValueError("저장된 프로필이 없습니다.")
+            del profiles[name]
+            if updated["active"] == name:
+                updated["active"] = None
+        else:
+            if "activateProfile" in actions:
+                name = profile_name(payload["activateProfile"])
+                if name not in profiles:
+                    raise ValueError("저장된 프로필이 없습니다.")
+                payload = {v: profiles[name].get(k) for k, v in _API_KEYS.items()}
+            else:
+                name = profile_name(payload["profileName"]) if "profileName" in payload else None
+            config = _validated_config(workspace_root, payload)
+            if name:
+                profiles[name] = config
+            if save_only:
+                if name == saved["active"]:
+                    raise ValueError("적용 중인 프로필과 다른 이름을 입력하세요.")
+                config = None
+            else:
+                updated.update(active=name, disabled=False)
+
+        existed = catalog.exists()
+        if updated != saved:
+            write_json(catalog, updated)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(config, stream, indent=2, ensure_ascii=False)
-                stream.write("\n")
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
-        return load_onnx_config_state(workspace_root)
+            if "clear" in actions:
+                path.unlink(missing_ok=True)
+            elif config is not None:
+                write_json(path, config)
+        except Exception:
+            if updated != saved:
+                if existed:
+                    write_json(catalog, saved)
+                else:
+                    catalog.unlink(missing_ok=True)
+            raise
+    return load_onnx_config_state(workspace_root)
 
 
 def clear_onnx_config(workspace_root: Path) -> dict[str, Any]:
-    path = _config_path(workspace_root)
-    with _config_write_lock(workspace_root):
-        path.unlink(missing_ok=True)
-        return load_onnx_config_state(workspace_root)
+    return save_onnx_config(workspace_root, {"clear": True})
+
+
+def _ensure_schema(root: Path) -> None:
+    """Initialize an explicitly requested wiki index from the packaged product only."""
+    folder = root
+    for part in _SCHEMA.parts:
+        folder /= part
+        if folder.is_symlink():
+            raise ValueError("색인 경로에 심볼릭 링크를 사용할 수 없습니다.")
+    if folder.exists():
+        return
+    if not (root / "wiki").is_dir() or (root / "wiki").is_symlink():
+        raise ValueError("위키 작업 폴더가 필요합니다.")
+    script = Path(__file__).resolve().parents[2] / ".agents/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py"
+    sql = runpy.run_path(str(script))["sqlite_operational_schema_sql"]()
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with folder.open("x", encoding="utf-8") as stream:
+        stream.write(sql)
 
 
 def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
-    if not (workspace_root / _SCHEMA).is_file():
-        return {"status": "skipped", "reason": "sqlite_not_configured",
-                "error": "이 워크스페이스에는 SQLite 검색 스키마가 구성되어 있지 않습니다."}
     try:
-        _config_path(workspace_root)
+        if not _config_path(workspace_root).is_file() and not (workspace_root / _SCHEMA).is_file():
+            return {"status": "skipped", "reason": "sqlite_not_configured",
+                    "error": "이 워크스페이스에는 SQLite 검색 스키마가 구성되어 있지 않습니다."}
         status = WikiBootstrapBinding.probe_onnx_status(workspace_root)
+        if status["state"] == "disabled":
+            return {"status": "skipped", "reason": "embeddings_disabled", "error": "임베딩이 꺼져 있습니다."}
         if not status["packages"]["allReady"]:
             missing = [k for k in ("onnx", "onnxruntime", "tokenizers", "numpy") if not status["packages"].get(k)]
             return {"status": "error", "error": "필요한 패키지: " + ", ".join(missing)}
         if not status["modelPresent"]:
             return {"status": "error", "error": f"ONNX 모델과 토크나이저 설정을 확인하세요. ({status['reason']})"}
+        _ensure_schema(workspace_root)
         t0 = time.monotonic()
         refresh = refresh_wiki_retrieval_index(workspace_root, passages=passages)
         if refresh["status"] != "refreshed":

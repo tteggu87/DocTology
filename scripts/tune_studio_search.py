@@ -127,7 +127,7 @@ def tune(root: Path, train_file: Path, holdout_file: Path, *, limit: int = 5,
     onboard = load_profile(root)["id"]
     status = WikiBootstrapBinding.probe_onnx_status(root)
     semantic = status["available"]
-    if not semantic and (require_onnx or status["modelConfigured"]):
+    if not semantic and (require_onnx or (status["modelConfigured"] and not status.get("disabled"))):
         raise ValueError("ONNX is not ready. Check model, packages and index freshness.")
     train = _measure(root, training, PROFILES, limit, semantic)
     scores = train["profiles"]

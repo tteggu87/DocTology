@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from studio.core.model_preferences import disabled
 from studio.core.retrieval import WikiBootstrapBinding
 from studio.core.passage_index import INDEX, build_passages
 from studio.core.extra_index import refresh_extra, overflow_enabled
@@ -22,6 +23,11 @@ def refresh_wiki_retrieval_index(workspace_root: Path, *, passages: bool | None 
         if mod is None:
             return {"status": "error", "error": "retrieval_binding_unavailable"}
         args = argparse.Namespace(chunk_threshold=mod.indexer.DEFAULT_CHUNK_THRESHOLD)
+        if disabled(root):
+            pages, chunks, _ = mod.indexer.rebuild(root, args.chunk_threshold)
+            return {"status": "refreshed", "pages": pages, "chunks": chunks,
+                    "dbPath": "state/wiki_index.sqlite", "semanticStatus": "disabled",
+                    "semanticReason": "embeddings_disabled", "embedded": 0, "reused": 0, "dimensions": 0}
         info = mod.refresh_retrieval(root, args)
         if not info["retrieval_ready"]:
             return {"status": "error", "error": "index_not_current"}

@@ -20,6 +20,7 @@ from typing import Any, Callable
 import unicodedata
 
 from studio.core.query_terms import expanded_terms, identifier_span
+from studio.core.model_preferences import disabled, preferences
 from studio.core.passage_windows import PassageRef
 from studio.core.passage_index import INDEX as PASSAGE_INDEX, passage_status
 from studio.core.precision import FieldScores, passage_offset
@@ -264,6 +265,11 @@ class WikiBootstrapBinding:
             "vectorsRows": 0, "vectors": 0, "model": None,
             "modelPath": "", "tokenizerPath": "", "reason": "onnx_not_configured",
         }
+        try:
+            saved = preferences(workspace_root)
+        except ValueError as exc:
+            return {**status, "state": "disabled", "reason": str(exc)}
+        status.update(disabled=saved["disabled"], activeProfile=None)
         extension = workspace_root / "state" / PASSAGE_INDEX
         status["passages"] = {"state": "stale" if extension.exists() or extension.is_symlink() else "off"}
         mod = cls._load_module(workspace_root)
@@ -278,6 +284,14 @@ class WikiBootstrapBinding:
         status.update(model=Path(model_path).name if model_path else None,
                       modelPath=str(model_path) if model_path else "",
                       tokenizerPath=str(tokenizer_path) if tokenizer_path else "")
+        selected = saved["profiles"].get(saved["active"])
+        effective = {k: str(v) if isinstance(v, Path) else v for k, v in vars(config).items()}
+        if selected and selected == effective:
+            status["activeProfile"] = saved["active"]
+        if saved["disabled"]:
+            return {**status, "modelConfigured": bool(model_path and tokenizer_path),
+                    "state": "disabled", "reason": "embeddings_disabled",
+                    "passages": {"state": "off"}}
         if not (model_path and tokenizer_path):
             return status
         status["modelConfigured"] = True
@@ -340,6 +354,8 @@ class WikiBootstrapBinding:
         scope: str = "all",
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Run read-only ONNX semantic candidate retrieval when configured and current."""
+        if disabled(workspace_root):
+            return [], None
         mod = cls._load_module(workspace_root)
         if mod is None:
             return [], None
@@ -594,7 +610,7 @@ class UnifiedRetrieval:
         scope: str = "all",
         extra_hits: set[str] | None = None,
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
-        if not query.strip():
+        if not query.strip() or disabled(self.workspace_root):
             return {}, []
         warnings: list[str] = []
         raw_rows: list[dict[str, Any]] = []

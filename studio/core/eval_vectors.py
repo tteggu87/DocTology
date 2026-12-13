@@ -5,12 +5,15 @@ import argparse
 from contextlib import closing
 from pathlib import Path
 
+from studio.core.model_preferences import disabled
 from studio.core.retrieval import WikiBootstrapBinding
 from studio.core.vector_search import semantic_batch
 
 
 def prepare_semantic(root: Path, queries: list[str], limit: int) -> dict[str, list[dict]]:
     """Return exactly the binding's candidates per unique query, or fail the run."""
+    if disabled(root):
+        raise ValueError("Studio embeddings are disabled")
     mod = WikiBootstrapBinding._load_module(root)
     if mod is None:
         raise ValueError("ONNX retrieval binding unavailable")

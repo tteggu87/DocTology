@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 from time import monotonic
 
+from studio.core.model_preferences import disabled
 from studio.core.passage_windows import token_windows
 
 INDEX = "studio_passages.sqlite"
@@ -210,6 +211,8 @@ def build_passages(root: Path) -> dict:
     from studio.core.retrieval import WikiBootstrapBinding
 
     root = root.resolve(strict=True)
+    if disabled(root):
+        raise ValueError("Studio embeddings are disabled")
     path = root / "state" / INDEX
     if path.parent.is_symlink() or path.is_symlink() or not path.parent.is_dir():
         raise ValueError("Expected a local, indexed workspace")

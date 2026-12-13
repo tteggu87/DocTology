@@ -35,7 +35,7 @@ from studio.core.extra_index import refresh_extra
 from studio.core.gates import file_digest, validate_source_path
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.onnx_config import (
-    clear_onnx_config, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
+    load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
 )
 from studio.core.retrieval import DocumentInventory, UnifiedRetrieval
 from studio.core.skills import SkillLoader
@@ -1399,8 +1399,6 @@ def _make_handler(app: StudioServerApp):
                                 raise ValueError("passages must be a boolean")
                             return self._send_json(rebuild_onnx_vectors(app.workspace_root, passages=body["passages"]))
                         return self._send_json(rebuild_onnx_vectors(app.workspace_root))
-                    if body.get("clear") is True:
-                        return self._send_json(clear_onnx_config(app.workspace_root))
                     return self._send_json(save_onnx_config(app.workspace_root, body))
                 except ValueError as exc:
                     return self._send_json({"error": str(exc)}, code=400)

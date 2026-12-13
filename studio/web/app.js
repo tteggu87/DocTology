@@ -676,9 +676,7 @@ function renderGraphPanel() {
 
 function onnxModelName(onnx) {
   const file = (onnx?.model || onnx?.modelPath || "").split(/[\\/]/).pop();
-  const segments = (onnx?.modelPath || "").split(/[\\/]/);
-  return segments.some(part => /^dragonkue-koen-e5-tiny$/i.test(part))
-    ? "DragonKue KoEn E5 Tiny · " + file : file;
+  return [onnx?.activeProfile, file].filter(Boolean).join(" · ");
 }
 
 function retrievalCount(value) {
@@ -718,14 +716,15 @@ function renderRetrievalStatusBadge(status) {
   }
   const { onnx, sqlite, searchProfile, vectorCoverage: coverage } = status;
   const model = onnxModelName(onnx);
-  const configured = onnx?.modelConfigured || model;
+  const disabled = onnx?.state === "disabled";
+  const configured = !disabled && (onnx?.modelConfigured || model);
   const lexical = sqlite?.fts ? "FTS 준비" : sqlite?.state === "current" ? "SQLite 준비" : "본문 스캔";
   const ready = sqlite?.fts ? "ONNX+FTS 준비" : "ONNX 준비";
-  const summary = onnx?.available ? ready : configured ? "ONNX 점검 필요" : lexical;
+  const summary = disabled ? "임베딩 꺼짐" : onnx?.available ? ready : configured ? "ONNX 점검 필요" : lexical;
   const fallback = searchProfile?.source === "fallback";
   const ratio = indexedRatio(coverage);
-  const needsRefresh = ["partial", "stale", "unavailable"].includes(coverage?.state) ||
-    onnx?.passages?.state === "stale";
+  const needsRefresh = !disabled && (["partial", "stale", "unavailable"].includes(coverage?.state) ||
+    onnx?.passages?.state === "stale");
   const warning = fallback || (configured && !onnx?.available) || needsRefresh;
   const showCoverage = ratio && onnx?.available && (coverage.state === "partial" ||
     (coverage.state === "current" && !needsRefresh));
@@ -2618,7 +2617,9 @@ function renderVectorCoverage(host, retrieval, section) {
     split.append(element("span", `${label} ${indexedRatio(group) || "미확인"}`));
   }
   panel.append(split);
-  if (stale || data.missing > 0) {
+  if (retrieval.onnx?.state === "disabled") {
+    panel.append(element("p", "임베딩이 꺼져 있어 키워드와 문서 링크로 검색합니다.", "status-note"));
+  } else if (stale || data.missing > 0) {
     const note = stale ? "최신 상태를 확인할 수 없습니다." : `대상 문서 중 ${documentCount(data.missing)}에 벡터가 없습니다.`;
     panel.append(element("p", note + (state.mode === "wiki" ? " ONNX 설정에서 벡터를 재임베딩하세요." : ""), "status-note"));
   }
@@ -2643,7 +2644,7 @@ function renderDiagnostics() {
   const yesNo = value => value == null ? "확인되지 않음" : value ? "예" : "아니요";
   const statusLabel = value => ({
     current: "최신", ready: "준비 완료", stale: "갱신 필요", missing: "없음",
-    unavailable: "사용 불가", unconfigured: "미설정", error: "오류",
+    unavailable: "사용 불가", unconfigured: "미설정", disabled: "꺼짐", error: "오류",
     unchecked: "미확인", unsupported: "지원하지 않는 형식",
   })[value] || value;
   function section(title, rows) {
@@ -2687,7 +2688,7 @@ function renderDiagnostics() {
       host.append(element("p", "재평가 도구 · scripts/tune_studio_search.py", "status-note"));
     }
   }
-  const reason = {
+  const reason = onnx?.state === "disabled" ? "이 위키에서 임베딩을 껐습니다." : {
     onnx_not_configured: "위키 모드의 ONNX 설정에서 모델을 선택할 수 있습니다.",
     onnx_vector_identity_mismatch: "모델 설정과 저장 벡터가 다릅니다. 벡터를 다시 생성하세요.",
     skill_binding_missing: "검색 모듈을 찾을 수 없습니다.",
@@ -2979,6 +2980,7 @@ const onnxFieldIds = {
 let onnxConfig = null;
 let onnxBusy = false;
 let savedOnnxFields = "";
+let savedOnnxName = "";
 // An explicit choice applies to the next rebuild, independently of model settings.
 let pendingPassages;
 
@@ -3009,14 +3011,33 @@ function readOnnxFields() {
   return fields;
 }
 
+function onnxProfileName() {
+  return $("onnx-profile-name").value.trim().normalize("NFC");
+}
+
+function onnxDraftChanged() {
+  return JSON.stringify(readOnnxFields()) !== savedOnnxFields ||
+    onnxProfileName() !== savedOnnxName;
+}
+
 function updateOnnxControls() {
   const disabled = onnxBusy || !onnxConfig;
-  const dirty = JSON.stringify(readOnnxFields()) !== savedOnnxFields;
+  const dirty = onnxDraftChanged();
+  const off = onnxConfig?.disabled === true;
+  const selected = $("onnx-profile-select").value;
   $("onnx-fields").disabled = disabled;
   $("onnx-save-btn").disabled = disabled;
-  $("onnx-clear-btn").disabled = disabled || !onnxConfig?.configured;
-  $("onnx-reindex-btn").disabled = disabled || !onnxConfig?.configured || dirty;
+  $("onnx-save-only-btn").disabled = disabled || !onnxProfileName() || onnxProfileName() === onnxConfig?.activeProfile;
+  $("onnx-save-btn").textContent = off ? "저장 및 켜기" : "저장 및 적용";
+  $("onnx-clear-btn").disabled = disabled || (!onnxConfig?.configured && !onnxConfig?.modelPath);
+  $("onnx-toggle-btn").textContent = off ? "임베딩 켜기" : "임베딩 끄기";
+  $("onnx-activate-btn").disabled = disabled || !selected || (!off && selected === onnxConfig?.activeProfile);
+  $("onnx-delete-btn").disabled = disabled || !selected;
+  $("onnx-reindex-btn").disabled = disabled || !onnxConfig?.configured || off || dirty;
   $("onnx-reindex-btn").title = dirty ? "변경한 설정을 먼저 저장하세요." : "";
+  $("onnx-draft-status").textContent = !onnxConfig ? "" :
+    dirty ? "편집 중인 설정은 아직 적용되지 않았습니다. 모델을 변경한 후에는 벡터를 재임베딩하세요." :
+    !off && onnxConfig.status?.state === "stale" ? "현재 모델에 맞춰 벡터를 재임베딩하세요." : "";
   for (const card of $("onnx-model-list").children) {
     const selected = card.dataset.modelPath === $("onnx-model-path").value &&
       card.dataset.tokenizerPath === $("onnx-tokenizer-path").value;
@@ -3028,13 +3049,30 @@ function updateOnnxControls() {
 function renderOnnxConfig(config) {
   onnxConfig = config;
   const status = config.status || {};
+  const overrides = Object.keys(config.envOverrides || {});
+  const hasProfiles = Array.isArray(config.profiles);
+  $("onnx-profiles").hidden = !hasProfiles;
+  $("onnx-profile-editor").hidden = !hasProfiles;
+  $("onnx-profile-library").hidden = !config.profiles?.length;
+  const select = $("onnx-profile-select");
+  if (hasProfiles) {
+    select.replaceChildren(new Option("프로필 선택", ""), ...config.profiles.map(profile =>
+      new Option(profile.name, profile.name)));
+    select.value = config.activeProfile || "";
+    $("onnx-profile-help").textContent = config.disabled
+      ? "키워드와 문서 링크로 검색합니다. 프로필을 적용하면 임베딩이 켜집니다."
+      : "이 기기의 외부 모델을 연결하세요. 임베딩을 끄면 키워드와 문서 링크로 검색합니다.";
+  }
+  savedOnnxName = overrides.length ? "" : config.activeProfile || "";
+  $("onnx-profile-name").value = savedOnnxName;
   const passageState = status.passages?.state;
   $("onnx-passages-input").checked = pendingPassages ?? ["indexed", "stale"].includes(passageState);
   $("onnx-passages-status").textContent = passageStatusLabel(status.passages);
   $("onnx-passages-status").dataset.state = passageState || "unknown";
-  const name = status.model || config.modelPath?.split(/[\\/]/).pop();
+  const name = onnxModelName({...status, activeProfile: config.activeProfile, modelPath: config.modelPath});
   let label = "미설정";
-  if (status.available) label = [
+  if (config.disabled) label = "임베딩 꺼짐";
+  else if (status.available) label = [
     "준비 완료",
     status.vectors != null && `기본 위키 벡터 ${documentCount(status.vectors)}`,
     status.extra?.state === "indexed" && `원문·추가 위키 벡터 ${documentCount(status.extra.documents)}`,
@@ -3056,8 +3094,7 @@ function renderOnnxConfig(config) {
     packages.append(badge);
   }
   summary.replaceChildren(current, packages);
-  const overrides = Object.keys(config.envOverrides || {});
-  if (overrides.length) summary.append(element("p", `저장값보다 우선하는 환경 변수 · ${overrides.join(", ")}`));
+  if (overrides.length && !config.disabled) summary.append(element("p", `저장값보다 우선하는 환경 변수 · ${overrides.join(", ")}`));
   for (const [key, id] of Object.entries(onnxFieldIds)) {
     const field = $(id);
     field.value = config[key] ?? (key === "pooling" ? "attention_mask_mean" : field.defaultValue);
@@ -3079,6 +3116,7 @@ function selectOnnxModel(model) {
     queryPrefix: model.suggestedQueryPrefix, documentPrefix: model.suggestedDocumentPrefix,
     padTokenId: model.suggestedPadTokenId,
   });
+  $("onnx-profile-name").value = "";
   $("onnx-action-status").textContent = "선택한 모델을 적용하려면 저장하세요.";
   updateOnnxControls();
 }
@@ -3119,6 +3157,8 @@ async function openOnnxSettings() {
   onnxConfig = null;
   pendingPassages = undefined;
   $("onnx-settings-form").reset();
+  $("onnx-profiles").hidden = true;
+  $("onnx-profile-editor").hidden = true;
   $("onnx-passages-status").textContent = "";
   $("onnx-advanced-details").open = false;
   $("onnx-model-list").replaceChildren();
@@ -3167,15 +3207,80 @@ async function pickOnnxFolder() {
   await scanOnnxFolder();
 }
 
-async function saveOnnxConfig(clear) {
-  const res = await apiPost("/api/v2/onnx/config", clear ? { clear: true } : readOnnxFields());
+function confirmOnnx(title, detail, button) {
+  const dialog = $("onnx-confirm-dialog");
+  $("onnx-confirm-title").textContent = title;
+  $("onnx-confirm-detail").textContent = detail;
+  $("onnx-confirm-btn").textContent = button;
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
+  });
+}
+
+async function changeOnnxConfig(payload, message) {
+  const res = await apiPost("/api/v2/onnx/config", payload);
   if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-  if (clear) pendingPassages = undefined;
+  if (payload.clear || payload.disabled) pendingPassages = undefined;
   renderOnnxConfig(res.body);
-  const message = clear ? "ONNX 모델 설정을 해제했습니다." : "ONNX 모델 설정을 저장했습니다.";
+  if (payload.saveOnly) $("onnx-profile-select").value = payload.profileName;
+  if (payload.activateProfile || payload.clear) {
+    $("onnx-folder-input").value = res.body.folderPath || "";
+    $("onnx-model-list").replaceChildren();
+    $("onnx-scan-status").textContent = "";
+  }
+  if (!res.body.disabled && Object.keys(res.body.envOverrides || {}).length) {
+    message += " 환경 변수 설정이 우선 적용됩니다.";
+  }
+  if (!payload.saveOnly && !res.body.disabled && res.body.configured && !res.body.status?.available) {
+    message += " 모델 설정을 확인하고 벡터를 재임베딩하세요.";
+  }
   $("onnx-action-status").textContent = message;
   showToast(message);
   await refreshOnnxStatus(false);
+}
+
+async function saveOnnxConfig(clear, saveOnly = false) {
+  if (clear) {
+    if (!await confirmOnnx("모델 연결을 해제할까요?", "현재 위키의 연결 설정만 지웁니다. 프로필과 모델 파일은 유지됩니다.", "연결 해제")) return;
+    return changeOnnxConfig({ clear: true }, "모델 연결 설정을 해제했습니다.");
+  }
+  const payload = readOnnxFields();
+  const name = onnxProfileName();
+  if (saveOnly && (!name || !Array.isArray(onnxConfig?.profiles) || name === onnxConfig.activeProfile)) {
+    throw new Error("현재 연결과 다른 프로필 이름을 입력하세요.");
+  }
+  if (name && Array.isArray(onnxConfig?.profiles)) {
+    if (Array.from(name).length > 64 || /\p{Cc}/u.test(name)) {
+      throw new Error("프로필 이름은 제어 문자 없이 64자 이내로 입력하세요.");
+    }
+    if (onnxConfig.profiles.some(profile => profile.name === name) &&
+        !await confirmOnnx("프로필을 덮어쓸까요?", `‘${name}’에 현재 파일 경로와 고급 설정을 저장합니다.`,
+          saveOnly ? "프로필만 저장" : "저장 및 적용")) return;
+    payload.profileName = name;
+  }
+  if (saveOnly) return changeOnnxConfig({ ...payload, saveOnly }, `‘${name}’ 프로필만 저장했습니다. 현재 연결은 유지됩니다.`);
+  return changeOnnxConfig(payload, "이 위키의 ONNX 모델 설정을 저장했습니다.");
+}
+
+async function selectOnnxProfile(action) {
+  const name = $("onnx-profile-select").value;
+  const dirty = onnxDraftChanged();
+  if (action === "delete") {
+    const detail = "이 위키의 목록에서만 삭제합니다. 현재 연결과 모델 파일은 유지됩니다.";
+    if (!name || !await confirmOnnx(`‘${name}’ 프로필을 삭제할까요?`, detail +
+      (dirty ? " 저장하지 않은 변경 사항은 사라집니다." : ""), "삭제")) return;
+    return changeOnnxConfig({ deleteProfile: name }, "프로필을 삭제했습니다.");
+  }
+  if (dirty && !await confirmOnnx("저장하지 않은 설정이 있습니다.", "변경 사항을 버리고 진행할까요?", "계속")) return;
+  if (action === "toggle") {
+    const disabled = !onnxConfig.disabled;
+    return changeOnnxConfig({ disabled }, disabled
+      ? "이 위키에서 임베딩을 껐습니다. 키워드와 문서 링크로 검색합니다."
+      : "임베딩을 켰습니다.");
+  }
+  if (name) return changeOnnxConfig({ activateProfile: name }, `‘${name}’ 프로필을 적용했습니다.`);
 }
 
 async function refreshOnnxStatus(reloadConfig) {
@@ -3408,7 +3513,7 @@ $("onnx-folder-input").addEventListener("input", () => {
 });
 $("onnx-fields").addEventListener("input", () => {
   updateOnnxControls();
-  $("onnx-action-status").textContent = onnxConfig?.configured && $("onnx-reindex-btn").disabled ?
+  $("onnx-action-status").textContent = !Array.isArray(onnxConfig?.profiles) && onnxConfig?.configured && onnxDraftChanged() ?
     "재임베딩하려면 변경한 설정을 먼저 저장하세요." : "";
 });
 $("onnx-passages-input").addEventListener("change", event => {
@@ -3422,6 +3527,13 @@ $("onnx-advanced-details").addEventListener("invalid", () => {
   $("onnx-advanced-details").open = true;
 }, true);
 $("onnx-clear-btn").addEventListener("click", () => runOnnxAction(() => saveOnnxConfig(true)));
+$("onnx-save-only-btn").addEventListener("click", () => {
+  if ($("onnx-settings-form").reportValidity()) runOnnxAction(() => saveOnnxConfig(false, true));
+});
+$("onnx-profile-select").addEventListener("change", updateOnnxControls);
+for (const action of ["activate", "delete", "toggle"]) {
+  $("onnx-" + action + "-btn").addEventListener("click", () => runOnnxAction(() => selectOnnxProfile(action)));
+}
 $("onnx-reindex-btn").addEventListener("click", () => runOnnxAction(reindexOnnx));
 $("llm-settings-btn").addEventListener("click", openLlmSettings);
 $("status-llm-settings-btn").addEventListener("click", openLlmSettings);

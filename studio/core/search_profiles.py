@@ -90,7 +90,10 @@ class LocalScores:
 
 def index_identity(root: Path) -> str:
     """Bind a promoted profile to the local index generation and embedding settings."""
+    from studio.core.model_preferences import disabled
     identity = hashlib.sha256()
+    if disabled(root):
+        identity.update(b"studio-lexical-only")
     for name in ("retrieval_config.json", "wiki_index.sqlite", "raw_index.sqlite", "studio_search.sqlite", "studio_passages.sqlite", "studio_extra_vectors.sqlite"):
         path = root / "state" / name
         if path.is_symlink():

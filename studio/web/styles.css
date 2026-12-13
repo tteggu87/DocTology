@@ -777,8 +777,19 @@ body {
   border: 1px solid var(--wire); border-radius: 4px; background: var(--white); color: var(--ink);
 }
 .onnx-picker-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+.onnx-profile-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; }
+#onnx-fields .onnx-profile-heading h3 { margin: 0; }
+.onnx-profile-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
+.onnx-profile-entry { grid-template-columns: minmax(0, 1fr) auto; }
+#onnx-toggle-btn, .onnx-profile-row button { font-size: var(--meta); }
+#onnx-delete-btn { color: var(--rust); }
+#onnx-confirm-dialog { overflow-wrap: anywhere; }
+#onnx-confirm-btn { background: var(--ink); color: white; border-color: var(--ink); }
 #onnx-settings-dialog p { font-size: var(--meta); margin: 0; color: var(--slate); overflow-wrap: anywhere; }
 #onnx-settings-dialog form p:not(:empty) { margin-top: 8px; }
+#onnx-settings-dialog #onnx-draft-status:not(:empty) {
+  padding: 7px 10px; color: var(--rust); background: var(--paper); border-left: 2px solid currentColor;
+}
 .onnx-model-list { display: grid; gap: 5px; max-height: 220px; overflow-y: auto; }
 .onnx-model-list:not(:empty) { margin-top: 6px; padding: 3px; }
 #onnx-settings-dialog .onnx-model-card {
@@ -800,7 +811,12 @@ body {
 #onnx-passages-input { margin: 0; accent-color: var(--ink); }
 #onnx-passages-status { color: var(--slate); font-size: var(--meta); font-variant-numeric: tabular-nums; }
 #onnx-passages-status[data-state="stale"] { color: var(--rust); }
-.onnx-dialog-footer { border-top: 1px solid var(--wire); padding-top: 12px; }
+.onnx-dialog-footer {
+  position: sticky; bottom: 0; background: var(--white);
+  border-top: 1px solid var(--wire); padding: 10px 0;
+}
+#onnx-settings-form { padding-bottom: 0; }
+#onnx-settings-dialog { scroll-padding-bottom: 72px; }
 #onnx-clear-btn { margin-right: auto; color: #862941; background: transparent; border-color: transparent; }
 #onnx-clear-btn:hover { background: #fbeef0; }
 #onnx-save-btn { background: var(--ink); color: var(--white); border-color: var(--ink); }
@@ -811,6 +827,8 @@ body {
   .onnx-picker-row { grid-template-columns: 1fr 1fr; }
   #onnx-folder-input { grid-column: 1 / -1; }
   #onnx-settings-dialog .onnx-dialog-footer { gap: 5px; flex-wrap: wrap; }
+  #onnx-settings-dialog .onnx-dialog-footer button { padding-inline: 6px; font-size: var(--meta); }
+  #onnx-settings-dialog { scroll-padding-bottom: 112px; }
 }
 #copy-fallback-text { width: 100%; resize: vertical; font: inherit; }
 .ingest-progress { margin-top: 12px; border-left: 2px solid var(--pine); padding: 5px 10px; color: var(--slate); background: var(--paper); }

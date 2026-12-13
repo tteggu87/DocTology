@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import runpy
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from studio.core.onnx_config import (  # noqa: E402
-    _SCHEMA, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config,
+    _API_KEYS, _SCHEMA, _ensure_schema, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config,
 )
 from studio.core.retrieval import UnifiedRetrieval  # noqa: E402
 
@@ -37,15 +36,11 @@ def prepare(root: Path, config: dict | None = None, *, replace: bool = False, pa
         for key in ("modelPath", "tokenizerPath"):
             if not config.get(key) or not (root / config[key]).is_file():
                 raise ValueError(f"Missing {key}")
-    schema = root / _SCHEMA
-    if not schema.exists():
-        script = ROOT / ".agents/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py"
-        sql = runpy.run_path(str(script))["sqlite_operational_schema_sql"]()
-        schema.parent.mkdir(parents=True, exist_ok=True)
-        with schema.open("x", encoding="utf-8") as out:
-            out.write(sql)
+    if (config or {}).get("disabled"):
+        raise ValueError("Embedding is disabled for this workspace")
+    _ensure_schema(root)
     if config:
-        save_onnx_config(root, config)
+        save_onnx_config(root, {k: config[k] for k in _API_KEYS.values() if k in config})
     info = rebuild_onnx_vectors(root) if passages is None else rebuild_onnx_vectors(root, passages=passages)
     if info.get("status") != "ready":
         raise ValueError(info.get("error", "Index unavailable"))

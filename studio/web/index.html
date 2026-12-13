@@ -452,11 +452,27 @@
     <div id="onnx-status-summary" class="onnx-status-strip" role="status"></div>
     <form id="onnx-settings-form">
       <fieldset id="onnx-fields">
+        <section id="onnx-profiles" aria-labelledby="onnx-profiles-title" hidden>
+          <div class="onnx-profile-heading">
+            <h3 id="onnx-profiles-title">이 위키의 임베딩</h3>
+            <button id="onnx-toggle-btn" type="button">임베딩 끄기</button>
+          </div>
+          <p id="onnx-profile-help">외부 모델을 연결하지 않아도 키워드와 문서 링크로 검색할 수 있습니다.</p>
+          <div id="onnx-profile-library" hidden>
+            <label for="onnx-profile-select">저장된 프로필</label>
+            <div class="onnx-profile-row">
+              <select id="onnx-profile-select"></select>
+              <button id="onnx-activate-btn" type="button">적용</button>
+              <button id="onnx-delete-btn" type="button">삭제</button>
+            </div>
+          </div>
+          <p id="onnx-draft-status" role="status"></p>
+        </section>
         <section aria-labelledby="onnx-folder-title">
           <h3 id="onnx-folder-title">모델 폴더 지정</h3>
           <label for="onnx-folder-input">모델 폴더 경로</label>
           <div class="import-picker-row onnx-picker-row">
-            <input id="onnx-folder-input" type="text" placeholder="/Users/.../models 또는 모델 폴더 경로" autocomplete="off" spellcheck="false">
+            <input id="onnx-folder-input" type="text" placeholder="이 기기의 모델 폴더 경로" autocomplete="off" spellcheck="false">
             <button id="onnx-pick-folder-btn" class="btn-sm" type="button">폴더 찾아보기</button>
             <button id="onnx-scan-folder-btn" class="btn-sm" type="button">모델 스캔</button>
           </div>
@@ -469,6 +485,14 @@
           <input id="onnx-model-path" type="text" required autocomplete="off" spellcheck="false" placeholder="model.onnx">
           <label for="onnx-tokenizer-path">토크나이저 파일 (tokenizer.json)</label>
           <input id="onnx-tokenizer-path" type="text" required autocomplete="off" spellcheck="false" placeholder="tokenizer.json">
+          <div id="onnx-profile-editor" hidden>
+            <label for="onnx-profile-name">프로필 이름 (선택)</label>
+            <div class="onnx-profile-row onnx-profile-entry">
+              <input id="onnx-profile-name" type="text" autocomplete="off" spellcheck="false" placeholder="새 프로필 이름" aria-describedby="onnx-profile-name-help">
+              <button id="onnx-save-only-btn" type="button">프로필만 저장</button>
+            </div>
+            <p id="onnx-profile-name-help">새 이름으로 프로필만 저장하면 현재 연결을 유지한 채 이 위키에 파일 경로와 고급 설정을 보관합니다.</p>
+          </div>
           <details id="onnx-advanced-details">
             <summary>고급 파라미터 (Pooling · Sequence Length · Prefix)</summary>
             <div class="onnx-advanced-grid">
@@ -496,10 +520,18 @@
       <p id="onnx-index-help">벡터 재임베딩 시 위키와 원문 Markdown을 이 기기에서 색인합니다. 전체 색인 범위는 ‘검색 및 모델 상태’에서 확인하세요.</p>
       <p id="onnx-action-status" role="status"></p>
       <footer class="onnx-dialog-footer">
-        <button id="onnx-clear-btn" class="btn-sm btn-danger-ghost" type="button">설정 해제</button>
+        <button id="onnx-clear-btn" class="btn-sm btn-danger-ghost" type="button">연결 해제</button>
         <button id="onnx-reindex-btn" class="btn-secondary" type="button" aria-describedby="onnx-index-help">벡터 재임베딩</button>
-        <button id="onnx-save-btn" class="btn-primary" type="submit">저장</button>
+        <button id="onnx-save-btn" class="btn-primary" type="submit">저장 및 적용</button>
       </footer>
+    </form>
+  </dialog>
+  <dialog id="onnx-confirm-dialog" class="studio-dialog" aria-labelledby="onnx-confirm-title" aria-describedby="onnx-confirm-detail">
+    <h2 id="onnx-confirm-title"></h2>
+    <p id="onnx-confirm-detail"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" autofocus>취소</button>
+      <button id="onnx-confirm-btn" value="confirm">확인</button>
     </form>
   </dialog>
   <dialog id="copy-fallback-dialog" class="studio-dialog" aria-labelledby="copy-title">
