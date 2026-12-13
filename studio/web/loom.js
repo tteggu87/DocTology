@@ -8,11 +8,11 @@ const phases = {
   pending: "수집 대기", running: "수집 중", preflight_and_plan: "원문 확인", plan_units: "단위 계획",
   unit_drafted: "초안 작성", reconcile_conflicts: "충돌 병합", review_gate: "초안 검토",
   single_writer_apply: "위키 반영", run_loop_gates: "품질 검증", repair_node: "자율 수선",
-  quarantined: "문서 격리", seal_and_certify: "인증 점검", certified: "인증 완료",
+  quarantined: "문서 격리", seal_and_certify: "검증 기록", certified: "Studio 검증 완료",
   refresh_retrieval: "검색 색인 갱신", interrupted: "검토 대기", interrupt: "검토 대기",
   failed: "수집 실패", error: "수집 실패", rejected: "검토 반려",
 };
-const names = {draft: "초안", applied: "반영", repair: "수선", isolated: "격리", passed: "인증"};
+const names = {draft: "초안", applied: "반영", repair: "수선", isolated: "격리", passed: "검증"};
 const leaf = path => path.split("/").pop();
 const folder = path => path.slice(0, path.lastIndexOf("/") + 1);
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
@@ -220,7 +220,7 @@ export function createKnowledgeLoom(container, { mode = "full", onSelectPath = (
       ["원문", run.sources.size], ["스킵", skipped],
       ["작성", run.drafted], ["병합", run.merges], ["수선", run.repairs],
       ["격리", pages.filter(p => p.status === "isolated").length],
-      ["인증", passed],
+      ["검증", passed],
     ];
     counts.textContent = values.map(([k, n]) => k + " " + n).join(" · ");
     counts.hidden = mini;

@@ -15,6 +15,7 @@ const state = {
   workspaceRoot: "",
   graphs: [],
   files: [],
+  filePage: null,
   filesLoaded: false,
   conversations: [],
   runs: [],
@@ -73,11 +74,16 @@ function formatAnswerForCopy(content, verifiedReceipts) {
   const paths = new Set(verifiedReceipts.map(receipt => receipt.path).filter(Boolean));
   if (!paths.size) return content;
   const dom = renderMarkdownDom(content, { knownPaths: new Set([...knownPathSet(), ...paths]) });
-  for (const link of dom.querySelectorAll(".md-inline-link")) paths.delete(link.title);
-  if (!paths.size) return content;
-  const sources = [...paths].map((path, i) => {
-    const target = path.split("/").map(encodeURIComponent).join("/");
-    return `${i + 1}. [${path.replace(/[\\[\]]/g, "\\$&")}](<${target}>)`;
+  const missing = new Map(verifiedReceipts.filter(r => r.path).map(r => [JSON.stringify([r.path, r.anchor]), r]));
+  for (const link of dom.querySelectorAll(".md-inline-link")) {
+    missing.delete(JSON.stringify([link.title, link.dataset.anchor]));
+    missing.delete(JSON.stringify([link.title, null])); // Legacy file-only receipts.
+  }
+  if (!missing.size) return content;
+  const sources = [...missing.values()].map(({ path, anchor }, i) => {
+    const target = path.split("/").map(encodeURIComponent).join("/") + (anchor ? "#" + encodeURIComponent(anchor) : "");
+    const label = path + (anchor ? "#" + anchor : "");
+    return `${i + 1}. [${label.replace(/[\\[\]]/g, "\\$&")}](<${target}>)`;
   });
   return `${content.trimEnd()}\n\n### 참고 출처\n\n${sources.join("\n")}`;
 }
@@ -173,10 +179,18 @@ function clearElement(el) {
   }
 }
 
-function setStatusBadge(el, status) {
-  el.textContent = status;
+function ingestLabel(run) {
+  if (run.status !== "certified") return run.status;
+  return run.quarantined_targets?.length ? "부분 반영 · 격리 확인" : "Studio 검증 완료";
+}
+
+function setStatusBadge(el, run) {
+  const { status } = run;
+  el.textContent = ingestLabel(run);
   el.className = "badge";
-  if (status === "certified" || status === "completed") {
+  if (status === "certified" && run.quarantined_targets?.length) {
+    el.classList.add("badge-warn");
+  } else if (status === "certified" || status === "completed") {
     el.classList.add("badge-success");
   } else if (status === "interrupted") {
     el.classList.add("badge-warn");
@@ -189,13 +203,17 @@ function setStatusBadge(el, status) {
 
 const collapsedFolders = new Set();
 function renderFileList() {
-  const filter = $("file-filter").value.trim().toLowerCase();
+  const { files, total, matched, offset, nextOffset, filter } = state.filePage;
   const listEl = $("file-list");
-  $("file-count").textContent = String(state.files.length);
+  $("file-count").textContent = filter ? `${matched}/${total}` : String(total);
+  $("file-pager").hidden = !offset && nextOffset == null;
+  $("files-prev").disabled = !offset;
+  $("files-next").disabled = nextOffset == null;
+  $("file-range").textContent = files.length ? `${offset + 1}–${offset + files.length} / ${matched}` : "결과 없음";
   clearElement(listEl);
+  listEl.scrollTop = 0;
 
-  const filtered = state.files.filter((f) => !filter || f.path.toLowerCase().includes(filter));
-  if (!filtered.length) {
+  if (!files.length) {
     const li = document.createElement("li");
     li.className = "doc-meta";
     li.textContent = "표시할 문서가 없습니다.";
@@ -204,7 +222,7 @@ function renderFileList() {
   }
 
   const folders = new Map();
-  for (const file of filtered) {
+  for (const file of files) {
     const segments = file.path.split("/");
     const depth = Math.min(segments.length - 1, segments[0] === "wiki" ? 2 : 1);
     const group = segments.slice(0, depth).join("/") || "작업 공간";
@@ -243,7 +261,7 @@ const BOARD_STATUS_LABELS = {
   new: ["신규", "badge-warn"],
   changed: ["변경됨", "badge-warn"],
   needs_review: ["검토 필요", "badge-danger"],
-  certified: ["인증됨", "badge-success"],
+  certified: ["검증됨", "badge-success"],
 };
 
 const ingestLoom = createKnowledgeLoom($("ingest-loom-host"), { mode: "full", onSelectPath: openDocument });
@@ -258,30 +276,36 @@ let promotingChat = false;
 const visibleMiniLooms = new Set();
 const chatLoomCards = new Map();
 
-function boardOptions() {
+function boardOptions(sourcePaths = [...state.selectedRaw]) {
+  const requireReview = $("require-review-checkbox").checked;
   return {
-    sourcePaths: [...state.selectedRaw],
+    sourcePaths,
     parallelism: Number($("ingest-parallelism-select")?.value || 6),
-    autonomous: $("autonomous-ingest-checkbox").checked,
+    autonomous: !requireReview && $("autonomous-ingest-checkbox").checked,
     incremental: $("incremental-ingest-checkbox").checked,
-    requireReview: $("require-review-checkbox").checked,
+    requireReview,
   };
 }
 
 function updateSelection(preview = true) {
   const count = state.selectedRaw.size;
+  const busy = Boolean(state.ingestGraph) || promotingChat;
+  $("require-review-checkbox").disabled = $("incremental-ingest-checkbox").disabled = busy;
+  $("autonomous-ingest-checkbox").disabled = busy || $("require-review-checkbox").checked;
+  $("ingest-parallelism-select").disabled = busy;
   $("selected-raw-count").textContent = count + "개 선택";
   $("start-ingest-btn").disabled = !count || Boolean(state.ingestGraph) || promotingChat;
   for (const group of $("raw-source-list").children) {
     const folder = group.querySelector(".folder-checkbox");
     if (!folder) continue;
-    const inputs = group.querySelectorAll(".source-row input");
+    const inputs = group.querySelectorAll(".source-row input:not(:disabled)");
     let selected = 0;
     for (const input of inputs) {
       input.checked = state.selectedRaw.has(input.value);
       if (input.checked) selected++;
     }
-    folder.checked = selected === inputs.length;
+    folder.disabled = !inputs.length;
+    folder.checked = inputs.length > 0 && selected === inputs.length;
     folder.indeterminate = selected > 0 && selected < inputs.length;
   }
   if (preview && !state.ingestGraph) {
@@ -294,11 +318,42 @@ function updateSelection(preview = true) {
 }
 
 function selectSources(sources, checked) {
-  for (const { path } of sources) {
-    if (checked) state.selectedRaw.add(path);
+  for (const { path, extractionIssues } of sources) {
+    if (checked && !extractionIssues?.length) state.selectedRaw.add(path);
     else state.selectedRaw.delete(path);
   }
   updateSelection();
+}
+
+function extractionNotice(issues) {
+  const labels = {
+    STALE_EXTRACTION: "추출기 또는 설정 변경", NEEDS_OCR: "문자 인식 필요", OCR_FAILED: "문자 인식 실패",
+    OCR_LOW_CONF: "문자 인식 신뢰도 부족", TRUNCATED_TEXT: "본문 잘림", TRUNCATED_TABLE: "표 잘림",
+    COMPANION_CHANGED: "추출본이 수정됨", ORIGINAL_CHANGED: "원본이 수정됨", MISSING_ORIGINAL: "원본 없음",
+    INVALID_EXTRACTION_META: "변환 기록 확인 필요", PARTIAL_PARSE: "일부만 추출됨", EMPTY_EXTRACTION: "추출 내용 없음",
+  };
+  return issues.map(code => labels[code] || code).join(" · ") + " — 반영 보류. 원본과 추출 설정을 확인한 뒤 다시 가져오세요.";
+}
+
+async function showSourceImpact(path, host) {
+  host.hidden = false;
+  host.textContent = "이전 반영 기록과 비교 중…";
+  try {
+    const data = await apiGet("/api/v2/ingest/impact?path=" + encodeURIComponent(path));
+    if (data.status !== "compared") {
+      host.textContent = data.status === "no_baseline" ? "비교할 이전 반영 기록이 없습니다." : "원문을 비교할 수 없습니다.";
+      return;
+    }
+    const labels = { added: "추가", changed: "변경", deleted: "삭제" };
+    host.textContent = `직전 검증본 대비 · 추가 ${data.added} · 변경 ${data.changed} · 삭제 ${data.deleted}`;
+    if (data.contentChanged && !data.sections.length) host.append(element("div", "내용의 순서나 파일 구성이 달라졌습니다."));
+    for (const item of data.sections) host.append(element("div", `${labels[item.kind]} · ${item.heading}`));
+    if (data.affectedTargets.length) host.append(element("strong", "이전 반영 문서"));
+    for (const target of data.affectedTargets) host.append(actionButton(target, () => openDocument(target)));
+    if (data.truncated) host.append(element("div", "일부 항목만 표시합니다."));
+  } catch (err) {
+    host.textContent = "비교 실패 · " + err.message;
+  }
 }
 
 function renderRawSourceChecklist() {
@@ -306,7 +361,7 @@ function renderRawSourceChecklist() {
   clearElement(container);
   const { sources, summary } = state.rawBoard;
   $("board-progress-label").textContent =
-    `인증 완료 ${summary.certified}/${summary.total} (${summary.progressPct}%) · 확인 필요 ${summary.needsAttention}건`;
+    `Studio 검증 완료 ${summary.certified}/${summary.total} (${summary.progressPct}%) · 확인 필요 ${summary.needsAttention}건`;
   $("board-progress-fill").value = summary.progressPct;
 
   const folders = new Map();
@@ -336,6 +391,7 @@ function renderRawSourceChecklist() {
       const input = element("input");
       input.type = "checkbox";
       input.value = src.path;
+      input.disabled = Boolean(src.extractionIssues?.length);
       input.addEventListener("change", () => selectSources([src], input.checked));
       left.append(input, element("span", src.path.slice(dir.length + 1)));
       if (src.sourceFormat) left.append(element("span", src.sourceFormat.toUpperCase(), "source-format-tag"));
@@ -344,6 +400,19 @@ function renderRawSourceChecklist() {
       const view = actionButton("보기", () => openDocument(src.path));
       view.setAttribute("aria-label", src.path + " 보기");
       right.append(element("span", label, "badge " + cls), view);
+      const impact = element("div", null, "source-impact");
+      impact.hidden = true;
+      impact.setAttribute("role", "status");
+      const canCompare = !input.disabled && (src.status === "changed" || (src.status === "needs_review" && src.lastRunId));
+      if (canCompare) {
+        const compare = actionButton("변경 비교", () => {
+          if (impact.hidden) void showSourceImpact(src.path, impact);
+          else impact.hidden = true;
+          compare.setAttribute("aria-expanded", String(!impact.hidden));
+        });
+        compare.setAttribute("aria-expanded", "false");
+        right.append(compare);
+      }
       if (src.originalPath) {
         const original = actionButton("원본", () => {
           if (/\.pdf$/i.test(src.originalPath)) openDocument(src.path, "", "", "", true);
@@ -354,6 +423,11 @@ function renderRawSourceChecklist() {
       }
       row.append(left, right);
       group.append(row);
+      if (src.extractionIssues?.length) group.append(element("p", extractionNotice(src.extractionIssues), "source-issue"));
+      if (src.extractionWarnings?.includes("OCR_APPLIED")) {
+        group.append(element("p", "문자 인식 결과입니다. 숫자와 단위를 원본과 대조하세요.", "source-issue"));
+      }
+      if (canCompare) group.append(impact);
     }
     container.append(group);
   }
@@ -370,7 +444,7 @@ function updatePromoteButtonVisibility() {
 }
 
 function knownPathSet() {
-  return new Set(state.files.map((f) => f.path));
+  return new Set([...state.files, ...(state.filePage?.files || [])].map((f) => f.path));
 }
 
 function switchInspectorTab(tab) {
@@ -684,12 +758,21 @@ function citationRow(receipts) {
   return row;
 }
 
+function openCitation(receipt) {
+  return openDocument(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt, false, receipt);
+}
+
+function citationLabel(receipt) {
+  const page = receipt.pageNumber && receipt.heading !== "Page " + receipt.pageNumber ? `${receipt.pageNumber}쪽` : "";
+  return [receipt.path, page, receipt.heading, receipt.line && `${receipt.line}행`].filter(Boolean).join(" · ");
+}
+
 function buildCitationChip(receipt) {
   const chip = document.createElement("button");
   chip.type = "button";
   chip.className = receipt.origin === "graph_bridge" ? "citation-chip citation-chip-bridge" : "citation-chip";
   const pathText = document.createElement("span");
-  pathText.textContent = receipt.path || "";
+  pathText.textContent = citationLabel(receipt);
   chip.appendChild(pathText);
   if (receipt.origin === "graph_bridge") {
     const tag = document.createElement("span");
@@ -697,8 +780,8 @@ function buildCitationChip(receipt) {
     tag.textContent = "Graph 브릿지";
     chip.appendChild(tag);
   }
-  chip.title = "검증된 인용 · " + receipt.path;
-  chip.addEventListener("click", () => openDocument(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt));
+  chip.title = ["발췌 위치 확인", citationLabel(receipt), receipt.claim, receipt.excerpt].filter(Boolean).join("\n");
+  chip.addEventListener("click", () => openCitation(receipt));
   return chip;
 }
 
@@ -753,7 +836,7 @@ function setReaderMode(mode) {
   }
 }
 
-function locateCitation(heading, excerpt, path) {
+function locateCitation(heading, excerpt, path, sourceLine) {
   const reader = $("doc-rendered");
   const slug = markdown.headingSlug(heading || "");
   const anchor = slug ? [...reader.querySelectorAll("[data-heading-slug]")].find(el => el.dataset.headingSlug === slug) : null;
@@ -762,6 +845,13 @@ function locateCitation(heading, excerpt, path) {
     setTimeout(() => anchor.classList.remove("md-heading-target"), 1600);
   }
   if (!excerpt) return anchor;
+  if (Number.isInteger(sourceLine)) {
+    const exact = [...reader.querySelectorAll("[data-source-line]")].find(block =>
+      Number(block.dataset.sourceLine) <= sourceLine &&
+      sourceLine <= Number(block.dataset.endLine || block.dataset.sourceLine));
+    if (exact) exact.classList.add("md-quote-highlight");
+    return exact || anchor;
+  }
   const normalize = text => text.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
   const content = excerpt.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
   const line = content.split(/\r?\n/).map(s => s.trim()).find(s =>
@@ -795,7 +885,7 @@ function renderRelations(relations) {
   }
 }
 
-async function openDocument(relPath, heading = "", expectedHash = "", highlightExcerpt = "", preferOriginal = false) {
+async function openDocument(relPath, heading = "", expectedHash = "", highlightExcerpt = "", preferOriginal = false, receipt = null) {
   const request = ++documentRequest;
   state.activeDocPath = relPath;
   const dialog = $("document-dialog");
@@ -823,14 +913,17 @@ async function openDocument(relPath, heading = "", expectedHash = "", highlightE
   scroller.scrollTop = 0;
 
   try {
-    const doc = await apiGet(`/api/v2/files/read?path=${encodeURIComponent(relPath)}`);
+    const focus = Number.isSafeInteger(receipt?.offset) && receipt.offset >= 0 ? "&focusOffset=" + receipt.offset : "";
+    const doc = await apiGet(`/api/v2/files/read?path=${encodeURIComponent(relPath)}${focus}`);
     if (request !== documentRequest) return;
     $("doc-placeholder").hidden = true;
     $("doc-title").textContent = doc.title || relPath.split("/").pop();
     const changed = expectedHash && expectedHash !== doc.sha256;
-    $("doc-meta").classList.toggle("warning-chip", Boolean(changed));
+    const issues = doc.extractionIssues || [];
+    $("doc-meta").classList.toggle("warning-chip", Boolean(changed || issues.length));
     $("doc-meta").textContent = [doc.path, doc.totalChars + "자", doc.truncated && "일부 표시",
-      changed && "인용 당시와 현재 문서의 SHA-256이 다릅니다."].filter(Boolean).join(" · ");
+      changed && "인용 당시와 현재 문서의 SHA-256이 다릅니다.",
+      issues.length && "원본 확인 필요 · " + issues.join(", ")].filter(Boolean).join(" · ");
     $("doc-sha").textContent = "SHA-256 " + (doc.sha256 || "").slice(0, 12);
     $("doc-sha").title = "SHA-256 " + (doc.sha256 || "");
     $("doc-sha").classList.toggle("hidden", !doc.sha256);
@@ -840,11 +933,13 @@ async function openDocument(relPath, heading = "", expectedHash = "", highlightE
       knownPaths: knownPathSet(), sourcePath: doc.path, onOpenPath: openDocument
     }));
     enhanceCodeBlocks($("doc-rendered"), doc.content, true);
-    const page = Number(/page[-_\s]?(\d+)/i.exec(heading)?.[1] ||
-      /^\s*##\s+Page\s+(\d+)\b/im.exec(highlightExcerpt)?.[1]);
-    const pageNumber = Number.isSafeInteger(page) && page > 0 ? page : null;
+    const page = receipt?.pageNumber;
+    const pageNumber = !changed && !issues.length && receipt?.pageMode === "layout" &&
+      receipt.originalVerified && doc.originalFile?.pageMode === "layout" &&
+      Number.isSafeInteger(page) && page > 0 ? page : null;
     configureOriginal(doc.originalFile, pageNumber);
-    citationTarget = locateCitation(heading, highlightExcerpt, doc.path);
+    const sourceLine = receipt?.line - (doc.firstLine || 1) + 1;
+    citationTarget = changed ? null : locateCitation(heading, highlightExcerpt, doc.path, sourceLine);
     setReaderMode(dialog.open && (preferOriginal || pageNumber) ? "original" : "read");
   } catch (err) {
     if (request === documentRequest) {
@@ -868,14 +963,21 @@ function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
     : "질문을 보내거나 답변을 선택하면 검증된 인용이 여기에 표시됩니다.";
   receipts.forEach((receipt, index) => {
     const row = element("li");
-    const button = actionButton("", () => openDocument(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt), "reference-card");
+    const button = actionButton("", () => openCitation(receipt), "reference-card");
     const title = element("strong", receipt.title || receipt.path.split("/").pop(), "reference-title");
-    const format = /\.(pdf|pptx|docx|doc|rtf|csv|html?)\.extracted\.md$/i.exec(receipt.path)?.[1];
+    const format = /\.(pdf|pptx|docx|doc|rtf|csv|html?|hwpx?|hml|hwpml|xlsx?|png|jpe?g|webp)\.extracted\.md$/i.exec(receipt.path)?.[1];
     if (format) title.append(element("span", format.toUpperCase(), "source-format-tag"));
     button.append(element("span", `[${index + 1}]`, "reference-number"),
       title,
-      element("span", receipt.path, "reference-path"),
-      element("span", receipt.sha256 ? "검증됨 · SHA-256 " + receipt.sha256.slice(0, 12) : "검증됨", "reference-status"));
+      element("span", citationLabel(receipt), "reference-path"),
+      element("span", [receipt.evidenceId ? "발췌 위치 확인" : "문서 확인", receipt.originalVerified && "원본 대조",
+        receipt.sha256 && "SHA-256 " + receipt.sha256.slice(0, 12)].filter(Boolean).join(" · "), "reference-status"));
+    if (receipt.claim) button.append(element("span", receipt.claim, "reference-path"));
+    for (const cell of receipt.tableCells || []) {
+      button.append(element("span", "추출 표 " + cell.row + "행 " + cell.column + "열 · " +
+        cell.header + " " + cell.value, "reference-path"));
+    }
+    if (receipt.excerpt) button.append(element("span", receipt.excerpt, "reference-path"));
     row.append(button);
     list.append(row);
   });
@@ -893,11 +995,8 @@ function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
 /* Open cited Markdown links with the same receipt as the numbered reference card. */
 function answerMarkdown(content, receipts) {
   const dom = renderMarkdownDom(content, {
-    knownPaths: knownPathSet(), citations: receipts,
-    onOpenPath: (path, heading, hash) => {
-      const receipt = receipts.find(r => r.path === path && (!hash || r.sha256 === hash));
-      openDocument(path, heading || receipt?.heading, hash || receipt?.sha256, receipt?.excerpt);
-    },
+    knownPaths: new Set([...knownPathSet(), ...receipts.map(r => r.path)]), citations: receipts,
+    onOpenPath: openDocument, onOpenCitation: openCitation,
   });
   enhanceCodeBlocks(dom, content);
   return dom;
@@ -1128,7 +1227,7 @@ function syncTruss() {
 function renderChatOpening() {
   const opening = $("chat-opening").content.cloneNode(true);
   opening.querySelector(".workspace-summary").textContent = state.filesLoaded
-    ? (state.files.length ? `이 작업 공간의 문서 ${state.files.length}개에서 근거를 찾아 답합니다.` : "현재 작업 공간에 읽을 문서가 없습니다.")
+    ? (state.filePage.total ? `작업 공간에 문서 ${state.filePage.total}개가 있습니다. 질문과 관련된 근거를 찾아 답합니다.` : "현재 작업 공간에 읽을 문서가 없습니다.")
     : "작업 공간의 문서를 불러오는 중입니다.";
   const prompts = opening.querySelector(".suggestions");
   const wiki = state.files.filter(f => f.group === "wiki" && !f.path.includes("/_meta/"));
@@ -1465,6 +1564,7 @@ async function sendChatMessage(query) {
       } else if (eventType === "citations") {
         invalidated = payload.invalidated || [];
         verifiedReceipts = payload.verified || [];
+        warnings = payload.warnings || [];
         finishScan();
       } else if (eventType === "error") {
         throw new Error(payload.error || "응답 생성 실패");
@@ -1474,7 +1574,7 @@ async function sendChatMessage(query) {
         verifiedReceipts = payload.verifiedCitations || verifiedReceipts;
         finishScan();
         retrievalUsage = payload.retrievalUsage || null;
-        warnings = payload.warnings || [];
+        warnings = payload.warnings || warnings;
         break;
       }
     }
@@ -1490,9 +1590,11 @@ async function sendChatMessage(query) {
     }
 
     for (const entry of invalidated) {
+      const location = entry.path + (entry.anchor ? "#" + entry.anchor : "");
+      if (warnings.some(warning => warning.endsWith(location))) continue;
       const note = document.createElement("div");
       note.className = "warning-chip";
-      note.textContent = "인용 제외 · " + entry.path;
+      note.textContent = "인용 제외 · " + location;
       assistantUi.box.append(note);
     }
     if (retrievalUsage) {
@@ -1551,7 +1653,7 @@ function renderRunList() {
     idSpan.textContent = run.id;
     const statusSpan = document.createElement("span");
     statusSpan.className = "item-sub";
-    statusSpan.textContent = run.status;
+    statusSpan.textContent = ingestLabel(run.state || run);
     btn.disabled = Boolean(state.ingestGraph);
     btn.appendChild(idSpan);
     btn.appendChild(statusSpan);
@@ -1573,7 +1675,7 @@ function renderIngestState(runState) {
   const resultCard = $("ingest-result-card");
   resultCard.classList.remove("hidden");
   $("ingest-run-title").textContent = `실행 ${runState.run_id}`;
-  setStatusBadge($("ingest-status-badge"), runState.status);
+  setStatusBadge($("ingest-status-badge"), runState);
 
   // Meta grid
   const meta = $("ingest-meta");
@@ -1665,12 +1767,17 @@ function renderIngestState(runState) {
   // Coverage receipts table
   const receiptsWrap = $("ingest-receipts");
   clearElement(receiptsWrap);
+  for (const warning of runState.warnings || []) {
+    if (warning.startsWith("removed_sections:")) {
+      receiptsWrap.append(element("p", warning.slice("removed_sections:".length).trim(), "source-issue"));
+    }
+  }
   if (runState.coverage_receipts && runState.coverage_receipts.length) {
     const table = document.createElement("table");
     table.className = "receipt-table";
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
-    for (const h of ["원본", "전체 단위", "반영", "생략", "보류"]) {
+    for (const h of ["원본", "전체 단위", "반영", "반영 중 재사용", "생략", "보류"]) {
       const th = document.createElement("th");
       th.textContent = h;
       hr.appendChild(th);
@@ -1681,7 +1788,7 @@ function renderIngestState(runState) {
     const tbody = document.createElement("tbody");
     for (const r of runState.coverage_receipts) {
       const tr = document.createElement("tr");
-      for (const val of [r.rawPath, r.totalUnits, r.projectedUnits, r.omittedUnits, r.deferredUnits]) {
+      for (const val of [r.rawPath, r.totalUnits, r.projectedUnits, r.reusedUnits ?? 0, r.omittedUnits, r.deferredUnits]) {
         const td = document.createElement("td");
         td.textContent = String(val);
         tr.appendChild(td);
@@ -1770,15 +1877,15 @@ async function loadDrafts(run) {
 const ingestStages = {
   preflight_and_plan: "원문 확인", plan_units: "단위 계획", draft_units: "초안 작성",
   reconcile_conflicts: "충돌 병합", review_gate: "검토 게이트", single_writer_apply: "위키 반영",
-  run_loop_gates: "품질 게이트 검증", repair_node: "자율 수선", seal_and_certify: "인증 및 메타 동기화",
-  apply_and_gate: "위키 반영·인증", refresh_retrieval: "검색 인덱스 갱신"
+  run_loop_gates: "품질 게이트 검증", repair_node: "자율 수선", seal_and_certify: "검증 및 메타 동기화",
+  apply_and_gate: "위키 반영·검증", refresh_retrieval: "검색 인덱스 갱신"
 };
 
 function runSummary(run) {
   if (run.status === "certified") {
     const skipped = run.skipped_sources?.length || 0;
     const quarantine = run.quarantined_targets?.length || 0;
-    const parts = [`위키 ${run.written_targets?.length || 0}개 인증`];
+    const parts = [`위키 ${run.written_targets?.length || 0}개 검증`];
     if (skipped) parts.push(`원문 ${skipped}개 건너뜀`);
     if (quarantine) parts.push(`대상 ${quarantine}개 격리`);
     return parts.join(" · ");
@@ -1811,7 +1918,7 @@ function mountMiniCard(card, before = null) {
   if (card.run) {
     card.loom.hydrateRun(card.run);
   } else {
-    card.loom.reset({ sourcePaths: [card.path], autonomous: true, incremental: true });
+    card.loom.reset(boardOptions([card.path]));
   }
   for (const [type, event] of card.events) card.loom.ingestEvent(type, event);
   visibleMiniLooms.add(card);
@@ -1948,7 +2055,6 @@ async function runIngest(options, card = null) {
     setProgress(resume ? "검토 결과 반영 중…" : "원문 확인 중…");
     strip.classList.remove("hidden");
     $("loom-summary").hidden = true;
-    $("ingest-parallelism-select").disabled = true;
     $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = true;
     updateSelection(false);
     updatePromoteButtonVisibility();
@@ -1974,7 +2080,7 @@ async function runIngest(options, card = null) {
       } else if (type === "interrupt" || type === "interrupted") {
         setProgress("위키 반영 전 검토 대기");
       } else if (type === "certified") {
-        setProgress(`위키 ${event.writtenTargets?.length || 0}개 인증 · 검색 갱신 중`);
+        setProgress(`위키 ${event.writtenTargets?.length || 0}개 검증 · 검색 갱신 중`);
         certifiedRefresh = refreshIngestViews();
       } else if (type === "rejected") {
         setProgress("위키 반영 거절");
@@ -1991,6 +2097,17 @@ async function runIngest(options, card = null) {
       card.loom?.hydrateRun(run);
       card.status.textContent = runSummary(run);
       card.status.dataset.status = run.status;
+      card.reviewButton?.remove();
+      if (run.status === "interrupted") {
+        card.reviewButton = actionButton("초안 검토하기", () => {
+          if (state.ingestGraph) return;
+          switchTab("ingest");
+          renderIngestState(run);
+          showRunOnLoom(run);
+          $("review-card").scrollIntoView({ block: "nearest" });
+        });
+        card.links.append(card.reviewButton);
+      }
       if (run.status === "certified") {
         for (const path of run.written_targets || []) {
           card.links.append(actionButton(path, () => openDocument(path), "citation-chip"));
@@ -2013,7 +2130,6 @@ async function runIngest(options, card = null) {
     renderRunList();
     strip.classList.add("hidden");
     $("loom-summary").hidden = false;
-    $("ingest-parallelism-select").disabled = false;
     $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = false;
     updateSelection(false);
     updatePromoteButtonVisibility();
@@ -2046,12 +2162,25 @@ function switchTab(name) {
   syncTruss();
 }
 
-async function refreshFiles() {
-  const data = await apiGet("/api/v2/files");
-  state.files = data.files || [];
+let fileListRequest = 0;
+let fileFilterTimer;
+async function refreshFiles(offset = 0) {
+  clearTimeout(fileFilterTimer);
+  const request = ++fileListRequest;
+  const filter = $("file-filter").value.trim();
+  const params = new URLSearchParams();
+  if (filter) params.set("q", filter);
+  if (offset) params.set("offset", String(offset));
+  const data = await apiGet("/api/v2/files" + (params.size ? "?" + params : ""));
+  if (request !== fileListRequest) return;
+  if (offset && !data.files.length) return refreshFiles();
+  const changedTotal = state.filePage?.total !== data.total;
+  state.filePage = { ...data, filter };
+  // Keep opening suggestions independent of the current explorer filter and page.
+  if (!offset && !filter) state.files = data.files;
   state.filesLoaded = true;
   renderFileList();
-  if ($("chat-messages").querySelector(".empty-state")) renderChatOpening();
+  if ((changedTotal || (!offset && !filter)) && $("chat-messages").querySelector(".empty-state")) renderChatOpening();
 }
 
 async function refreshRawBoard() {
@@ -2061,14 +2190,15 @@ async function refreshRawBoard() {
   const current = new Set(sources.map(src => src.path));
   for (const path of state.selectedRaw) if (!current.has(path)) state.selectedRaw.delete(path);
   for (const src of sources) {
-    if (!oldPaths.has(src.path) && ["new", "changed"].includes(src.status)) state.selectedRaw.add(src.path);
+    if (src.extractionIssues?.length) state.selectedRaw.delete(src.path);
+    else if (!oldPaths.has(src.path) && ["new", "changed"].includes(src.status)) state.selectedRaw.add(src.path);
   }
   state.rawBoard = { sources, summary: data.summary || {} };
   renderRawSourceChecklist();
 }
 
 const textRawFile = /\.(md|markdown|txt|json|ya?ml|csv|html?)$/i;
-const binaryRawFile = /\.(pdf|docx|pptx|doc|rtf)$/i;
+const binaryRawFile = /\.(pdf|docx|pptx|doc|rtf|hwp|hwpx|hml|hwpml|xls|xlsx|png|jpe?g|webp)$/i;
 const supportedRawFile = name => textRawFile.test(name) || binaryRawFile.test(name);
 const batchBudget = 10_000_000;
 
@@ -2153,7 +2283,10 @@ async function finishIntake(added, skipped, failures, truncated = false) {
   if (truncated) summary += " · 500개 한도 도달";
   try {
     await Promise.all([refreshFiles(), refreshRawBoard()]);
-    for (const { path } of added) state.selectedRaw.add(path);
+    const blocked = new Set(state.rawBoard.sources.filter(s => s.extractionIssues?.length).map(s => s.path));
+    const held = added.filter(item => blocked.has(item.path));
+    if (held.length) summary += ` · 추출 확인 필요 ${held.length}개`;
+    for (const { path } of added) if (!blocked.has(path)) state.selectedRaw.add(path);
     if (added.length) {
       if (state.boardFilter === "certified") {
         state.boardFilter = "all";
@@ -2186,7 +2319,7 @@ async function uploadCollectedFiles(collect) {
       return;
     }
 
-    const label = files.some(({ file }) => binaryRawFile.test(file.name)) ? "PDF/Office 변환 업로드 중..." : "배치 업로드 중";
+    const label = files.some(({ file }) => binaryRawFile.test(file.name)) ? "문서 변환 및 업로드 중…" : "배치 업로드 중";
     const progress = () => showIntakeProgress(
       `${label} ${processed} / ${files.length} · 중복 스킵 ${skipped}`, processed, files.length);
     progress();
@@ -2331,7 +2464,7 @@ async function importLocalFolder(event) {
 }
 
 function buildFromChatSource(path, card) {
-  return runIngest({ sourcePaths: [path], autonomous: true, incremental: true, requireReview: false }, card);
+  return runIngest(boardOptions([path]), card);
 }
 
 async function promoteActiveConversation(buildWiki = false) {
@@ -2588,10 +2721,10 @@ function renderKeyStatus() {
   $("llm-reuse-label").hidden = !canReuse;
   if (!canReuse) $("llm-reuse-key").checked = false;
   $("llm-api-key").disabled = clearing;
-  $("llm-key-status").textContent = clearing ? "저장 시 키가 삭제됩니다."
-    : $("llm-api-key").value ? "저장 시 새 키를 적용합니다."
+  $("llm-key-status").textContent = clearing ? "적용하면 현재 키를 지웁니다."
+    : $("llm-api-key").value ? "새 키를 적용합니다."
     : canReuse && !$("llm-reuse-key").checked ? "새 엔드포인트 연결을 키 없이 확인합니다."
-    : config?.hasApiKey ? `저장된 키 유지됨 (${config.apiKeyPreview || "••••"})`
+    : config?.hasApiKey ? `현재 키 유지 (${config.apiKeyPreview || "••••"})`
     : "키 없음 (로컬 프록시는 비워둬도 됨)";
 }
 
@@ -2615,6 +2748,10 @@ async function openLlmSettings() {
   if ($("status-dialog").open) $("status-dialog").close();
   const config = state.llmConfig;
   $("llm-settings-form").reset();
+  $("llm-storage-note").textContent = state.mode === "wiki"
+    ? "API 키를 포함한 설정을 이 위키의 state/studio_llm_config.json에 저장합니다."
+    : "읽기 전용 프로젝트입니다. 이 설정은 서버를 종료할 때까지 적용됩니다.";
+  $("llm-save-btn").textContent = state.mode === "wiki" ? "저장 및 적용" : "이번 세션에 적용";
   settingsDraft = { models: state.llmModels, usesSavedCatalog: true, revision: 0 };
   $("llm-base-url").value = config?.baseUrl || "";
   syncPreset();
@@ -2674,11 +2811,11 @@ async function saveLlmSettings(event) {
   }
   const draft = settingsDraft;
   const payload = { ...draftConnection(), defaultModel: $("llm-custom-model").value.trim(),
-    defaultReasoningEffort: $("llm-default-effort").value, persist: true };
+    defaultReasoningEffort: $("llm-default-effort").value, persist: state.mode === "wiki" };
   $("llm-settings-fields").disabled = true;
   $("llm-settings-cancel").disabled = true;
   $("llm-save-btn").disabled = true;
-  $("llm-save-status").textContent = "저장 중…";
+  $("llm-save-status").textContent = "적용 중…";
   try {
     const result = await apiPost("/api/v2/llm/config", payload);
     if (!result.ok) throw new Error(result.body.error || `HTTP ${result.status}`);
@@ -2689,11 +2826,11 @@ async function saveLlmSettings(event) {
     $("model-input").value = result.body.defaultModel || "";
     updateComposerCatalog(result.body.defaultReasoningEffort || "");
     $("llm-settings-dialog").close();
-    showToast("LLM API 설정을 저장했습니다.");
+    showToast(payload.persist ? "LLM API 설정을 저장했습니다." : "이번 세션에 API 설정을 적용했습니다.");
     if (!draft.models.length) void refreshModelCatalog();
     void refreshDiagnostics();
   } catch (err) {
-    $("llm-save-status").textContent = "저장 실패 · " + err.message;
+    $("llm-save-status").textContent = "적용 실패 · " + err.message;
   } finally {
     $("llm-settings-fields").disabled = false;
     $("llm-settings-cancel").disabled = false;
@@ -2758,7 +2895,7 @@ function renderOnnxConfig(config) {
   current.append(element("strong", label));
   if (name) current.append(element("span", name));
   const packages = element("div", null, "onnx-package-list");
-  for (const name of ["onnxruntime", "tokenizers", "numpy"]) {
+  for (const name of ["onnx", "onnxruntime", "tokenizers", "numpy"]) {
     const ready = status.packages?.[name];
     const badge = element("span", `${ready ? "✓" : "!"} ${name}`, `onnx-pkg-badge ${ready ? "is-ok" : "is-missing"}`);
     badge.setAttribute("aria-label", `${name} ${ready ? "설치됨" : "미설치"}`);
@@ -2940,6 +3077,13 @@ async function bootstrap() {
     const hasIngest = state.graphs.some((g) => g.id === "wiki_ingest");
     $("tab-ingest").disabled = !hasIngest;
     $("raw-dropzone").hidden = state.mode !== "wiki";
+    const engines = health.extraction;
+    if (engines) {
+      const engine = /^kordoc-\d/.test(engines.kordoc)
+        ? "kordoc 연결됨" : "kordoc 필요";
+      const ocr = engines.ocr === "off" ? "OCR 꺼짐" : engines.ocr === "unavailable" ? "OCR 설치 확인 필요" : "로컬 OCR 켜짐";
+      $("optional-formats").textContent = `HWP · HWPX · HML · HWPML · XLS · XLSX (${engine}) · PNG · JPG · WebP (${ocr})`;
+    }
     setIntakeBusy(false);
     $("runs-section").classList.toggle("hidden", !hasIngest);
 
@@ -2994,7 +3138,17 @@ $("tab-chat").addEventListener("click", () => switchTab("chat"));
 $("tab-ingest").addEventListener("click", () => {
   if (!$("tab-ingest").disabled) switchTab("ingest");
 });
-$("file-filter").addEventListener("input", renderFileList);
+$("file-filter").addEventListener("input", () => {
+  ++fileListRequest;
+  clearTimeout(fileFilterTimer);
+  $("files-prev").disabled = $("files-next").disabled = true;
+  fileFilterTimer = setTimeout(() => refreshFiles().catch(reportError), 180);
+});
+$("files-prev").addEventListener("click", () => {
+  const { offset, limit } = state.filePage;
+  refreshFiles(Math.max(0, offset - limit)).catch(reportError);
+});
+$("files-next").addEventListener("click", () => refreshFiles(state.filePage.nextOffset).catch(reportError));
 $("refresh-files-btn").addEventListener("click", () => refreshFiles().catch(reportError));
 $("refresh-runs-btn").addEventListener("click", () => refreshRuns().catch(reportError));
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,104 @@ from studio.core.llm import CallableLLMClient
 
 
 class TestStudioV2WebUi(unittest.TestCase):
+    def test_document_page_and_filter_reach_beyond_500(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wiki = root / "wiki"
+        wiki.mkdir()
+        for i in range(500):
+            (wiki / f"{i:03d}.md").touch()
+        (wiki / "Z노트.md").touch()
+        (wiki / ".hidden.md").touch()
+        app = StudioServerApp(workspace_root=root, llm=CallableLLMClient(lambda _: "ok"))
+        self.addCleanup(app.close)
+        server = create_server(app)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/api/v2/files"
+
+        def page(params=""):
+            with urlopen(url + params, timeout=5) as response:
+                return json.load(response)
+
+        first = page()
+        self.assertEqual(len(first["files"]), 500)
+        self.assertEqual(first["total"], 501)
+        self.assertEqual(first["nextOffset"], 500)
+        last = page("?offset=500")
+        self.assertEqual([item["path"] for item in last["files"]], ["wiki/Z노트.md"])
+        self.assertIsNone(last["nextOffset"])
+        match = page("?q=" + quote("z노트"))
+        self.assertEqual((match["matched"], match["total"]), (1, 501))
+        self.assertEqual(match["files"], last["files"])
+        self.assertEqual(page("?q=wiki&limit=2&offset=2")["nextOffset"], 4)
+        for params in ("?limit=501", "?offset=-1", "?limit=bad"):
+            with self.assertRaises(HTTPError) as error:
+                page(params)
+            with error.exception as response:
+                self.assertEqual(response.code, 400)
+
+    def test_chat_and_board_options_and_paged_filter(self) -> None:
+        script = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+class Element extends EventTarget {
+  children = []; classList = { toggle() {} }; value = "";
+  append(...nodes) { this.children.push(...nodes); }
+  appendChild(node) { this.append(node); }
+  get firstChild() { return this.children[0]; }
+  removeChild(node) { this.children.splice(this.children.indexOf(node), 1); }
+  querySelector() { return null; }
+}
+const elements = new Map();
+const get = id => {
+  if (!elements.has(id)) elements.set(id, new Element());
+  return elements.get(id);
+};
+globalThis.document = { getElementById: get, createElement: () => new Element() };
+globalThis.matchMedia = () => ({});
+const source = fs.readFileSync("studio/web/app.js", "utf8").split("/* ---------- Event Listeners")[0]
+  .replace(/^import .*;$/gm, "");
+const app = Function("markdown", "createKnowledgeLoom", "createPipelineDeck", source +
+  "\nrunIngest = (options, card) => ({options, card});" +
+  "\nreturn {state, startIngest, buildFromChatSource, refreshFiles, ingestLabel}")({}, () => ({}), () => ({}));
+assert.equal(app.ingestLabel({status:"certified"}), "Studio 검증 완료");
+assert.match(app.ingestLabel({status:"certified", quarantined_targets:[{}]}), /부분 반영/);
+app.state.selectedRaw.add("raw/selected.md");
+get("ingest-parallelism-select").value = "4";
+get("autonomous-ingest-checkbox").checked = true;
+get("require-review-checkbox").checked = true;
+get("incremental-ingest-checkbox").checked = false;
+const options = {sourcePaths:["raw/selected.md"], parallelism:4, requireReview:true, autonomous:false, incremental:false};
+assert.deepEqual(app.startIngest().options, options);
+assert.deepEqual(app.buildFromChatSource("raw/chat.md", "card"),
+  {options:{...options, sourcePaths:["raw/chat.md"]}, card:"card"});
+get("require-review-checkbox").checked = false;
+get("incremental-ingest-checkbox").checked = true;
+assert.equal(app.buildFromChatSource("raw/chat.md").options.autonomous, true);
+assert.equal(app.buildFromChatSource("raw/chat.md").options.incremental, true);
+let url;
+globalThis.fetch = async path => {
+  url = new URL(path, "http://localhost");
+  const filtered = url.searchParams.has("q");
+  return {ok:true, json:async () => ({files:[{path:"wiki/end.md"}], total:501, matched:filtered ? 1 : 501,
+    limit:500, offset:Number(url.searchParams.get("offset")), nextOffset:null})};
+};
+await app.refreshFiles(500);
+assert.equal(url.searchParams.get("offset"), "500");
+assert.equal(get("file-count").textContent, "501");
+assert.equal(get("file-range").textContent, "501–501 / 501");
+assert.equal(get("files-prev").disabled, false);
+assert.equal(get("files-next").disabled, true);
+get("file-filter").value = "end";
+await app.refreshFiles();
+assert.equal(url.searchParams.get("q"), "end");
+assert.equal(get("file-count").textContent, "1/501");
+assert.equal(get("file-pager").hidden, true);
+"""
+        subprocess.run(["node", "--input-type=module"], cwd=Path(__file__).resolve().parents[1],
+                       text=True, input=script, check=True, timeout=15)
+
     def test_static_ui_assets_csp_and_no_xss_sinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

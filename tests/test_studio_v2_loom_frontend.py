@@ -147,7 +147,7 @@ for (const mode of ['full', 'mini']) {
   frame();
   assert.ok(phase.textContent.startsWith('검색 색인 갱신'));
   assert.equal(counts.hidden, mode === 'mini');
-  assert.match(counts.textContent, /병합 1 · 수선 1 · 격리 1 · 인증 1/);
+  assert.match(counts.textContent, /병합 1 · 수선 1 · 격리 1 · 검증 1/);
   find('+8/-2'); find('격리');
   eventAt('pointermove', 'a.md'); frame(); find(a); assert.ok(canvas.classList.has('is-hovering'));
   eventAt('click', 'a.md'); assert.equal(picked.at(-1), a);
@@ -168,8 +168,8 @@ for (const mode of ['full', 'mini']) {
     conflicts, written_targets:[p], quarantined_targets:quarantined, diff_summary:diffSummary,
     repair_attempts:1, meta_updates:metaUpdates, status:'certified',
   }}); frame();
-  assert.equal(frames.size, 0); assert.ok(phase.textContent.startsWith('인증 완료'));
-  assert.match(counts.textContent, /작성 3 · 병합 1 · 수선 1 · 격리 1 · 인증 1/);
+  assert.equal(frames.size, 0); assert.ok(phase.textContent.startsWith('Studio 검증 완료'));
+  assert.match(counts.textContent, /작성 3 · 병합 1 · 수선 1 · 격리 1 · 검증 1/);
   find('SKIP'); find('+8/-2'); find('격리'); assert.equal(curves.length, 3);
   eventAt('click', 'other.md'); assert.equal(picked.at(-1), q);
   canvas.box.width -= 20; resize(); frame(); assert.equal(canvas.width, canvas.box.width * 2);

@@ -10,6 +10,10 @@ export function headingSlug(text) {
   return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
 }
 
+function locationKey(path, anchor) {
+  return JSON.stringify([path, anchor || ""]);
+}
+
 function pathWithinRoot(base, path) {
   const parts = base.slice();
   for (const part of path.split("/")) {
@@ -63,12 +67,14 @@ function linkNode(fields, token, ctx) {
   const resolved = number ? ctx.citations[Number(number) - 1] : resolvePath(target, ctx, !!wiki);
   if (!resolved?.path || EXTERNAL.test(resolved.path.trimStart())) return { text: caption };
 
-  const index = number ? Number(number) - 1 : ctx.citationIndex.get(resolved.path);
+  const index = number ? Number(number) - 1
+    : ctx.citationIndex.get(locationKey(resolved.path, resolved.heading)) ?? ctx.legacyIndex.get(resolved.path);
   const receipt = ctx.citations[index];
   const button = document.createElement("button");
   button.type = "button";
   button.className = number ? "md-cite-num" : "md-inline-link";
   button.title = resolved.path;
+  button.dataset.anchor = resolved.heading || "";
   button.textContent = caption;
   if (receipt && !number) {
     button.className += " md-inline-cited";
@@ -78,7 +84,8 @@ function linkNode(fields, token, ctx) {
     button.append(badge);
   }
   button.addEventListener("click", () => {
-    if (receipt) ctx.onOpenPath(resolved.path, number ? "" : resolved.heading, receipt.sha256);
+    if (receipt && ctx.onOpenCitation) ctx.onOpenCitation(receipt);
+    else if (receipt) ctx.onOpenPath(resolved.path, number ? receipt.heading || "" : resolved.heading, receipt.sha256);
     else ctx.onOpenPath(resolved.path, resolved.heading);
   });
   return { text: caption, node: button };
@@ -176,8 +183,9 @@ function tableColumns(header, delimiter) {
   });
 }
 
-function appendRow(section, tag, cells, columns, ctx) {
+function appendRow(section, tag, cells, columns, ctx, line) {
   const row = section.insertRow();
+  row.dataset.sourceLine = String(line);
   columns.forEach(({ align }, i) => {
     const el = document.createElement(tag);
     el.className = "md-align-" + align;
@@ -191,15 +199,20 @@ export function renderMarkdownDom(text, {
   knownPaths = new Set(),
   citations = [],
   sourcePath = "",
+  onOpenCitation,
   onOpenPath = () => {},
 } = {}) {
   const citationIndex = new Map();
+  const legacyIndex = new Map();
   citations.forEach((receipt, i) => {
-    if (receipt?.path && !citationIndex.has(receipt.path)) citationIndex.set(receipt.path, i);
+    if (!receipt?.path) return;
+    const key = locationKey(receipt.path, receipt.anchor);
+    if (!citationIndex.has(key)) citationIndex.set(key, i);
+    if (sourcePath && receipt.anchor == null && !legacyIndex.has(receipt.path)) legacyIndex.set(receipt.path, i);
   });
-  const ctx = { knownPaths, citations, citationIndex, sourcePath, onOpenPath };
+  const ctx = { knownPaths, citations, citationIndex, legacyIndex, sourcePath, onOpenPath, onOpenCitation };
   const fragment = document.createDocumentFragment();
-  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const lines = String(text ?? "").split(/\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]/);
   let i = 0;
   let paragraph = null;
   let list = null;
@@ -225,11 +238,14 @@ export function renderMarkdownDom(text, {
     const item = /^([-*+]|(\d+)\.)\s+(.+)$/.exec(line);
     let columns;
     if (fence) {
+      const startLine = i;
       const contents = [];
       const closingFence = new RegExp("^" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
       while (i < lines.length && !closingFence.test(lines[i].trim())) contents.push(lines[i++]);
       i++;
       const pre = document.createElement("pre");
+      pre.dataset.sourceLine = String(startLine);
+      pre.dataset.endLine = String(i);
       const code = document.createElement("code");
       code.textContent = contents.join("\n");
       pre.append(code);
@@ -251,6 +267,7 @@ export function renderMarkdownDom(text, {
         fragment.append(list);
       }
       const li = document.createElement("li");
+      li.dataset.sourceLine = String(i);
       inline(li, item[3], ctx);
       list.append(li);
       paragraph = null;
@@ -260,6 +277,7 @@ export function renderMarkdownDom(text, {
       let quoted = line;
       for (;;) {
         const p = document.createElement("p");
+        p.dataset.sourceLine = String(i);
         inline(p, quoted.replace(/^>\s?/, ""), ctx);
         quote.append(p);
         if (!lines[i]?.trimStart().startsWith(">")) break;
@@ -273,13 +291,13 @@ export function renderMarkdownDom(text, {
       wrap.setAttribute("aria-label", "표");
       wrap.setAttribute("tabindex", "0");
       const table = document.createElement("table");
-      appendRow(table.createTHead(), "th", columns.map(c => c.label), columns, ctx);
+      appendRow(table.createTHead(), "th", columns.map(c => c.label), columns, ctx, i);
       i++;
       const body = table.createTBody();
       while (i < lines.length && lines[i].includes("|") && !/^\s*(?:`{3,}|~{3,})/.test(lines[i])) {
         const cells = splitTableCells(lines[i]);
         if (!cells) break;
-        appendRow(body, "td", cells, columns, ctx);
+        appendRow(body, "td", cells, columns, ctx, i + 1);
         i++;
       }
       wrap.append(table);
@@ -287,11 +305,13 @@ export function renderMarkdownDom(text, {
     } else if (line) {
       if (!paragraph) {
         paragraph = document.createElement("p");
+        paragraph.dataset.sourceLine = String(i);
         fragment.append(paragraph);
       } else {
         paragraph.append(" ");
       }
       inline(paragraph, line, ctx);
+      paragraph.dataset.endLine = String(i);
       list = null;
       continue;
     }

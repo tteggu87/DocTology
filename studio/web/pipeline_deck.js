@@ -1,15 +1,15 @@
 // The deck projects run receipts. Only a certified run can certify a written target.
 const stages = {
   preflight_and_plan: "사전 점검", plan_units: "유닛 분할", reconcile_conflicts: "충돌 병합",
-  review_gate: "검토 게이트", apply_and_gate: "위키 반영·인증", refresh_retrieval: "인덱스 갱신",
+  review_gate: "검토 게이트", apply_and_gate: "위키 반영·검증", refresh_retrieval: "인덱스 갱신",
 };
 const applySteps = ["single_writer_apply", "run_loop_gates", "repair_node", "seal_and_certify"];
 const columns = {
-  queued: "대기 · 스킵", drafting: "병렬 초안 생성 중", review: "병합 · 검토 대기", final: "인증 완료 · 격리",
+  queued: "대기 · 스킵", drafting: "병렬 초안 생성 중", review: "병합 · 검토 대기", final: "Studio 검증 완료 · 격리",
 };
 const labels = {
   idle: "대기", running: "진행 중", done: "완료", waiting: "검토 대기", skipped: "스킵",
-  queued: "대기", drafting: "초안 생성 중", review: "검토 대기", certified: "인증 완료",
+  queued: "대기", drafting: "초안 생성 중", review: "검토 대기", certified: "Studio 검증 완료",
   omitted: "생략", quarantined: "격리", failed: "실패", rejected: "거절", stopped: "중단", unknown: "상태 확인 필요",
 };
 const stageKey = node => applySteps.includes(node) ? "apply_and_gate" : node;

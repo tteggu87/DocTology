@@ -67,6 +67,11 @@
           <button id="refresh-files-btn" class="btn-icon" type="button" aria-label="새로고침" title="새로고침">↻</button>
         </div>
         <input id="file-filter" class="search-input" type="search" aria-label="문서 경로 검색" placeholder="문서 경로 검색" autocomplete="off" />
+        <div id="file-pager" class="header-actions" hidden>
+          <button id="files-prev" class="btn-sm" type="button" aria-controls="file-list">이전</button>
+          <span id="file-range" class="doc-meta" role="status"></span>
+          <button id="files-next" class="btn-sm" type="button" aria-controls="file-list">다음</button>
+        </div>
         <ul id="file-list" class="item-list"></ul>
       </section>
 
@@ -111,7 +116,7 @@
         </template>
         <div id="chat-messages" class="chat-messages"></div>
 
-        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button">대화로 위키 만들기</button></div>
+        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button" title="원문 작업 보드의 검토·무인·증분 설정을 적용합니다.">대화로 위키 만들기</button></div>
         <div id="stream-status" class="stream-status hidden">
           <div id="node-pills" class="node-pills" aria-label="답변 생성 단계"></div>
         </div>
@@ -173,7 +178,7 @@
                   <input id="autonomous-ingest-checkbox" type="checkbox" checked />
                   무인 자율
                 </label>
-                <label class="checkbox-label" title="이미 인증된 미변경 원문은 LLM 호출 없이 건너뛰기">
+                <label class="checkbox-label" title="이미 검증된 미변경 원문은 LLM 호출 없이 건너뛰기">
                   <input id="incremental-ingest-checkbox" type="checkbox" checked />
                   증분 스킵
                 </label>
@@ -190,12 +195,13 @@
               <div>
                 <p id="raw-drop-label">파일 또는 폴더를 여기에 끌어다 놓으세요.</p>
                 <p class="drop-formats">MD · TXT · PDF · PPTX · DOCX · CSV · HTML · DOC · RTF · JSON · YAML</p>
+                <p id="optional-formats" class="drop-formats">HWP · HWPX · HML · HWPML · XLS · XLSX (kordoc) · PNG · JPG · WebP (OCR)</p>
                 <div class="dropzone-actions">
                   <button id="upload-raw-btn" class="btn-sm" type="button">파일 추가</button>
                   <button id="upload-folder-btn" class="btn-sm" type="button">폴더 올리기</button>
                   <button id="import-folder-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="import-folder-dialog">로컬 폴더 가져오기</button>
                 </div>
-                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml,.pdf,.docx,.pptx,.doc,.rtf,.csv,.html,.htm" multiple class="hidden">
+                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml,.pdf,.docx,.pptx,.doc,.rtf,.csv,.html,.htm,.hwp,.hwpx,.hml,.hwpml,.xls,.xlsx,.png,.jpg,.jpeg,.webp" multiple class="hidden">
                 <input id="raw-folder-upload" type="file" webkitdirectory multiple class="hidden">
               </div>
               <div id="intake-progress" class="intake-progress" hidden>
@@ -205,7 +211,7 @@
             </section>
             <div class="board-progress-wrap">
               <div class="board-progress-head">
-                <span id="board-progress-label" class="doc-meta">인증 진행률 0%</span>
+                <span id="board-progress-label" class="doc-meta">Studio 검증 진행률 0%</span>
                 <div class="filter-pills" role="group" aria-label="원문 필터">
                   <button class="filter-btn active" data-filter="all" type="button">전체</button>
                   <button class="filter-btn" data-filter="attention" type="button">확인 필요만</button>
@@ -216,7 +222,7 @@
             </div>
             <div class="bulk-select-bar" role="group" aria-label="전체 원문 선택">
               <button id="select-all-raw-btn" class="btn-sm" type="button">전체 선택</button>
-              <button id="select-pending-raw-btn" class="btn-sm" type="button">미인증만</button>
+              <button id="select-pending-raw-btn" class="btn-sm" type="button">확인 필요 선택</button>
               <button id="clear-raw-selection-btn" class="btn-sm" type="button">해제</button>
               <output id="selected-raw-count">0개 선택</output>
             </div>
@@ -406,8 +412,8 @@
         <input id="llm-api-key" type="password" autocomplete="off" aria-describedby="llm-key-status" />
         <div class="key-details">
           <p id="llm-key-status"></p>
-          <label><input id="llm-clear-key" type="checkbox" /> 저장된 키 삭제</label>
-          <label id="llm-reuse-label" hidden><input id="llm-reuse-key" type="checkbox" /> 새 엔드포인트에 저장된 키 사용</label>
+          <label><input id="llm-clear-key" type="checkbox" /> 현재 키 지우기</label>
+          <label id="llm-reuse-label" hidden><input id="llm-reuse-key" type="checkbox" /> 새 엔드포인트에 현재 키 사용</label>
         </div>
         <section class="model-discovery" aria-label="모델 인식">
           <button id="llm-fetch-models-btn" type="button">연결 확인 및 모델 불러오기</button>
@@ -426,6 +432,7 @@
         </div>
         <p id="llm-model-capabilities"></p>
       </fieldset>
+      <p id="llm-storage-note"></p>
       <p id="llm-save-status" role="status"></p>
       <footer>
         <button id="llm-settings-cancel" type="button">취소</button>

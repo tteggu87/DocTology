@@ -546,6 +546,11 @@ body {
 .source-row-right { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .source-row-left { min-width: 0; overflow-wrap: anywhere; }
 .source-row-left .source-format-tag { flex: none; }
+.source-issue, .source-impact { padding: 6px 10px 8px 20px; font-size: var(--meta); overflow-wrap: anywhere; }
+.source-issue { color: var(--rust); }
+.source-impact { max-height: 270px; overflow: auto; background: var(--field, #f7f8fa); }
+.source-impact strong { display: block; margin-top: 6px; }
+.source-impact .btn-sm { white-space: normal; text-align: left; }
 .card-actions { margin-top: 16px; justify-content: flex-end; }
 .card-warning .card-header h3, .conflict-item { color: var(--rust); }
 .review-summary, .meta-grid, .target-chips, .receipt-table-wrap { margin-top: 14px; }
