@@ -31,8 +31,11 @@ class TestOnnxSettingsUI(unittest.TestCase):
         self.assertTrue({"style-src 'self'", "script-src 'self'"} <= directives)
         self.assertNotRegex(html.lower(), r"\s(?:style|onclick)\s*=")
         for suffix in ("settings-btn", "settings-dialog", "folder-input", "pick-folder-btn",
-                       "scan-folder-btn", "model-list", "save-btn", "reindex-btn", "clear-btn"):
+                       "scan-folder-btn", "model-list", "save-btn", "reindex-btn", "clear-btn",
+                       "passages-input", "passages-status", "passages-help"):
             self.assertEqual(html.count(f'id="onnx-{suffix}"'), 1)
+        self.assertRegex(html, r'<input type="checkbox" id="onnx-passages-input"[^>]*aria-describedby="onnx-passages-help onnx-passages-status"')
+        self.assertIn("시간과 저장 공간", html)
         self.assertRegex(html, r'id="onnx-batch-size-input"[^>]*min="1"[^>]*max="128"')
         with urlopen(base + "/app.js", timeout=5) as response:
             js = response.read().decode()
@@ -53,15 +56,26 @@ import fs from "node:fs";
 const source = fs.readFileSync("studio/web/app.js", "utf8").split("/* ---------- Event Listeners")[0]
   .replace(/^import .*;$/gm, "");
 const nodes = new Map();
+function node() {
+  return {
+    value: "", defaultValue: "", type: "text", children: [], dataset: {},
+    get valueAsNumber() { return Number(this.value); },
+    setAttribute() {}, append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+  };
+}
 function get(id) {
-  if (!nodes.has(id)) nodes.set(id, {
-    value: "", type: "text", children: [], get valueAsNumber() { return Number(this.value); },
-  });
+  if (!nodes.has(id)) nodes.set(id, node());
   return nodes.get(id);
 }
 const app = Function("document", "markdown", "createKnowledgeLoom", "createPipelineDeck", "matchMedia",
-  source + "\nreturn {formatOnnxSize, selectOnnxModel, readOnnxFields, apiPost, state};")(
-    {getElementById: get}, {}, () => ({}), () => ({}), () => ({}));
+  source + `
+    showToast = () => {};
+    refreshOnnxStatus = async () => {};
+    return {formatOnnxSize, selectOnnxModel, readOnnxFields, apiPost, state, renderOnnxConfig,
+      updateOnnxControls, reindexOnnx, choose(value) { pendingPassages = value; }};
+  `)(
+    {getElementById: get, createElement: node}, {}, () => ({}), () => ({}), () => ({}));
 for (const suffix of ["max-seq-input", "batch-size-input", "output-index-input", "pad-token-input"])
   get("onnx-" + suffix).type = "number";
 get("onnx-batch-size-input").value = "8";
@@ -92,4 +106,42 @@ globalThis.fetch = async (url, options) => {
   return Response.json({});
 };
 await app.apiPost("/api/v2/onnx/config", payload);
+
+const render = passages => app.renderOnnxConfig({...payload, configured: true, status: {passages}});
+const option = get("onnx-passages-input");
+const label = get("onnx-passages-status");
+render({state: "indexed", windows: 1082});
+assert.equal(option.checked, true);
+assert.match(label.textContent, /1,082개/);
+render({state: "stale"});
+assert.equal(option.checked, true);
+assert.equal(label.textContent, "갱신 필요");
+render({state: "off"});
+assert.equal(option.checked, false);
+assert.equal(label.textContent, "꺼짐");
+app.choose(true);
+render({state: "off"});
+assert.equal(option.checked, true); // Saving the model must not discard the pending index choice.
+assert.equal("passages" in app.readOnnxFields(), false);
+app.updateOnnxControls();
+assert.equal(get("onnx-reindex-btn").disabled, false);
+get("onnx-batch-size-input").value = "7";
+app.updateOnnxControls();
+assert.equal(get("onnx-reindex-btn").disabled, true);
+get("onnx-batch-size-input").value = "8";
+const sent = [];
+globalThis.fetch = async (url, options) => {
+  assert.equal(url, "/api/v2/onnx/reindex");
+  sent.push(JSON.parse(options.body));
+  return Response.json({status: "ready", vectors: 2, passages: {windows: 7}});
+};
+await app.reindexOnnx();
+assert.match(get("onnx-action-status").textContent, /추가 구간 7개/);
+await app.reindexOnnx();
+app.choose(false);
+await app.reindexOnnx();
+assert.deepEqual(sent, [
+  {expectedRoot: "/vault", passages: true}, {expectedRoot: "/vault"},
+  {expectedRoot: "/vault", passages: false},
+]);
 """

@@ -478,6 +478,16 @@
             </div>
           </details>
         </section>
+        <section class="onnx-passages">
+          <div class="onnx-passages-row">
+            <label for="onnx-passages-input">
+              <input type="checkbox" id="onnx-passages-input" aria-describedby="onnx-passages-help onnx-passages-status">
+              긴 문서 뒷부분도 검색
+            </label>
+            <span id="onnx-passages-status" role="status"></span>
+          </div>
+          <p id="onnx-passages-help">모델의 입력 한도를 넘는 부분을 나눠 색인합니다. 시간과 저장 공간이 더 필요합니다. 변경하려면 ‘벡터 재임베딩’을 누르세요.</p>
+        </section>
       </fieldset>
       <p id="onnx-action-status" role="status"></p>
       <footer class="onnx-dialog-footer">

@@ -719,6 +719,7 @@ function appendUsageBar(container, usage) {
   );
   if (usage.onnxUsed === false) add("ONNX 후보 미사용");
   else if (usage.onnxUsed === true || lanes.onnx > 0 || semantic) add("ONNX 후보 사용", "usage-lane-onnx");
+  if (usage.passageHits > 0) add(`긴 문서 구간 후보 ${usage.passageHits}건`);
   const mode = { vector_backbone: "벡터 중심", lexical_blend: "혼합 검색", lexical_only: "키워드 검색" };
   if (mode[usage.fusionMode]) add(mode[usage.fusionMode]);
   if (Number.isInteger(usage.readCalls)) add(`본문 읽기 ${usage.readCalls}회`);
@@ -2602,6 +2603,7 @@ function renderDiagnostics() {
     ["준비 상태", onnx?.available ? "사용 가능" : statusLabel(onnx?.state) || (onnx ? "사용 불가" : null)],
     ["설정한 모델", onnxModelName(onnx) || (onnx?.modelConfigured === false ? "미설정" : null)],
     ["저장 벡터", (onnx?.vectorsRows ?? onnx?.vectors)?.toLocaleString("ko-KR")],
+    ...(onnx?.passages ? [["긴 문서 검색", passageStatusLabel(onnx.passages)]] : []),
     ["패키지 준비", yesNo(onnx?.packages?.allReady)], ["모델 파일 확인", yesNo(onnx?.modelPresent)],
     ...(reason ? [["상세", reason]] : [])
   ]);
@@ -2878,6 +2880,18 @@ const onnxFieldIds = {
 let onnxConfig = null;
 let onnxBusy = false;
 let savedOnnxFields = "";
+// An explicit choice applies to the next rebuild, independently of model settings.
+let pendingPassages;
+
+function passageStatusLabel(passages) {
+  if (passages?.state === "off") return "꺼짐";
+  if (passages?.state === "stale") return "갱신 필요";
+  if (passages?.state === "indexed") {
+    return Number.isInteger(passages.windows)
+      ? `사용 중 · 추가 구간 ${passages.windows.toLocaleString("ko-KR")}개` : "사용 중";
+  }
+  return "상태 미확인";
+}
 
 function writeOnnxFields(values) {
   for (const [key, value] of Object.entries(values)) {
@@ -2915,6 +2929,10 @@ function updateOnnxControls() {
 function renderOnnxConfig(config) {
   onnxConfig = config;
   const status = config.status || {};
+  const passageState = status.passages?.state;
+  $("onnx-passages-input").checked = pendingPassages ?? ["indexed", "stale"].includes(passageState);
+  $("onnx-passages-status").textContent = passageStatusLabel(status.passages);
+  $("onnx-passages-status").dataset.state = passageState || "unknown";
   const name = status.model || config.modelPath?.split(/[\\/]/).pop();
   let label = "미설정";
   if (status.available) label = `준비 완료 · ${Number(status.vectors ?? 0).toLocaleString()} 벡터`;
@@ -2995,7 +3013,9 @@ async function openOnnxSettings() {
   $("onnx-settings-dialog").showModal();
   if (onnxBusy) return;
   onnxConfig = null;
+  pendingPassages = undefined;
   $("onnx-settings-form").reset();
+  $("onnx-passages-status").textContent = "";
   $("onnx-advanced-details").open = false;
   $("onnx-model-list").replaceChildren();
   $("onnx-status-summary").textContent = "설정을 불러오는 중…";
@@ -3046,6 +3066,7 @@ async function pickOnnxFolder() {
 async function saveOnnxConfig(clear) {
   const res = await apiPost("/api/v2/onnx/config", clear ? { clear: true } : readOnnxFields());
   if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+  if (clear) pendingPassages = undefined;
   renderOnnxConfig(res.body);
   const message = clear ? "ONNX 모델 설정을 해제했습니다." : "ONNX 모델 설정을 저장했습니다.";
   $("onnx-action-status").textContent = message;
@@ -3067,11 +3088,14 @@ async function reindexOnnx() {
   button.textContent = "벡터 생성 중…";
   $("onnx-action-status").textContent = "저장된 모델로 벡터를 생성하고 있습니다.";
   try {
-    const res = await apiPost("/api/v2/onnx/reindex", {});
+    const res = await apiPost("/api/v2/onnx/reindex", pendingPassages == null ? {} : { passages: pendingPassages });
     const result = res.body;
     const ready = res.ok && result.status === "ready";
+    if (ready) pendingPassages = undefined;
     const count = Number.isInteger(result.vectors) ? ` ${result.vectors.toLocaleString()}개` : "";
-    const message = ready ? `벡터${count} 생성 완료` :
+    const windows = result.passages?.windows;
+    const coverage = Number.isInteger(windows) ? ` · 추가 구간 ${windows.toLocaleString("ko-KR")}개` : "";
+    const message = ready ? `벡터${count} 생성 완료${coverage}` :
       result.error || result.reason || (result.status === "skipped" ? "벡터 생성을 건너뛰었습니다." : `벡터 생성 실패 (HTTP ${res.status})`);
     $("onnx-action-status").textContent = message;
     showToast(message, ready || result.status === "skipped" ? "info" : "error");
@@ -3274,6 +3298,9 @@ $("onnx-fields").addEventListener("input", () => {
   updateOnnxControls();
   $("onnx-action-status").textContent = onnxConfig?.configured && $("onnx-reindex-btn").disabled ?
     "재임베딩하려면 변경한 설정을 먼저 저장하세요." : "";
+});
+$("onnx-passages-input").addEventListener("change", event => {
+  pendingPassages = event.target.checked;
 });
 $("onnx-settings-form").addEventListener("submit", event => {
   event.preventDefault();

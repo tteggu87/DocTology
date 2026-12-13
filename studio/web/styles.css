@@ -751,7 +751,7 @@ body {
 #onnx-fields section + section { border-top: 1px solid var(--rule); margin-top: 16px; }
 #onnx-fields h3 { color: var(--ink); margin: 14px 0 6px; }
 #onnx-fields label { margin: 8px 0 3px; color: var(--slate); font-size: var(--meta); }
-#onnx-fields :is(input,select) {
+#onnx-fields :is(input:not([type="checkbox"]),select) {
   width: 100%; min-width: 0; min-height: 36px; padding: 5px 8px; font: inherit;
   border: 1px solid var(--wire); border-radius: 4px; background: var(--white); color: var(--ink);
 }
@@ -773,6 +773,12 @@ body {
 .onnx-advanced-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 12px; }
 .onnx-prefix-field { grid-column-start: 1; }
 .onnx-advanced-grid :is(input,select) { display: block; margin-top: 3px; }
+.onnx-passages { padding: 12px 0; }
+.onnx-passages-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; }
+#onnx-fields .onnx-passages label { display: flex; align-items: center; gap: 7px; margin: 0; cursor: pointer; font-weight: 600; }
+#onnx-passages-input { margin: 0; accent-color: var(--ink); }
+#onnx-passages-status { color: var(--slate); font-size: var(--meta); font-variant-numeric: tabular-nums; }
+#onnx-passages-status[data-state="stale"] { color: var(--rust); }
 .onnx-dialog-footer { border-top: 1px solid var(--wire); padding-top: 12px; }
 #onnx-clear-btn { margin-right: auto; color: #862941; background: transparent; border-color: transparent; }
 #onnx-clear-btn:hover { background: #fbeef0; }

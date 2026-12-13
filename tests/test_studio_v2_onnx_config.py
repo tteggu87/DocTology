@@ -190,6 +190,9 @@ class StudioOnnxTests(unittest.TestCase):
             rebuild.assert_not_called()
             self.assertEqual(self.request("onnx/reindex", body), (200, result))
             rebuild.assert_called_once_with(self.root)
+            self.assertEqual(self.request("onnx/reindex", {**body, "passages": "false"})[0], 400)
+            self.assertEqual(self.request("onnx/reindex", {**body, "passages": True})[0], 200)
+            rebuild.assert_called_with(self.root, passages=True)
 
     def test_http_project_mode_blocks_all_onnx_posts(self):
         self.server(mode="project")

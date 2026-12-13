@@ -1381,6 +1381,10 @@ def _make_handler(app: StudioServerApp):
                     if body.get("expectedRoot") is None:
                         return self._send_json({"error": "expectedRoot is required"}, code=400)
                     if route.endswith("/reindex"):
+                        if "passages" in body:
+                            if type(body["passages"]) is not bool:
+                                raise ValueError("passages must be a boolean")
+                            return self._send_json(rebuild_onnx_vectors(app.workspace_root, passages=body["passages"]))
                         return self._send_json(rebuild_onnx_vectors(app.workspace_root))
                     if body.get("clear") is True:
                         return self._send_json(clear_onnx_config(app.workspace_root))
