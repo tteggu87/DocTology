@@ -27,9 +27,9 @@ updated: 2026-12-13
 
 - 2026-12-11: Completed Studio v2 workbench evolution across `studio/` and `dashboard/`: kinetic wireframe intro & gallery-light redesign, persistent Knowledge Map & 880px reader modal, LLM API settings (`state/studio_llm_config.json`) with model discovery and `reasoning_effort`, Living Knowledge Loom, bulk multi-file/folder intake & local folder snapshot import, multi-format document extraction (`.pdf`/`.pptx`/`.docx`/`.doc`/`.rtf`/`.csv`/`.html`) with `raw/` original preservation, inline `#page=N` PDF viewer & citation excerpt highlighting, n8n-style Fan-Out/Fan-In parallel ingest Command Deck + synchronized Kanban, wide live-streaming Markdown chat with collapsible panels & answer/code copy, and 4-stage SSE Health Check pipeline (`103/103` Studio v2 tests, `163/163` dashboard tests, `manage_skills.py check` OK).
 
-- 2026-12-11: Recorded [Studio v2 WikiIngestGraph v2 업그레이드 설계안](../analyses/2026-12-11-studio-v2-ingest-graph-v2-design.md) and began Phase 1 implementation (safe merge with `base_target_hashes` optimistic locking and deterministic `wiki/_meta/` index/log/receipt sync).
+- 2026-12-11: Recorded [Studio v2 WikiIngestGraph v2 업그레이드 설계안](../../studio/graphs/ingest_graph.py) and began Phase 1 implementation (safe merge with `base_target_hashes` optimistic locking and deterministic `wiki/_meta/` index/log/receipt sync).
 
-- 2026-12-11: Added [LangGraph 오케스트레이션과 Wiki Query 아키텍처](../concepts/langgraph-and-wiki-query.md) to `wiki/concepts/` and indexed it in `wiki/_meta/index.md`. Documented the 3-layer separation between the shared Wiki Query core (`UnifiedRetrieval` + `rank_sleek_v3`), Studio v2's native LangGraph workflows (`WikiChatGraph`, `WikiIngestGraph`, `WikiLintGraph`), and the agent-facing `llm-wiki-query` skill, along with truth-contract citations and current single-turn boundaries.
+- 2026-12-11: Added [LangGraph 오케스트레이션과 Wiki Query 아키텍처](../../docs/repo-map/MODULES.md) to `wiki/concepts/` and indexed it in `wiki/_meta/index.md`. Documented the 3-layer separation between the shared Wiki Query core (`UnifiedRetrieval` + `rank_sleek_v3`), Studio v2's native LangGraph workflows (`WikiChatGraph`, `WikiIngestGraph`, `WikiLintGraph`), and the agent-facing `llm-wiki-query` skill, along with truth-contract citations and current single-turn boundaries.
 
 - 2026-12-04: Reviewed large-source coverage, resumability, Studio limits and vector search cost. The [readiness review](../../docs/reviews/2026-12-04-large-markdown-corpus.md) records synthetic CLI measurements and the proposed pilot.
 
@@ -39,7 +39,7 @@ updated: 2026-12-13
 
 - 2026-12-04: Added optional saved ONNX settings and automatic wiki search to generated vaults. Reduced the bootstrap to its active wiki-only profile and split detailed Repo Docs instructions into references. See the [implementation and verification](../../docs/evidence/2026-12-04-skills-onnx-hardening.md).
 
-- 2026-11-28: Saved [DRAM hybrid bonding research](../sources/2026-11-28-dram-hybrid-bonding.md) as a non-canonical external source note at the user's request. Prior chat references and uncertainty retained; no independent source re-verification or corpus certification. Reading route: AGENTS → docs portal → current state → wiki index/log → source note. No runtime, skill, or intelligence changes.
+- 2026-11-28: Saved DRAM hybrid bonding research as a non-canonical external source note at the user's request. Prior chat references and uncertainty retained; no independent source re-verification or corpus certification. Reading route: AGENTS → docs portal → current state → wiki index/log → source note. No runtime, skill, or intelligence changes.
 
 - 2026-09-26: Clarified nearby evidence links and claim scope in the three skills, the generated wiki AGENTS guidance, and the Repo Docs AGENTS template. Existing semantic review owns meaning checks; no runtime gate, schema, or mandatory page section was added.
 
