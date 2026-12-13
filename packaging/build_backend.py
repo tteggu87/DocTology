@@ -80,6 +80,18 @@ def stage_parser(root: Path, node: Path) -> None:
     shutil.copy2(license_file, root / "node/LICENSE")
 
 
+def parser_exclusions(directory: str, names: list[str]) -> set[str]:
+    """Keep parser code, omit kordoc's unused document-authoring examples.
+
+    Those filenames cannot be represented in the default WiX database code
+    page. User documents are never installation resources.
+    """
+    omitted = shutil.ignore_patterns("*.map", "*.d.ts", ".package-lock.json")(directory, names)
+    if Path(directory).parts[-2:] == ("node_modules", "kordoc"):
+        omitted.add("templates")
+    return omitted
+
+
 def build(output: Path, node: Path) -> None:
     if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
         raise ValueError("Choose a new or empty output directory")
@@ -107,7 +119,7 @@ def build(output: Path, node: Path) -> None:
         runtime = bundle / "_internal"
         shutil.copytree(staging / "node", runtime / "node")
         shutil.copytree(staging / "node_modules", runtime / "studio/node_modules",
-                        ignore=shutil.ignore_patterns("*.map", "*.d.ts", ".package-lock.json"))
+                        ignore=parser_exclusions)
         verify(bundle)
         if output.exists():
             output.rmdir()

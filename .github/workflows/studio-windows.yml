@@ -30,7 +30,7 @@ jobs:
         run: python packaging/smoke_backend.py
       - name: Test the Rust host with its bundled backend
         working-directory: desktop
-        run: cargo test --locked -- --include-ignored
+        run: cargo test --release --features custom-protocol --locked -- --include-ignored
       - name: Build x64 NSIS and MSI installers
         working-directory: desktop
         run: npx --yes @tauri-apps/cli@2.13.1 build --config tauri.release.conf.json --bundles nsis,msi

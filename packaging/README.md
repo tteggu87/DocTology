@@ -11,7 +11,7 @@ py -3.12 -m venv packaging\build\venv
 
 The destination `desktop/backend` must be empty or absent. Set `--output` on both commands for a different staging directory. Use `--node` on the builder to select a standalone runtime. The build uses the target platform's Python and Node binaries. Do not copy a backend built on another OS into a Windows bundle.
 
-The smoke test uses a temporary Korean-path wiki, strips external model settings and removes Python and Node from the child process's PATH. It generates a disposable HWPX document and a small external model for testing, then checks indexing and shutdown. No user settings, vault or embedding models are distributed.
+The installer omits the optional kordoc document-authoring templates. The smoke test uses a temporary Korean-path wiki, strips external model settings and removes Python and Node from the child process's PATH. It generates a disposable HWPX document and a small external model for testing, then checks indexing and shutdown. No user settings, vault or embedding models are distributed.
 
 Run [Studio Windows installers](../.github/workflows/studio-windows.yml) manually for the [Tauri host](../desktop/README.md). The workflow builds NSIS and MSI packages, exercises the installed NSIS backend and saves both installers as workflow artifacts. Signing, publishing and automatic updates are outside this build.
 

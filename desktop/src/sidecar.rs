@@ -205,7 +205,6 @@ mod tests {
         );
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[ignore = "requires a Studio backend or the source checkout's Python environment"]
     fn live_workspace_roundtrip() {

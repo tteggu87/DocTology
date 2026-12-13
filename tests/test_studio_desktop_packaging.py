@@ -49,6 +49,11 @@ class StudioPackagingTests(unittest.TestCase):
                     pack.verify(self.bundle)
                 item.unlink()
 
+    def test_exclude_only_kordoc_authoring_templates(self):
+        names = ["dist", "templates", "LICENSE"]
+        self.assertEqual(pack.parser_exclusions("node_modules/kordoc", names), {"templates"})
+        self.assertFalse(pack.parser_exclusions("node_modules/other", names))
+
     def test_output_guard_rejects_any_existing_file(self):
         with self.assertRaisesRegex(ValueError, "empty output"):
             pack.build(self.bundle, Path("unused"))
