@@ -67,7 +67,7 @@ def _table_match(excerpt: str, cells: list[str]) -> bool:
                for line in map(str.strip, excerpt.splitlines()))
 
 
-def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int) -> dict:
+def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int, *, observations: list | None = None) -> dict:
     ranks, times, sizes = [], [], []
     pages = page_hits = tables = table_hits = negatives = false_hits = 0
     onnx = limited = errors = 0
@@ -114,6 +114,8 @@ def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int) -> dict:
                 else:
                     negatives += 1
                     false_hits += bool(state.verified_citations)
+    if observations is not None:
+        observations.extend(ranks)
     averages = [round(statistics.mean(column), 5) for column in zip(*ranks)]
     return {
         **dict(zip(("top1", "recallAtK", "mrr", "allEntityRecall"), averages)),
