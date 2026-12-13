@@ -674,78 +674,69 @@ function renderGraphPanel() {
   });
 }
 
+function onnxModelName(onnx) {
+  const file = (onnx?.model || onnx?.modelPath || "").split(/[\\/]/).pop();
+  const segments = (onnx?.modelPath || "").split(/[\\/]/);
+  return segments.some(part => /^dragonkue-koen-e5-tiny$/i.test(part))
+    ? "DragonKue KoEn E5 Tiny · " + file : file;
+}
+
 function renderRetrievalStatusBadge(status) {
   const badge = $("retrieval-badge");
-  if (!status) return;
-  const sqliteState = status.sqlite?.state || "missing";
-  const hasFts = Boolean(status.sqlite?.fts);
-  const onnxReady = Boolean(status.onnx?.available);
-  const onnxState = status.onnx?.state || "unconfigured";
-  const onnxVectors = Number(status.onnx?.vectorsRows ?? status.onnx?.vectors ?? 0);
-  const pkgReady = Boolean(status.onnx?.packages?.allReady);
-  const modelConfigured = Boolean(status.onnx?.modelConfigured);
-  const modelPresent = Boolean(status.onnx?.modelPresent);
-  const docs = status.inventoryDocs ?? 0;
-  badge.className = "badge";
-  if (onnxReady && hasFts) {
-    badge.textContent = `ONNX+FTS · ${onnxVectors.toLocaleString()}벡터`;
-    badge.classList.add("badge-success");
-  } else if (onnxReady) {
-    badge.textContent = `ONNX · ${onnxVectors.toLocaleString()}벡터`;
-    badge.classList.add("badge-success");
-  } else if (sqliteState === "current" && hasFts) {
-    badge.textContent = `FTS 준비됨 · ${docs}문서`;
-    badge.classList.add("badge-success");
-  } else if (sqliteState === "current") {
-    badge.textContent = `SQLite · ${docs}문서`;
-    badge.classList.add("badge-success");
-  } else {
-    badge.textContent = `스캔 모드 · ${docs}문서`;
-    badge.classList.add("badge-warn");
+  if (!status) {
+    badge.className = "badge badge-warn";
+    badge.textContent = "검색 상태 확인 실패";
+    badge.title = "검색 및 모델 상태 다시 확인";
+    return;
   }
-  if (modelConfigured && !onnxReady) badge.textContent += " · ONNX 설정됨";
-  badge.title = `ONNX: ${onnxState} (패키지=${pkgReady ? "OK" : "미설치"}, 설정=${modelConfigured ? "OK" : "미설정"}, 모델파일=${modelPresent ? "OK" : "없음"}, ${onnxVectors}벡터), SQLite: ${sqliteState}, FTS: ${hasFts ? "사용 가능" : "미생성"}, 문서 ${docs}개`;
+  const { onnx, sqlite, searchProfile } = status;
+  const model = onnxModelName(onnx);
+  const configured = onnx?.modelConfigured || model;
+  const lexical = sqlite?.fts ? "FTS 준비" : sqlite?.state === "current" ? "SQLite 준비" : "본문 스캔";
+  const ready = sqlite?.fts ? "ONNX+FTS 준비" : "ONNX 준비";
+  const summary = onnx?.available ? ready : configured ? "ONNX 점검 필요" : lexical;
+  const fallback = searchProfile?.source === "fallback";
+  const warning = fallback || (configured && !onnx?.available);
+  badge.className = warning ? "badge badge-warn" : "badge";
+  badge.textContent = [fallback ? "기본값 복귀" : searchProfile?.label, summary].filter(Boolean).join(" · ");
+  badge.title = [
+    "검색 및 모델 상태 보기", lexical, model,
+    onnx?.vectors != null && `벡터 ${onnx.vectors.toLocaleString("ko-KR")}개`,
+    status.inventoryDocs != null && `문서 ${status.inventoryDocs.toLocaleString("ko-KR")}개`,
+  ].filter(Boolean).join(" · ");
 }
 
 function appendUsageBar(container, usage) {
-  if (!usage || !usage.lanes) return;
-  const lanes = usage.lanes;
-  const onnx = Number(lanes.onnx || 0);
-  const fts = Number(lanes.fts || 0);
-  const scan = Number(lanes.scan || 0);
-  const pprBridge = Number(lanes.ppr_bridge || 0);
-  const wikilink = Number(lanes.wikilink || 0);
-  const reads = Number(usage.readCalls || 0);
-  const total = onnx + fts + scan + pprBridge + wikilink;
-  const bar = document.createElement("div");
-  bar.className = "usage-bar";
-
-  const addPill = (label, extraClass = "") => {
-    const span = document.createElement("span");
-    span.className = extraClass ? `usage-lane ${extraClass}` : "usage-lane";
-    span.textContent = label;
-    bar.appendChild(span);
-  };
-  if (total > 0) {
-    if (onnx > 0) addPill(`ONNX ${Math.round((onnx * 100) / total)}% (${onnx})`, "usage-lane-onnx");
-    if (fts > 0) addPill(`FTS ${Math.round((fts * 100) / total)}% (${fts})`);
-    if (scan > 0) addPill(`스캔 ${Math.round((scan * 100) / total)}% (${scan})`);
-    if (pprBridge > 0) addPill(`PPR 브릿지 ${Math.round((pprBridge * 100) / total)}% (${pprBridge})`, "usage-lane-bridge");
-    if (wikilink > 0) addPill(`위키링크 ${Math.round((wikilink * 100) / total)}% (${wikilink})`);
+  if (!usage) return;
+  const lanes = usage.lanes || {};
+  const bar = element("div", null, "usage-bar");
+  const add = (label, tone) => bar.append(element("span", label, tone));
+  if (usage.searchProfile) add(usage.searchProfileLabel || usage.searchProfile);
+  // A merged result may have a lexical primary source and an ONNX contribution.
+  // Older records with no positive evidence cannot tell us ONNX was unused.
+  const semantic = Object.values(usage.candidateSources || {}).some(
+    sources => Array.isArray(sources) && sources.includes("onnx_semantic")
+  );
+  if (usage.onnxUsed === false) add("ONNX 후보 미사용");
+  else if (usage.onnxUsed === true || lanes.onnx > 0 || semantic) add("ONNX 후보 사용", "usage-lane-onnx");
+  const mode = { vector_backbone: "벡터 중심", lexical_blend: "혼합 검색", lexical_only: "키워드 검색" };
+  if (mode[usage.fusionMode]) add(mode[usage.fusionMode]);
+  if (Number.isInteger(usage.readCalls)) add(`본문 읽기 ${usage.readCalls}회`);
+  const counts = [
+    ["onnx", "ONNX"], ["fts", "SQLite·FTS"], ["scan", "스캔"],
+    ["ppr_bridge", "그래프(PPR)"], ["wikilink", "위키링크"]
+  ].filter(([key]) => Number.isInteger(lanes[key]) && lanes[key] > 0);
+  const total = counts.reduce((sum, [key]) => sum + lanes[key], 0);
+  if (total) {
+    const details = element("details");
+    const shares = counts.map(([key, name]) => `${name} ${lanes[key]}건 (${Math.round(lanes[key] * 100 / total)}%)`);
+    details.append(element("summary", `후보 경로 ${total}건`), element("p", shares.join(" · ")),
+      element("p", "후보마다 대표 경로 하나를 집계합니다. 이 비율은 인용 여부나 답변 정확도를 나타내지 않습니다."));
+    bar.append(details);
   }
-  if (usage.fusionMode === "vector_backbone") {
-    addPill("벡터 백본", "usage-lane-onnx");
-  } else if (usage.fusionMode === "lexical_blend") {
-    addPill("하이브리드");
-  }
-  const missingEntities = Array.isArray(usage.missingEntities) ? usage.missingEntities.filter(Boolean) : [];
-  if (missingEntities.length > 0) {
-    addPill(`미발견: ${missingEntities.join(", ")}`, "usage-lane-missing");
-  }
-  const readNote = document.createElement("span");
-  readNote.textContent = `본문 읽기 ${reads}회`;
-  bar.appendChild(readNote);
-  container.appendChild(bar);
+  const missing = Array.isArray(usage.missingEntities) ? usage.missingEntities.filter(Boolean) : [];
+  if (missing.length) add(`미발견 · ${missing.join(", ")}`, "usage-lane-missing");
+  if (bar.children.length) container.append(bar);
 }
 
 function citationRow(receipts) {
@@ -2558,9 +2549,15 @@ function renderDiagnostics() {
   const host = $("status-details");
   host.replaceChildren();
   const retrieval = state.retrievalStatus;
+  const profile = retrieval?.searchProfile;
   const onnx = retrieval?.onnx;
   const llm = state.health?.llm;
   const yesNo = value => value == null ? "확인되지 않음" : value ? "예" : "아니요";
+  const statusLabel = value => ({
+    current: "최신", ready: "준비 완료", stale: "갱신 필요", missing: "없음",
+    unavailable: "사용 불가", unconfigured: "미설정", error: "오류",
+    unchecked: "미확인", unsupported: "지원하지 않는 형식",
+  })[value] || value;
   function section(title, rows) {
     const list = element("dl");
     for (const [name, value] of rows) {
@@ -2568,15 +2565,51 @@ function renderDiagnostics() {
     }
     host.append(element("h3", title), list);
   }
-  section("SQLite", [
-    ["인덱스 상태", retrieval?.sqlite?.state], ["문서 수", retrieval?.inventoryDocs],
-    ["전문 검색 가능", yesNo(retrieval?.sqlite?.fts)],
-    ...(retrieval?.sqlite?.indexes || []).map(i => [i.name, `${i.state} · ${i.rows}행`])
+  if (profile) {
+    const source = { default: "기본값", validated: "검증 후 적용", fallback: "기본값으로 복귀" };
+    section("검색 설정", [
+      ["프로필", [profile.label || profile.id, source[profile.source]].filter(Boolean).join(" · ")],
+      ["후보 재정렬", yesNo(profile.rerank)],
+      ...(profile.reason ? [["사유", profile.reason]] : [])
+    ]);
+    const result = profile.validation;
+    if (profile.source === "validated" && Number.isInteger(result?.queries) && result.queries > 0) {
+      const pct = new Intl.NumberFormat("ko-KR", { style: "percent", maximumFractionDigits: 2 });
+      const recall = Number.isInteger(result.limit) && result.limit > 0 ? `상위 ${result.limit}개 재현율` : "문서 재현율";
+      const rows = [
+        [recall, result.baselineRecall, result.recall],
+        ["첫 결과 적중률", result.baselineTop1, result.top1],
+      ].filter(([, before, after]) => [before, after].every(n => Number.isFinite(n) && n >= 0 && n <= 1))
+        .map(([name, before, after]) => [name, `${pct.format(before)} → ${pct.format(after)}`]);
+      if (rows.length) {
+        const { falseVerifications, negativeChecks } = result;
+        if (Number.isInteger(falseVerifications) && falseVerifications >= 0 &&
+            Number.isInteger(negativeChecks) && negativeChecks > 0 && falseVerifications <= negativeChecks) {
+          rows.push(["오인용 통과", `검사 ${negativeChecks}건 중 ${falseVerifications}건`]);
+        }
+        section(`검증 질문 ${result.queries}개 · 이전 → 적용`, rows);
+      }
+    } else if (profile.source === "fallback") {
+      host.append(element("p", "재평가 도구 · scripts/tune_studio_search.py", "status-note"));
+    }
+  }
+  const reason = {
+    onnx_not_configured: "위키 모드의 ONNX 설정에서 모델을 선택할 수 있습니다.",
+    onnx_vector_identity_mismatch: "모델 설정과 저장 벡터가 다릅니다. 벡터를 다시 생성하세요.",
+    skill_binding_missing: "검색 모듈을 찾을 수 없습니다.",
+  }[onnx?.reason] || onnx?.reason;
+  section("ONNX 의미 검색", [
+    ["준비 상태", onnx?.available ? "사용 가능" : statusLabel(onnx?.state) || (onnx ? "사용 불가" : null)],
+    ["설정한 모델", onnxModelName(onnx) || (onnx?.modelConfigured === false ? "미설정" : null)],
+    ["저장 벡터", (onnx?.vectorsRows ?? onnx?.vectors)?.toLocaleString("ko-KR")],
+    ["패키지 준비", yesNo(onnx?.packages?.allReady)], ["모델 파일 확인", yesNo(onnx?.modelPresent)],
+    ...(reason ? [["상세", reason]] : [])
   ]);
-  section("ONNX 및 벡터", [
-    ["검색 상태", onnx?.state], ["패키지 준비", yesNo(onnx?.packages?.allReady)],
-    ["모델 파일 확인", yesNo(onnx?.modelPresent)], ["저장 벡터", onnx?.vectorsRows ?? onnx?.vectors],
-    ...(onnx?.reason ? [["상세", onnx.reason]] : [])
+  host.append(element("p", "모든 프로필에서 준비된 ONNX 벡터를 활용할 수 있습니다. 실제 후보 사용 여부는 각 답변 아래에 표시됩니다.", "status-note"));
+  section("SQLite", [
+    ["인덱스 상태", statusLabel(retrieval?.sqlite?.state)], ["문서 수", retrieval?.inventoryDocs],
+    ["전문 검색 가능", yesNo(retrieval?.sqlite?.fts)],
+    ...(retrieval?.sqlite?.indexes || []).map(i => [i.name, `${statusLabel(i.state)} · ${i.rows}행`])
   ]);
   section("언어 모델", [
     ["공급자", llm?.provider], ["기본 모델", llm?.defaultModel],
@@ -2592,8 +2625,7 @@ async function refreshDiagnostics() {
     const [health, retrieval] = await Promise.allSettled([apiGet("/api/v2/health"), apiGet("/api/v2/retrieval/status")]);
     state.health = health.value;
     state.retrievalStatus = retrieval.value;
-    if (retrieval.value) renderRetrievalStatusBadge(retrieval.value);
-    else $("retrieval-badge").textContent = "검색 상태 확인 실패";
+    renderRetrievalStatusBadge(retrieval.value);
     renderDiagnostics();
     for (const result of [health, retrieval]) {
       if (result.status === "rejected") $("status-details").append(element("p", result.reason.message, "warning-chip"));

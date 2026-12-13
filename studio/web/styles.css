@@ -252,6 +252,11 @@ body {
 .citation-chip:hover { background: var(--gallery); }
 .bridge-tag { margin-left: 5px; color: var(--muted); }
 .usage-bar { border-top: 1px solid var(--rule); padding-top: 8px; color: var(--muted); }
+.usage-bar details[open] { flex-basis: 100%; }
+.usage-bar summary { cursor: pointer; color: var(--slate); }
+.usage-bar details p { margin: 4px 0 0; }
+.usage-lane-onnx { color: var(--pine); font-weight: 600; }
+.usage-lane-missing { color: var(--rust); }
 .warning-chip, .conflict-item, .error-list { margin-top: 8px; border-left: 2px solid var(--rust); padding: 4px 9px; color: var(--rust); font-size: var(--meta); }
 .doc-meta, .meta-label, .mono-badge { color: var(--muted); }
 .segmented, .filter-pills { display: inline-flex; gap: 2px; background: var(--gallery); padding: 2px; border: 1px solid var(--rule); border-radius: 5px; }
@@ -635,7 +640,8 @@ body {
 .msg-role { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .workbench .answer-copy, .jump-controls .btn-sm { font-size: var(--meta); }
 .jump-controls { display: flex; justify-content: flex-end; gap: 6px; margin: 0 clamp(14px, 2.3vw, 40px) 5px; }
-.topbar #retrieval-badge { border-bottom: 1px dotted var(--muted); padding: 3px 0; }
+.topbar #retrieval-badge { border-bottom: 1px dotted currentColor; padding: 3px 0; max-width: 18em; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.topbar #retrieval-badge.badge-warn { color: var(--rust); }
 .topbar #retrieval-badge:hover { color: var(--ink); border-bottom-style: solid; }
 #doc-relations:not(:empty) { margin-top: 12px; border-left: 2px solid var(--wire); padding-left: 9px; }
 .relation-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px; margin-top: 5px; font-size: var(--meta); }
@@ -670,6 +676,12 @@ body {
 .studio-dialog button:hover { background: var(--rule); }
 .studio-dialog :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .studio-dialog label { display: block; margin: 14px 0 6px; }
+#status-dialog[open] { display: flex; flex-direction: column; gap: 14px; }
+#status-dialog footer { margin: 0; flex-wrap: wrap; }
+#status-details { overflow: auto; overscroll-behavior: contain; padding-inline-end: 6px; }
+#status-details h3:first-child { margin-top: 0; }
+#status-details dd { padding-inline-start: 6px; }
+#status-details .status-note { margin: 6px 0 0; color: var(--muted); font-size: var(--meta); overflow-wrap: anywhere; }
 #import-folder-dialog header { align-items: baseline; padding-bottom: 12px; border-bottom: 1px solid var(--wire); }
 #import-folder-close { font-size: var(--heading); line-height: 1; background: transparent; border-color: transparent; }
 #import-folder-note, #import-folder-status { color: var(--muted); }

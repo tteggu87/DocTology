@@ -388,7 +388,7 @@
   </dialog>
   <dialog id="status-dialog" class="studio-dialog" aria-labelledby="status-title">
     <header><h2 id="status-title">검색 및 모델 상태</h2><form method="dialog"><button aria-label="상태 창 닫기">닫기</button></form></header>
-    <div id="status-details"></div>
+    <div id="status-details" role="region" aria-labelledby="status-title" tabindex="0"></div>
     <footer><button id="status-llm-settings-btn" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button><button id="refresh-status-btn" type="button">상태 다시 확인</button></footer>
   </dialog>
   <dialog id="llm-settings-dialog" class="studio-dialog llm-settings" aria-labelledby="llm-settings-title">
