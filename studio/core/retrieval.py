@@ -22,6 +22,7 @@ import unicodedata
 from studio.core.query_terms import expanded_terms, identifier_span
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
+from studio.core.technical_terms import concepts, concept_score
 from studio.core.vector_search import semantic_candidates
 
 
@@ -154,7 +155,8 @@ def _snippet(text: str, terms: list[str], limit: int = 280) -> str:
     return f"{prefix}{clean[start:end]}{suffix}"
 
 
-def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: bool = False) -> int:
+def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: bool = False,
+                    technical: bool = False) -> int:
     """Choose a character window in the current text, never in a normalized copy."""
     if len(text) <= limit:
         return 0
@@ -168,6 +170,7 @@ def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: boo
                 return max(0, min(span[0] - limit // 3, len(text) - limit))
     # Semantic candidates can carry a heading path instead of a literal query hit.
     anchor = _normalize(hint.rsplit(" > ", 1)[-1].strip()[:240])
+    aliases = concepts(query) if technical else ()
     best_offset, best_score = 0, (0, False, 0, 0)
     for start in range(0, len(text), max(1, limit // 2)):
         window = _normalize(text[start : start + limit])
@@ -176,7 +179,8 @@ def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: boo
         # Prefer a window that also shows the lines following the hit.
         last_hit = max((window.find(term) for term in matched), default=0)
         trailing = min(1000, limit - last_hit) if matched else 0
-        score = (len(matched), has_anchor, sum(map(len, matched)), trailing)
+        translations = sum(any(w in window for w in group.split()) for group in aliases)
+        score = (len(matched) + translations, has_anchor, sum(map(len, matched)), trailing)
         if score > best_score:
             best_offset, best_score = start, score
         if start + limit >= len(text):
@@ -616,20 +620,32 @@ class UnifiedRetrieval:
         profile = self.search_profile()
         policy = PROFILES[profile["id"]]
         trace = {"searchProfile": profile["id"], "searchProfileLabel": profile["label"]}
+        groups = concepts(query) if profile["id"] == "ko_technical" else ()
+        if groups:
+            # Preserve explicit Latin flags/codes, including Korean postpositions.
+            terms = list(dict.fromkeys([*re.findall(r"[a-z][a-z0-9_+-]+", _normalize(query)),
+                                        *(term for term in terms if len(term) > 1)]))[:16]
         local = LocalScores(terms) if terms and profile["id"] != "baseline" else None
         lookup = expanded_terms(terms) if local else terms
+        if groups:
+            lookup = list(dict.fromkeys([*lookup, *(word for group in groups for word in group.split())]))
         inv = self._request_inventory(inventory)
         if scope != "all":
             inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
             return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
 
-        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, limit)
+        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, max(limit, 24) if groups else limit)
         semantic_hits, sem_warnings = self._probe_semantic_candidates(query, inv, limit)
         warnings.extend(sem_warnings)
 
-        # Deterministic scan order: semantic + SQLite hits first, then remaining inventory within budget.
-        priority = list(semantic_hits.keys()) + [rel for rel in sqlite_hits if rel not in semantic_hits]
+        # File names are already in the inventory. An explicitly named file
+        # must still be discoverable when no index exists and the scan is capped.
+        named = []
+        if len(inv) > max_scan_files and ".md" in query.casefold():
+            mentions = {m.casefold() for m in re.findall(r"[\w.-]+\.md\b", query, re.I)}
+            named = [rel for rel, path in inv.items() if path.name.casefold() in mentions]
+        priority = list(dict.fromkeys([*named, *semantic_hits, *sqlite_hits]))
         priority_set = set(priority)
         ordered_paths = priority + [rel for rel in inv if rel not in priority_set]
         scan_limited = limited = len(ordered_paths) > max_scan_files
@@ -678,6 +694,8 @@ class UnifiedRetrieval:
                 score = 1.0 if rel in {"wiki/_meta/index.md", "README.md", "AGENTS.md"} else 0.5
             elif local:
                 score = local.observe(rel, norm_title, norm_path, norm_headings, norm_body)
+                if groups:
+                    score += concept_score(groups, norm_title, norm_headings, norm_body)
                 if rel in sqlite_hits and score > 0:
                     score += 5.0
                 for term in sorted(local.codes):
@@ -757,7 +775,7 @@ class UnifiedRetrieval:
             doc_snippets=doc_snippets,
             limit=limit,
             rerank=self.rerank,
-            mean_idf_threshold=0 if exact_code else policy.idf_threshold,
+            mean_idf_threshold=0 if exact_code or groups else policy.idf_threshold,
             lexical_weight=.75 if exact_code else policy.lexical_weight,
             ppr_min_confidence=policy.bridge_ratio,
             scr_floor_ratio=policy.anchor_floor,
@@ -864,8 +882,9 @@ class UnifiedRetrieval:
         safe_offset = max(0, int(offset))
         safe_limit = max(1, min(int(limit), 50000))
         if not safe_offset and (focus_query or focus_hint):
+            profile = self.search_profile()["id"]
             safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint,
-                                          korean=self.search_profile()["id"] != "baseline")
+                                          korean=profile != "baseline", technical=profile == "ko_technical")
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
         links = []
