@@ -21,6 +21,27 @@ def resolve_mode(root: Path, requested: str) -> str:
     return "wiki" if (root.resolve() / "wiki").is_dir() else "project"
 
 
+def _wait_for_host() -> None:
+    """Watch the parent pipe without holding the Windows CRT stdin lock."""
+    if os.name != "nt":
+        while os.read(sys.stdin.fileno(), 1024):
+            pass
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    read = ctypes.WinDLL("kernel32", use_last_error=True).ReadFile
+    read.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                     ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID)
+    read.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    data = ctypes.create_string_buffer(256)
+    size = wintypes.DWORD()
+    while read(handle, data, len(data), ctypes.byref(size), None) and size.value:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Launch DocTology Studio v2 local workbench.")
     parser.add_argument("--root", default=".", help="Workspace root directory (default: current directory)")
@@ -101,8 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.desktop:
         def monitor_parent():
             try:
-                while os.read(sys.stdin.fileno(), 1024):
-                    pass
+                _wait_for_host()
             finally:
                 server.shutdown()
         threading.Thread(target=monitor_parent, name="studio-desktop-parent", daemon=True).start()

@@ -4,6 +4,10 @@ from multiprocessing import freeze_support
 if __name__ == "__main__":
     freeze_support()
     import sys
+    import os
+    if os.environ.get("STUDIO_SMOKE_TRACE") == "1":
+        import faulthandler
+        faulthandler.dump_traceback_later(20, repeat=True)
     if sys.argv[1:] == ["--check-runtime"]:
         import onnx
         import onnxruntime

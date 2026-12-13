@@ -47,6 +47,7 @@ def smoke(bundle: Path) -> None:
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
                                          "LOCALAPPDATA", "APPDATA") if k in os.environ}
         env["PATH"] = str(work)
+        env["STUDIO_SMOKE_TRACE"] = "1"
         subprocess.run([bundle / (NAME + EXE), "--check-runtime"], cwd=work, env=env, timeout=60, check=True)
         process = subprocess.Popen([str(bundle / (NAME + EXE)), "--root", str(root), "--port", "0", "--desktop"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work, env=env)
