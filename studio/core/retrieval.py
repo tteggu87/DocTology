@@ -20,6 +20,7 @@ from typing import Any, Callable
 import unicodedata
 
 from studio.core.query_terms import expanded_terms, identifier_span
+from studio.core.precision import FieldScores
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
 from studio.core.technical_terms import concepts, concept_score
@@ -620,7 +621,19 @@ class UnifiedRetrieval:
         profile = self.search_profile()
         policy = PROFILES[profile["id"]]
         trace = {"searchProfile": profile["id"], "searchProfileLabel": profile["label"]}
-        groups = concepts(query) if profile["id"] == "ko_technical" else ()
+        inv = self._request_inventory(inventory)
+        if scope != "all":
+            inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
+        if not inv:
+            return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
+        # The length penalty is for competition among many partial matches.
+        # Small, fully scanned wikis retain the earlier technical scoring.
+        use_fields = profile["id"] == "ko_precision" and len(inv) > max_scan_files
+        if profile["id"] == "ko_precision" and not use_fields:
+            policy = PROFILES["ko_technical"]
+        groups = concepts(query) if profile["id"] in ("ko_technical", "ko_precision") else ()
+        precise = FieldScores(_normalize(query)) if groups and use_fields else None
+        trace["fieldScoring"] = precise is not None
         if groups:
             # Preserve explicit Latin flags/codes, including Korean postpositions.
             terms = list(dict.fromkeys([*re.findall(r"[a-z][a-z0-9_+-]+", _normalize(query)),
@@ -629,13 +642,10 @@ class UnifiedRetrieval:
         lookup = expanded_terms(terms) if local else terms
         if groups:
             lookup = list(dict.fromkeys([*lookup, *(word for group in groups for word in group.split())]))
-        inv = self._request_inventory(inventory)
-        if scope != "all":
-            inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
-        if not inv:
-            return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
-
-        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, max(limit, 24) if groups else limit)
+        if precise:
+            lookup = list(dict.fromkeys([*lookup, *(w for g in precise.groups for w in g.variants)]))[:80]
+        probe_limit = max(limit, 40) if precise else max(limit, 24) if groups else limit
+        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
         semantic_hits, sem_warnings = self._probe_semantic_candidates(query, inv, limit)
         warnings.extend(sem_warnings)
 
@@ -694,12 +704,16 @@ class UnifiedRetrieval:
                 score = 1.0 if rel in {"wiki/_meta/index.md", "README.md", "AGENTS.md"} else 0.5
             elif local:
                 score = local.observe(rel, norm_title, norm_path, norm_headings, norm_body)
-                if groups:
+                if precise:
+                    precise.observe(rel, norm_title, norm_headings, norm_body, groups)
+                elif groups:
                     score += concept_score(groups, norm_title, norm_headings, norm_body)
                 if rel in sqlite_hits and score > 0:
                     score += 5.0
                 for term in sorted(local.codes):
                     if span := identifier_span(term, text):
+                        if precise:
+                            precise.code_paths.add(rel)
                         doc_snippets[rel] = text[max(0, span[0] - 80):span[1] + 120]
                         break
             else:
@@ -757,11 +771,19 @@ class UnifiedRetrieval:
                           "candidateChars": {c.path: doc_chars[c.path] for c in ranked_list[:limit]}},
             )
 
-        if local and policy.bm25:
+        if local and policy.bm25 and not precise:
             for path, relevance in local.bm25().items():
                 candidate = lexical_candidates[path]
                 score = candidate.score + 20 * relevance
                 lexical_candidates[path] = replace(candidate, score=score, lexical_score=score)
+        if precise:
+            for path, relevance in precise.scores():
+                # Keep exact product/document numbers above coincidental topical hits.
+                score = relevance + (400 if path in precise.code_paths else 0)
+                lexical_candidates[path] = RankedCandidate(
+                    path=path, title=doc_titles[path], score=score, lexical_score=score,
+                    source=sqlite_hits.get(path, "lexical_scan"), snippet=doc_snippets[path],
+                )
         exact_code = bool(local and local.code_hits)
         outcome = rank_sleek_v3(
             query=query,
@@ -884,7 +906,7 @@ class UnifiedRetrieval:
         if not safe_offset and (focus_query or focus_hint):
             profile = self.search_profile()["id"]
             safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint,
-                                          korean=profile != "baseline", technical=profile == "ko_technical")
+                                          korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision"))
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
         links = []

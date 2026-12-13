@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Field scoring](../../studio/core/precision.py) weights nearby concepts and titles for the optional large-wiki search policy before lexical and vector fusion.
+
 - [Technical concepts](../../studio/core/technical_terms.py) and [blocked vector scoring](../../studio/core/vector_search.py) contribute search candidates. [Evidence checks](../../studio/core/evidence_check.py) assess the live excerpts before generation. [Scale fixtures](../../scripts/studio_scale_corpus.py) build temporary evaluation workspaces.
 
 - [Search policies](../../studio/core/search_profiles.py) and [term matching](../../studio/core/query_terms.py) feed local ranking. [Evaluation vectors](../../studio/core/eval_vectors.py) share one ONNX provider and query results within a benchmark split. [Post-ingest refresh](../../studio/core/retrieval_refresh.py) delegates to the canonical retrieval implementation.
