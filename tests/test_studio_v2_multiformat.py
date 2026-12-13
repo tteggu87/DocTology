@@ -264,8 +264,8 @@ class TestMultiformat(unittest.TestCase):
             self.assertEqual((self.root / entry["originalPath"]).read_bytes(), content.encode())
             text = (self.root / entry["path"]).read_text()
             if name.endswith("csv"):
-                self.assertIn("truncated after 500 rows", text)
-                self.assertEqual(text.count("| 항목 |"), 499)
+                self.assertNotIn("truncated after 500 rows", text)
+                self.assertEqual(text.count("| 항목 |"), 505)
             else:
                 self.assertNotIn("hidden", text)
         content = "안" * 640_000

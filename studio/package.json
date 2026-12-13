@@ -1,0 +1,7 @@
+{
+  "name": "doctology-studio-parsers",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "dependencies": { "kordoc": "4.25.83" }
+}

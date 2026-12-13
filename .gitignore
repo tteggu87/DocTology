@@ -15,3 +15,6 @@ __pycache__/
 state/
 continue.json
 wikiconfig.json
+
+/studio/node_modules/
+/studio/.tessdata/
