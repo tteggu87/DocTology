@@ -9,6 +9,8 @@ import uuid
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
+from studio.core.citations import CitationIndex, answer_links
+from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
 from studio.core.retrieval import ReadReceipt, UnifiedRetrieval
 from studio.core.skills import SkillLoader
@@ -16,63 +18,6 @@ from studio.graphs.state import ChatState, GraphEvent
 
 _OVERVIEW_RE = re.compile(r"(전체|요약|개요|구조|목록|무슨\s*내용|overview|summary|structure)", re.IGNORECASE)
 _SOURCE_RE = re.compile(r"(원문|출처|근거|raw|source)", re.IGNORECASE)
-_MD_CITE_RE = re.compile(r"\[([^\]]+)\]\(([^)#\s]+)(?:#([^)]*))?\)")
-_FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---(?:\r?\n|\Z)", re.DOTALL)
-_HEADING_LINE_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
-_TOKEN_RE = re.compile(r"[0-9A-Za-z가-힣_]{2,}")
-
-
-def _normalize_heading_key(text: str) -> str:
-    return re.sub(r"[^0-9a-z가-힣]+", "-", text.strip().lower()).strip("-")
-
-
-def _select_citation_snippet(receipt_text: str, query: str, cited_heading: str = "") -> tuple[str, str]:
-    """Return (heading, excerpt_snippet) from a read document for UI jump & highlight."""
-    body = _FRONTMATTER_RE.sub("", receipt_text or "")
-    sections: list[tuple[str, list[str]]] = [("", [])]
-    current_heading = ""
-    for raw_line in body.splitlines():
-        m = _HEADING_LINE_RE.match(raw_line)
-        if m:
-            current_heading = m.group(2).strip()
-            sections.append((current_heading, []))
-            continue
-        cleaned = raw_line.strip()
-        if not cleaned or cleaned in ("---", "***") or re.fullmatch(r"[\|\-\s:]+", cleaned):
-            continue
-        sections[-1][1].append(cleaned)
-
-    target_key = _normalize_heading_key(cited_heading) if cited_heading else ""
-    if target_key:
-        for heading, lines in sections:
-            if heading and _normalize_heading_key(heading) == target_key:
-                snippet = lines[0][:240] if lines else heading[:240]
-                return heading, snippet
-
-    query_tokens = {t.lower() for t in _TOKEN_RE.findall(query or "")}
-    best_score = -1
-    best_heading = cited_heading.strip()
-    best_line = ""
-    first_heading = ""
-    first_line = ""
-
-    for heading, lines in sections:
-        heading_tokens = {t.lower() for t in _TOKEN_RE.findall(heading)} if heading else set()
-        for line in lines:
-            if not first_line:
-                first_heading = heading
-                first_line = line
-            if query_tokens:
-                line_tokens = {t.lower() for t in _TOKEN_RE.findall(line)}
-                score = len(query_tokens & line_tokens) * 3 + len(query_tokens & heading_tokens)
-                if score > best_score:
-                    best_score = score
-                    best_heading = cited_heading.strip() or heading
-                    best_line = line
-
-    if best_score > 0 and best_line:
-        return best_heading, best_line[:240]
-    return (cited_heading.strip() or first_heading), first_line[:240]
 
 
 class CancelledError(RuntimeError):
@@ -86,6 +31,29 @@ class _ChatLGState(TypedDict, total=False):
     read_docs: int
     draft_answer: str
     status: str
+
+
+_COMPARE_QUERY = re.compile(
+    r"비교|대조|차이|공통점|각각|장단점|대비|어떻게\s*다르|\b(?:compar\w*|versus|vs|differences?|contrast)\b",
+    re.IGNORECASE,
+)
+_PER_DOCUMENT_CHARS = 10_000
+
+
+def _read_allowance(remaining: int, other_sizes: list[int], *, focused: bool) -> int:
+    """Reserve shares for other candidates, redistributing short documents' surplus.
+
+    A focused lookup gives its first result two shares. Recalculate after every
+    read, so unreadable files and short or changed excerpts release their space.
+    """
+    weight = 2 if focused else 1
+    shares = weight + len(other_sizes)
+    for size in sorted(other_sizes):
+        if size * shares > remaining:
+            break
+        remaining -= size
+        shares -= 1
+    return min(_PER_DOCUMENT_CHARS, (remaining * weight + shares - 1) // shares)
 
 
 class WikiChatGraph:
@@ -147,7 +115,7 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "hybrid_retrieve"}))
-        state, retrieve_events = self.hybrid_retrieve(state)
+        state, retrieve_events = self.hybrid_retrieve(state, history=ctx["history"], hints=ctx["hints"])
         for ev in retrieve_events:
             self._emit(ev)
         self._emit(GraphEvent("node_end", {"node": "hybrid_retrieve"}))
@@ -158,7 +126,9 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "read_and_expand"}))
-        state, excerpts, read_events = self.read_and_expand(state, cancel_event=ctx["cancel_event"])
+        state, excerpts, read_events = self.read_and_expand(
+            state, cancel_event=ctx["cancel_event"], hints=ctx["hints"]
+        )
         ctx["excerpts"] = excerpts
         for ev in read_events:
             self._emit(ev)
@@ -170,7 +140,7 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "synthesize_answer"}))
-        for ev in self.synthesize_answer(state, ctx["excerpts"], cancel_event=ctx["cancel_event"],
+        for ev in self.synthesize_answer(state, ctx["excerpts"], history=ctx["history"], cancel_event=ctx["cancel_event"],
                                          reasoning_effort=ctx["reasoning_effort"]):
             self._emit(ev)
         self._emit(GraphEvent("node_end", {"node": "synthesize_answer"}))
@@ -205,12 +175,25 @@ class WikiChatGraph:
             state.intent = "lookup"
         return state
 
-    def hybrid_retrieve(self, state: ChatState) -> tuple[ChatState, list[GraphEvent]]:
+    def hybrid_retrieve(
+        self, state: ChatState, *, history: list[dict] | None = None, hints: dict[str, str] | None = None,
+    ) -> tuple[ChatState, list[GraphEvent]]:
         events: list[GraphEvent] = []
         inv = self.retrieval.inventory()
+        result = self.retrieval.search(state.query, limit=8, scope="all")
+        state.warnings.extend(result.warnings)
+        if result.metadata.get("scanLimited"):
+            state.warnings.append("본문 검색 범위가 제한되어 일부 문서의 내용을 확인하지 못했습니다.")
+        sources: dict[str, list[str]] = {}
+        for cand in result.candidates:
+            labels = sources.setdefault(cand.path, [])
+            for label in result.metadata.get("candidateSources", {}).get(cand.path, [cand.source]):
+                if label not in labels:
+                    labels.append(label)
+            if hints is not None and cand.snippet:
+                hints.setdefault(cand.path, cand.snippet)
         if state.intent == "overview":
             seeds = [p for p in ("wiki/_meta/index.md", "README.md", "README.ko.md", "AGENTS.md") if p in inv]
-            result = self.retrieval.search(state.query, limit=8, scope="all")
             merged: list[str] = list(seeds)
             for cand in result.candidates:
                 if cand.path not in merged:
@@ -219,10 +202,24 @@ class WikiChatGraph:
                 merged = list(inv.keys())[:8]
             state.candidate_paths = merged[:8]
         else:
-            result = self.retrieval.search(state.query, limit=8, scope="all")
-            state.candidate_paths = [cand.path for cand in result.candidates]
-            state.warnings.extend(result.warnings)
+            state.candidate_paths = list(sources)
+            # Follow-ups may name no entity. Reopen prior citations within this turn's
+            # ordinary read budget. A saved receipt is only a location hint.
+            if history and history[-1]["role"] == "assistant":
+                for previous in history[-1].get("receipts", [])[:3]:
+                    path = previous.get("path")
+                    if path not in inv or len(state.candidate_paths) >= state.budget.max_docs:
+                        continue
+                    if path not in state.candidate_paths:
+                        state.candidate_paths.append(path)
+                        if hints is not None:
+                            hints[path] = previous.get("excerpt") or previous.get("heading") or ""
 
+        state.retrieval_usage["candidateChars"] = result.metadata.get("candidateChars", {})
+        state.retrieval_usage["candidateSources"] = {
+            path: sources.get(path, ["overview" if state.intent == "overview" else "prior_citation"])
+            for path in state.candidate_paths
+        }
         lanes = state.retrieval_usage.setdefault(
             "lanes", {"onnx": 0, "fts": 0, "scan": 0, "ppr_bridge": 0, "wikilink": 0}
         )
@@ -266,10 +263,16 @@ class WikiChatGraph:
         state: ChatState,
         *,
         cancel_event: threading.Event | None = None,
+        hints: dict[str, str] | None = None,
     ) -> tuple[ChatState, dict[str, ReadReceipt], list[GraphEvent]]:
         events: list[GraphEvent] = []
         excerpts: dict[str, ReadReceipt] = {}
-        queue = list(state.candidate_paths)
+        queue = list(dict.fromkeys(state.candidate_paths))
+        primary = set(queue)
+        sizes = state.retrieval_usage.get("candidateChars", {})
+        sources = state.retrieval_usage.setdefault("candidateSources", {})
+        balanced = state.intent == "overview" or bool(_COMPARE_QUERY.search(state.query))
+        state.retrieval_usage["readPolicy"] = "balanced" if balanced else "focused"
         seen: set[str] = set()
 
         while queue:
@@ -289,14 +292,30 @@ class WikiChatGraph:
             seen.add(rel)
 
             remaining_chars = state.budget.max_chars - state.budget.used_chars
-            per_doc_limit = min(10000, remaining_chars)
+            slots = min(state.budget.max_docs - state.budget.used_docs,
+                        state.budget.max_calls - state.budget.used_calls)
+            # Wikilinks can spend leftover budget but may not dilute primary hits.
+            peers = [path for path in queue if rel not in primary or path in primary][:slots - 1]
+            per_doc_limit = _read_allowance(
+                remaining_chars, [sizes.get(path, _PER_DOCUMENT_CHARS) for path in peers],
+                focused=not balanced and not excerpts,
+            )
+            state.budget.used_calls += 1
             try:
-                receipt = self.retrieval.read_document(rel, offset=0, limit=per_doc_limit)
+                if rel.startswith("raw/") and rel.lower().endswith(".extracted.md"):
+                    issues = extraction_issues(self.retrieval.workspace_root, rel, allow_legacy_preview=True)
+                    if issues == ["LEGACY_PREVIEW"]:
+                        state.warnings.append(f"원본 대조 없이 이전 Markdown 추출본만 읽었습니다 ({rel}).")
+                    elif issues:
+                        state.warnings.append(f"추출본을 답변 근거에서 제외했습니다 ({rel}) · {', '.join(issues)}")
+                        continue
+                receipt = self.retrieval.read_document(
+                    rel, limit=per_doc_limit, focus_query=state.query, focus_hint=(hints or {}).get(rel, ""),
+                )
             except (OSError, ValueError) as exc:
                 state.warnings.append(f"문서 읽기 생략 ({rel}): {exc}")
                 continue
 
-            state.budget.used_calls += 1
             state.budget.used_docs += 1
             state.budget.used_chars += receipt.length
             state.retrieval_usage["readCalls"] = int(state.retrieval_usage.get("readCalls", 0)) + 1
@@ -310,6 +329,8 @@ class WikiChatGraph:
                         "path": rel,
                         "sha256": receipt.sha256,
                         "chars": receipt.length,
+                        "allowance": per_doc_limit,
+                        "sources": sources.get(rel, []),
                     },
                 )
             )
@@ -319,11 +340,15 @@ class WikiChatGraph:
             for linked in receipt.links[:3]:
                 if linked not in seen and linked not in queue and len(queue) < state.budget.max_docs:
                     queue.append(linked)
+                    sources[linked] = ["wikilink"]
                     lanes["wikilink"] = int(lanes.get("wikilink", 0)) + 1
 
+        state.retrieval_usage["readChars"] = {path: item.length for path, item in excerpts.items()}
         return state, excerpts, events
 
-    def _build_messages(self, state: ChatState, excerpts: dict[str, ReadReceipt]) -> list[LLMMessage]:
+    def _build_messages(
+        self, state: ChatState, excerpts: dict[str, ReadReceipt], history: list[dict] | None = None,
+    ) -> list[LLMMessage]:
         skill_hint = ""
         if self.skills is not None and "llm-wiki-loop" in self.skills.list_skills():
             try:
@@ -332,29 +357,42 @@ class WikiChatGraph:
             except (OSError, ValueError):
                 skill_hint = ""
 
+        # Avoid sending identical text twice. Preserve the source list and
+        # require each cited path to pass its own independent verification.
+        grouped: dict[str, list[ReadReceipt]] = {}
+        for receipt in excerpts.values():
+            grouped.setdefault(receipt.excerpt_sha256, []).append(receipt)
         context_blocks = []
-        for path, receipt in excerpts.items():
-            context_blocks.append(f"=== {path} (title: {receipt.title}) ===\n{receipt.excerpt}")
+        for group in grouped.values():
+            labels = "\n".join(f"=== {r.path} (title: {r.title}) ===" for r in group)
+            context_blocks.append(f"{labels}\n{group[0].excerpt}")
         context_text = "\n\n".join(context_blocks) if context_blocks else "(읽은 문서 없음)"
 
         system_prompt = (
             "You are DocTology Wiki Studio assistant. Answer strictly from the provided read documents. "
-            "Cite sources inline using Markdown links `[Title](relative/path.md)` (or `[Title](relative/path.md#page-2)` when citing a specific section, page, or slide) matching only the paths provided below. "
+            "Earlier turns may be truncated. Use them only to interpret the current question. "
+            "Only document excerpts in the final user message count as evidence. "
+            "Cite each claim inline using Markdown links `[Title](relative/path.md)`. "
+            "Use a separate link for every cited heading, page, slide or sheet. "
+            "Include a fragment only if you see the exact heading in that excerpt "
+            "(e.g. #page-2 for Page 2, #section-2 for Section 2). Never infer page numbers. "
             "Never invent paths or claims not supported by the read excerpts."
             f"{skill_hint}"
         )
         user_prompt = f"질문: {state.query}\n\n[읽은 문서 발췌]\n{context_text}"
-        return [LLMMessage("system", system_prompt), LLMMessage("user", user_prompt)]
+        prior = [LLMMessage(row["role"], row["content"]) for row in history or ()]
+        return [LLMMessage("system", system_prompt), *prior, LLMMessage("user", user_prompt)]
 
     def synthesize_answer(
         self,
         state: ChatState,
         excerpts: dict[str, ReadReceipt],
         *,
+        history: list[dict] | None = None,
         reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[GraphEvent]:
-        messages = self._build_messages(state, excerpts)
+        messages = self._build_messages(state, excerpts, history)
         request = LLMRequest(messages=messages, model=state.model, reasoning_effort=reasoning_effort)
         chunks: list[str] = []
         for token in self.llm.stream(request):
@@ -364,54 +402,46 @@ class WikiChatGraph:
         state.draft_answer = "".join(chunks)
 
     def verify_citations(self, state: ChatState, excerpts: dict[str, ReadReceipt]) -> ChatState:
-        cited_paths: list[str] = []
-        cited_headings: dict[str, str] = {}
-        seen: set[str] = set()
-        for match in _MD_CITE_RE.finditer(state.draft_answer):
-            raw_path = match.group(2).strip().replace("\\", "/").lstrip("/")
-            raw_heading = (match.group(3) or "").strip()
-            if raw_path not in seen:
-                seen.add(raw_path)
-                cited_paths.append(raw_path)
-                if raw_heading:
-                    cited_headings[raw_path] = raw_heading
-            elif raw_heading and raw_path not in cited_headings:
-                cited_headings[raw_path] = raw_heading
-
         bridge_set = set(state.retrieval_usage.get("bridgePaths") or [])
         verified: list[dict] = []
         invalidated: list[dict] = []
-        unread_cited: list[str] = []
-
-        for path in cited_paths:
+        checked: dict[str, tuple[CitationIndex | None, str]] = {}
+        for (path, anchor), claims in answer_links(state.draft_answer).items():
             receipt = excerpts.get(path)
-            if receipt is None:
-                unread_cited.append(path)
-                invalidated.append({"path": path, "reason": "not_read"})
-                continue
-            ok, reason = self.retrieval.verify_receipt(receipt)
-            resolved_heading, resolved_excerpt = _select_citation_snippet(
-                receipt.excerpt, state.query, cited_headings.get(path, "")
-            )
-            entry = {
-                "path": receipt.path,
-                "title": receipt.title,
-                "sha256": receipt.sha256,
-                "excerptSha256": receipt.excerpt_sha256,
-                "status": reason,
-                "origin": "graph_bridge" if receipt.path in bridge_set else "retrieval",
-                "heading": resolved_heading,
-                "excerpt": resolved_excerpt,
-            }
-            if ok:
-                verified.append(entry)
+            entry = {"path": path, "anchor": anchor, "claim": claims[0] if claims else "", "claims": claims}
+            if receipt is None or receipt.path != path:
+                reason = "not_read"
             else:
-                invalidated.append(entry)
-
-        if unread_cited:
-            state.warnings.append(f"읽지 않은 경로 인용 제외: {', '.join(unread_cited)}")
-        if any(item.get("status") == "content_changed" for item in invalidated):
-            state.warnings.append("인용 문서가 읽기 이후 변경되어 무효화되었습니다.")
+                if path not in checked:
+                    text, reason = self.retrieval.verified_receipt_text(receipt)
+                    index = CitationIndex(text, receipt) if text is not None else None
+                    if index and index.requires_original_check and extraction_issues(self.retrieval.workspace_root, path):
+                        index, reason = None, "extraction_unverified"
+                    checked[path] = index, reason
+                index, reason = checked[path]
+                if index is not None:
+                    fields, reason = index.resolve(anchor, claims, state.query)
+                    if reason == "verified":
+                        if fields["quantitiesToCheck"]:
+                            location = f"{path}#{anchor}" if anchor else path
+                            values = ", ".join(fields["quantitiesToCheck"])
+                            state.warnings.append(f"답변의 수치({values})가 선택한 발췌문의 표기와 다릅니다. 원문 확인 필요: {location}")
+                        verified.append({
+                            **entry, **fields, "title": receipt.title, "sha256": receipt.sha256,
+                            "status": reason, "origin": "graph_bridge" if path in bridge_set else "retrieval",
+                        })
+                        continue
+            invalidated.append({**entry, "status": reason, "reason": reason})
+            location = f"{path}#{anchor}" if anchor else path
+            warning = {
+                "not_read": "읽지 않은 경로 인용 제외",
+                "content_changed": "인용 문서가 읽기 이후 변경되어 무효화되었습니다",
+                "anchor_unresolved": "인용 위치를 찾을 수 없습니다",
+                "anchor_ambiguous": "동일한 제목이 여러 곳에 있어 인용 위치가 모호합니다",
+                "anchor_not_read": "읽은 범위 밖의 위치입니다",
+                "extraction_unverified": "원본과 추출본의 일치 여부를 확인할 수 없습니다",
+            }.get(reason, "발췌문을 확인할 수 없어 인용에서 제외했습니다")
+            state.warnings.append(f"{warning}: {location}")
 
         state.verified_citations = verified
         state.invalidated_citations = invalidated
@@ -423,6 +453,7 @@ class WikiChatGraph:
         *,
         query: str,
         conversation_id: str,
+        history: list[dict] | None = None,
         model: str = "",
         reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
@@ -437,7 +468,8 @@ class WikiChatGraph:
             model=model,
             status="running",
         )
-        self._active_runs[run_id] = {"state": state, "excerpts": {}, "cancel_event": cancel_event,
+        self._active_runs[run_id] = {"state": state, "excerpts": {}, "history": history, "hints": {},
+                                     "cancel_event": cancel_event,
                                      "reasoning_effort": reasoning_effort}
         try:
             for event in self.compiled_graph.stream({"run_id": run_id}, stream_mode="custom"):
