@@ -7,7 +7,7 @@ superseded_by: N/A
 
 # Entrypoints
 
-- [Work document staging](../../scripts/stage_studio_work.py) reads a private manifest of pinned Git folders. Use `--work-root` and optional `--questions` in the scale evaluator for aggregate reports on missed candidates, vector ranks and incomplete excerpts. Select `--search-profile ko_precision` for a session.
+- [Work document staging](../../scripts/stage_studio_work.py) reads a private manifest of pinned Git folders. Use `--work-root` and optional `--questions` in the scale evaluator for aggregate reports on missed candidates, vector ranks and incomplete excerpts. Select `--search-profile ko_precision` for a session. [Source context](../../studio/core/source_context.py) weighs dates, editions, current status and directly linked topics in that policy.
 
 - [Scale evaluation](../../scripts/bench_studio_scale.py) builds a disposable copy of the [pinned document set](../../benchmarks/studio_real/README.md). Use `--split train` before final validation. Studio accepts a session-only `--search-profile ko_technical` override.
 

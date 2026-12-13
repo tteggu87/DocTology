@@ -23,6 +23,7 @@ from studio.core.query_terms import expanded_terms, identifier_span
 from studio.core.precision import FieldScores, passage_offset
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
+from studio.core.source_context import SourceContext
 from studio.core.technical_terms import concepts, concept_score
 from studio.core.vector_search import semantic_candidates
 
@@ -642,6 +643,7 @@ class UnifiedRetrieval:
         if precise and not precise.groups:
             precise = None
             policy = PROFILES["ko_technical"]
+        context = SourceContext(query) if precise else None
         trace["fieldScoring"] = precise is not None
         if groups:
             # Preserve explicit Latin flags/codes, including Korean postpositions.
@@ -721,6 +723,7 @@ class UnifiedRetrieval:
                 score = local.observe(rel, norm_title, norm_path, norm_headings, norm_body)
                 if precise:
                     precise.observe(rel, norm_title, norm_headings, norm_body, groups)
+                    context.observe(rel, norm_title, norm_headings, norm_body)
                     doc_snippets[rel] = precise.preview(rel, text)
                 elif groups:
                     score += concept_score(groups, norm_title, norm_headings, norm_body)
@@ -796,9 +799,10 @@ class UnifiedRetrieval:
                 score = candidate.score + 20 * relevance
                 lexical_candidates[path] = replace(candidate, score=score, lexical_score=score)
         if precise:
+            context.finalize(adjacency)
             for path, relevance in precise.scores():
                 # Keep exact product/document numbers above coincidental topical hits.
-                score = relevance + (400 if path in precise.code_paths or path in named else 0)
+                score = relevance * context.factor(path) + (400 if path in precise.code_paths or path in named else 0)
                 lexical_candidates[path] = RankedCandidate(
                     path=path, title=doc_titles[path], score=score, lexical_score=score,
                     source=sqlite_hits.get(path, "lexical_scan"), snippet=doc_snippets[path],
