@@ -1,6 +1,7 @@
 """WikiIngestGraph: native LangGraph StateGraph with Send parallel fan-out, interrupt/Command review, and pure-Python gates."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import difflib
 import hashlib
 import json
@@ -26,6 +27,8 @@ from langgraph.types import Command, Send, interrupt
 from studio.core.checkpoint import StudioSqliteSaver, create_checkpointer
 from studio.core.gates import (
     WriterLock,
+    check_extraction,
+    check_source_freshness,
     check_target_freshness,
     diagnose_gate_errors,
     extract_failing_targets,
@@ -34,13 +37,15 @@ from studio.core.gates import (
     validate_wiki_target_path,
     verify_ingest_gates,
 )
+from studio.core.incremental import manifest_units, reusable_units
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
 from studio.core.meta_sync import sync_wiki_meta
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.skills import SkillLoader
+from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
-from studio.core.units import SourceUnit, read_unit_text, split_source_units
+from studio.core.units import SourceUnit, read_unit_with_context, split_source_units
 from studio.graphs.state import GraphEvent, IngestState, InterruptRequest, UnitMapping
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -84,6 +89,64 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 tmp.unlink()
             except OSError:
                 pass
+
+
+class _ApplyWrites:
+    """In-memory undo records, scoped to one writer lease and never checkpointed."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.originals: dict[Path, tuple[bytes, int] | None] = {}
+        self.expected: dict[Path, bytes] = {}
+
+    def _check(self, path: Path) -> None:
+        cur = self.root
+        for part in path.relative_to(self.root).parts:
+            cur /= part
+            if part == ".." or cur.is_symlink():
+                raise ValueError(f"Unsafe apply path: {path}")
+        if path in self.expected and hashlib.sha256(path.read_bytes()).digest() != self.expected[path]:
+            raise ValueError(f"Target changed outside this run: {path}")
+
+    def check_current(self) -> None:
+        for path in self.expected:
+            self._check(path)
+
+    def write(self, path: Path, text: str) -> None:
+        self._check(path)
+        if path not in self.originals:
+            self.originals[path] = (path.read_bytes(), path.stat().st_mode & 0o777) if path.exists() else None
+        digest = hashlib.sha256(text.replace("\n", os.linesep).encode("utf-8")).digest()
+        _atomic_write_text(path, text)
+        self.expected[path] = digest
+
+    def restore(self, path: Path) -> None:
+        # Never remove an unrelated file or discard a concurrent external edit.
+        if path not in self.expected:
+            raise ValueError(f"Target was not written by this run: {path}")
+        self._check(path)
+        original = self.originals[path]
+        if original is None:
+            path.unlink()
+        else:
+            data, mode = original
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                tmp.write_bytes(data)
+                tmp.chmod(mode)
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        del self.expected[path]
+
+    def rollback(self) -> list[str]:
+        errors = []
+        for path in reversed(tuple(self.expected)):
+            try:
+                self.restore(path)
+            except (ValueError, OSError) as exc:
+                errors.append(f"rollback_failed: {path.relative_to(self.root)} ({exc})")
+        return errors
 
 
 def _parse_json_object(raw: str) -> dict[str, Any] | None:
@@ -292,8 +355,12 @@ class WikiIngestGraph:
     def _draft_single_unit(
         self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str | None = None,
     ) -> tuple[UnitMapping, str]:
-        """Worker function: reads only its own byte range and writes an isolated draft file."""
-        unit_text = read_unit_text(self.workspace_root, unit)
+        """Read a verified byte range and its preceding structure for an isolated draft."""
+        unit_text, context = read_unit_with_context(self.workspace_root, unit)
+        structural_hint = (
+            f"Parent list items and table headers (context only, do not duplicate as content):\n{context}\n"
+            if context else ""
+        )
         default_target = f"wiki/sources/{_slugify(Path(unit.source_path).stem)}.md"
 
         system_prompt = (
@@ -330,7 +397,7 @@ class WikiIngestGraph:
             f"Unit ID: {unit.unit_id}\n"
             f"Heading Path: {unit.heading_path}\n"
             f"Default Target: {default_target}\n"
-            f"{existing_block}\n"
+            f"{existing_block}\n{structural_hint}"
             f"--- UNIT CONTENT ---\n{unit_text}\n--- END UNIT ---"
         )
         response = self.llm.complete(
@@ -502,33 +569,10 @@ class WikiIngestGraph:
                 break
         return paths
 
-    def _previously_certified_source_hashes(self) -> dict[str, set[str]]:
-        """Map rawPath -> set of already-certified sha256 digests whose projected targets still exist."""
-        certified: dict[str, set[str]] = {}
-        try:
-            runs = self.store.list_graph_runs(graph_id="wiki_ingest", limit=200)
-        except Exception:
-            return certified
-        for run in runs:
-            if run.get("status") != "certified":
-                continue
-            st = run.get("state")
-            if not isinstance(st, dict):
-                continue
-            mappings = st.get("unit_mappings") or []
-            targets_by_source: dict[str, set[str]] = {}
-            for m in mappings:
-                if m.get("status") == "projected" and m.get("sourcePath") and m.get("targetPath"):
-                    targets_by_source.setdefault(str(m["sourcePath"]), set()).add(str(m["targetPath"]))
-            for receipt in st.get("coverage_receipts") or []:
-                raw_path = str(receipt.get("rawPath") or "")
-                raw_sha = str(receipt.get("rawSha256") or "")
-                if not raw_path or not raw_sha:
-                    continue
-                proj_targets = targets_by_source.get(raw_path, set())
-                if all((self.workspace_root / t).is_file() for t in proj_targets):
-                    certified.setdefault(raw_path, set()).add(raw_sha)
-        return certified
+    def _previously_certified_source_hashes(self, paths: list[str]) -> dict[str, str]:
+        outcomes = source_outcomes(self.workspace_root, self.store, paths)
+        return {path: result.sha256 for path, result in outcomes.items()
+                if result.certified and "targetHashes" in result.receipt}
 
     @staticmethod
     def _compute_diff_summary(
@@ -570,7 +614,7 @@ class WikiIngestGraph:
             )
         return summary
 
-    def _repair_targets(self, state: IngestState, gate_errors: list[str]) -> list[str]:
+    def _repair_targets(self, state: IngestState, gate_errors: list[str], writes: _ApplyWrites) -> list[str]:
         repaired_targets: list[str] = []
         target_snippets: dict[str, str] = {}
         for target_rel in state.written_targets:
@@ -629,9 +673,9 @@ class WikiIngestGraph:
                     target_abs, norm_target = validate_wiki_target_path(self.workspace_root, str(rel_path))
                 except ValueError:
                     continue
-                _atomic_write_text(target_abs, new_text + ("\n" if not new_text.endswith("\n") else ""))
                 if norm_target not in state.written_targets:
-                    state.written_targets.append(norm_target)
+                    continue
+                writes.write(target_abs, new_text + ("\n" if not new_text.endswith("\n") else ""))
                 repaired_targets.append(norm_target)
 
         omitted_patch = parsed.get("omitted_units")
@@ -662,10 +706,6 @@ class WikiIngestGraph:
         source_paths = list(lg.get("source_paths") or [])
         node = {"node": "preflight_and_plan", "runId": run_id,
                 "parallelism": lg.get("parallelism", self.parallelism)}
-        # A seeded run has already passed preflight. Keep its original hashes for the apply gate.
-        if lg.get("source_hashes"):
-            return {"status": "running", "current_node": "plan_units"}
-
         normalized_sources: list[str] = []
         source_hashes: dict[str, str] = {}
         skipped_sources: list[str] = []
@@ -674,19 +714,29 @@ class WikiIngestGraph:
             errors = ["ingest_forbidden_in_mode: wiki mode is required"]
         elif not source_paths:
             errors = ["no_sources: at least one source path is required"]
+        elif lg.get("source_hashes"):
+            # Unit-boundary resumes must not draft from a now-stale extraction.
+            errors = check_source_freshness(self.workspace_root, lg["source_hashes"])
+            if not errors:
+                return {"status": "running", "current_node": "plan_units"}
         else:
-            certified_index = self._previously_certified_source_hashes() if lg.get("incremental") else {}
             try:
                 for raw_src in source_paths:
                     abs_path, rel_posix = validate_source_path(self.workspace_root, raw_src)
-                    if rel_posix in source_hashes or rel_posix in skipped_sources:
-                        continue
-                    digest = file_digest(abs_path)
-                    if rel_posix in certified_index and digest in certified_index[rel_posix]:
-                        skipped_sources.append(rel_posix)
-                        continue
-                    normalized_sources.append(rel_posix)
-                    source_hashes[rel_posix] = digest
+                    if rel_posix not in source_hashes:
+                        source_hashes[rel_posix] = file_digest(abs_path)
+                        if error := check_extraction(self.workspace_root, rel_posix):
+                            errors.append(error)
+                if not errors and lg.get("incremental"):
+                    certified = self._previously_certified_source_hashes(list(source_hashes))
+                    skipped_sources = [p for p, digest in source_hashes.items() if certified.get(p) == digest]
+                    # Even a no-op run must validate the originals before reporting completion.
+                    errors.extend(check_source_freshness(
+                        self.workspace_root, {p: source_hashes[p] for p in skipped_sources}
+                    ))
+                    for path in skipped_sources:
+                        del source_hashes[path]
+                normalized_sources = list(source_hashes)
             except (OSError, ValueError) as exc:
                 errors = [f"preflight_failed: {exc}"]
 
@@ -743,6 +793,7 @@ class WikiIngestGraph:
         run_id = lg["run_id"]
         self._emit(GraphEvent("node_start", {"node": "plan_units", "runId": run_id}))
         planned = list(lg.get("planned_units") or [])
+        update: dict[str, Any] = {"current_node": "fan_out_drafts"}
         if not planned:
             for src_rel in lg.get("source_paths") or []:
                 units = split_source_units(
@@ -750,8 +801,12 @@ class WikiIngestGraph:
                     src_rel,
                     max_unit_bytes=self.max_unit_bytes,
                 )
-                planned.extend(u.to_dict() for u in units)
-        update = {"planned_units": planned, "current_node": "fan_out_drafts"}
+                planned.extend(manifest_units(self.workspace_root, units))
+            if lg.get("incremental"):
+                mappings, warnings = reusable_units(self.workspace_root, self.store, planned)
+                update.update(unit_mappings=mappings, completed_unit_ids=[m["unitId"] for m in mappings],
+                              warnings=[*(lg.get("warnings") or []), *warnings])
+        update["planned_units"] = planned
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
         counts = dict.fromkeys(lg.get("source_paths") or [], 0)
         for unit in planned:
@@ -830,6 +885,27 @@ class WikiIngestGraph:
         run_id = lg["run_id"]
         self._emit(GraphEvent("node_start", {"node": "reconcile_conflicts", "runId": run_id}))
         draft_errors = list(lg.get("draft_errors") or [])
+        by_uid = {m["unitId"]: m for m in lg.get("unit_mappings") or []}
+        by_uid.update((m["unitId"], m) for m in lg.get("draft_results") or [])
+        reused_hashes = {m["targetPath"]: m["reusedTargetSha256"] for m in by_uid.values()
+                         if m.get("reusedFromRunId")}
+        # A newly generated draft can select a previously untouched page. Fall
+        # back to normal drafting for all colliding projections on that page.
+        if reused_hashes and not draft_errors:
+            draft_errors.extend(check_target_freshness(self.workspace_root, reused_hashes))
+            plans = {u["unitId"]: u for u in lg["planned_units"]}
+            while not draft_errors:
+                fresh = {m.get("targetPath") for m in by_uid.values() if not m.get("reusedFromRunId")}
+                collisions = [m["unitId"] for m in by_uid.values()
+                              if m.get("reusedFromRunId") and m["targetPath"] in fresh]
+                if not collisions:
+                    break
+                for uid in collisions:
+                    result = self._node_draft_unit({**lg, "unit": plans[uid]})
+                    if result["draft_errors"]:
+                        draft_errors.extend(result["draft_errors"])
+                        break
+                    by_uid[uid] = result["draft_results"][0]
         if draft_errors:
             st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": draft_errors})
             self._checkpoint_store(st)
@@ -837,12 +913,6 @@ class WikiIngestGraph:
                                                "status": "failed", "durationMs": _elapsed_ms(t0)}))
             self._emit(GraphEvent("error", {"runId": run_id, "errors": draft_errors}))
             return {"status": "failed", "gate_errors": draft_errors}
-
-        by_uid: dict[str, dict[str, Any]] = {}
-        for m in lg.get("unit_mappings") or []:
-            by_uid[str(m["unitId"])] = m
-        for m in lg.get("draft_results") or []:
-            by_uid[str(m["unitId"])] = m
 
         ordered_mappings: list[dict[str, Any]] = []
         completed_ids: list[str] = []
@@ -854,11 +924,13 @@ class WikiIngestGraph:
 
         grouped: dict[str, list[dict[str, Any]]] = {}
         for mapping in ordered_mappings:
+            if mapping.get("reusedFromRunId"):
+                continue
             if mapping.get("status") == "projected" and mapping.get("targetPath"):
                 grouped.setdefault(str(mapping["targetPath"]), []).append(mapping)
 
         draft_manifest: dict[str, str] = {}
-        base_target_hashes: dict[str, str] = {}
+        base_target_hashes = dict(reused_hashes)
         conflicts: list[dict[str, Any]] = []
         model = str(lg.get("model") or "")
         reasoning_effort = lg.get("reasoning_effort")
@@ -867,12 +939,12 @@ class WikiIngestGraph:
             try:
                 target_abs, _ = validate_wiki_target_path(self.workspace_root, target_path)
                 if target_abs.is_file():
-                    base_target_hashes[target_path] = file_digest(target_abs)
+                    base_target_hashes.setdefault(target_path, file_digest(target_abs))
                     existing_text = target_abs.read_text(encoding="utf-8")
                 else:
-                    base_target_hashes[target_path] = "__absent__"
+                    base_target_hashes.setdefault(target_path, "__absent__")
             except (OSError, ValueError):
-                base_target_hashes[target_path] = "__absent__"
+                base_target_hashes.setdefault(target_path, "__absent__")
 
             merged_rel = self._merge_drafts(
                 run_id,
@@ -1020,43 +1092,62 @@ class WikiIngestGraph:
         }))
         return update
 
-    def _apply_and_gate(self, state: IngestState) -> dict[str, Any]:
+    @contextmanager
+    def _writer_transaction(self, state: IngestState) -> Iterator[_ApplyWrites]:
         with WriterLock(self.workspace_root):
+            writes = _ApplyWrites(self.workspace_root)
+            committed = False
+            try:
+                yield writes
+                committed = state.status == "certified"
+            except Exception as exc:
+                # Provider errors can contain credentials or request bodies.
+                state.gate_errors.append(f"apply_failed: {state.current_node} ({type(exc).__name__})")
+            finally:
+                if not committed:
+                    state.gate_errors.extend(writes.rollback())
+                    state.status = "failed"
+                    state.written_targets = [
+                        target for target in state.draft_manifest if self.workspace_root / target in writes.expected
+                    ]
+                    state.meta_updates = []
+                    state.coverage_receipts = []
+                    state.corpus_fingerprint = ""
+                    state.diff_summary = []
+                    self._checkpoint_store(state)
+                    self._emit(GraphEvent("error", {"runId": state.run_id, "errors": state.gate_errors}))
+
+    def _check_run_sources(self, state: IngestState) -> list[str]:
+        hashes = dict(state.source_hashes)
+        if state.skipped_sources:
+            # A mixed batch may have been paused for review after skipping a
+            # source. Do not publish an obsolete skip alongside the new pages.
+            previous = self._previously_certified_source_hashes(state.skipped_sources)
+            for source in state.skipped_sources:
+                if source not in previous:
+                    return [f"stale_source: {source} no longer has a valid receipt"]
+                hashes[source] = previous[source]
+        return check_source_freshness(self.workspace_root, hashes)
+
+    def _apply_and_gate(self, state: IngestState) -> dict[str, Any]:
+        with self._writer_transaction(state) as writes:
             write_started = time.monotonic()
             self._emit(GraphEvent("node_start", {"node": "single_writer_apply", "runId": state.run_id}))
-            stale_errors: list[str] = []
-            for src_rel, expected_hash in sorted(state.source_hashes.items()):
-                try:
-                    src_abs, _ = validate_source_path(self.workspace_root, src_rel)
-                    live_hash = file_digest(src_abs)
-                    if live_hash != expected_hash:
-                        stale_errors.append(
-                            f"stale_source: {src_rel} changed before apply (expected {expected_hash}, got {live_hash})"
-                        )
-                except (OSError, ValueError) as exc:
-                    stale_errors.append(f"source_unavailable: {src_rel} ({exc})")
+            stale_errors = self._check_run_sources(state)
 
             if state.base_target_hashes:
                 stale_errors.extend(check_target_freshness(self.workspace_root, state.base_target_hashes))
 
             if stale_errors:
-                state.status = "failed"
                 state.gate_errors = stale_errors
-                self._checkpoint_store(state)
-                self._emit(GraphEvent("error", {"runId": state.run_id, "errors": stale_errors}))
                 return {"status": "failed", "gate_errors": stale_errors}
 
             written: list[str] = []
-            pre_write_snapshots: dict[str, str | None] = {}
             for target_rel, draft_rel in sorted(state.draft_manifest.items()):
                 target_abs, norm_target = validate_wiki_target_path(self.workspace_root, target_rel)
-                if norm_target not in pre_write_snapshots:
-                    pre_write_snapshots[norm_target] = (
-                        target_abs.read_text(encoding="utf-8") if target_abs.is_file() else None
-                    )
                 draft_abs = self.workspace_root / draft_rel
                 content = draft_abs.read_text(encoding="utf-8")
-                _atomic_write_text(target_abs, content)
+                writes.write(target_abs, content)
                 written.append(norm_target)
 
             state.written_targets = written
@@ -1087,21 +1178,19 @@ class WikiIngestGraph:
                     state.current_node = "seal_and_certify"
                     break
 
-                has_stale = any(err.startswith("stale_source:") for err in gate_result.errors)
+                # The repair worker can amend drafts, never raw inputs.
+                has_stale = any(
+                    err.startswith(("stale_source:", "source_unavailable:", "extraction_incomplete:", "stale_reused_target:"))
+                    for err in gate_result.errors
+                )
                 if has_stale or state.repair_attempts >= state.max_retries:
                     if state.autonomous and not has_stale and not quarantine_applied:
-                        failing = extract_failing_targets(gate_result.errors)
+                        failing = extract_failing_targets(gate_result.errors).intersection(state.written_targets)
                         healthy = [t for t in state.written_targets if t not in failing]
                         if failing and healthy:
                             quarantine_applied = True
                             for bad_target in sorted(failing):
-                                bad_abs = self.workspace_root / bad_target
-                                snapshot = pre_write_snapshots.get(bad_target)
-                                if snapshot is None:
-                                    if bad_abs.is_file():
-                                        bad_abs.unlink()
-                                else:
-                                    _atomic_write_text(bad_abs, snapshot)
+                                writes.restore(self.workspace_root / bad_target)
                                 bad_errors = [e for e in gate_result.errors if bad_target in e]
                                 bad_unit_ids: list[str] = []
                                 reason = f"quarantined: {'; '.join(bad_errors[:2]) or 'gate_failed'}"
@@ -1136,23 +1225,17 @@ class WikiIngestGraph:
                             continue
 
                     state.status = "failed"
-                    self._checkpoint_store(state)
-                    self._emit(GraphEvent("error", {"runId": state.run_id, "errors": state.gate_errors}))
-                    return {
-                        "status": "failed",
-                        "gate_errors": state.gate_errors,
-                        "warnings": state.warnings,
-                        "written_targets": state.written_targets,
-                        "quarantined_targets": state.quarantined_targets,
-                        "repair_attempts": state.repair_attempts,
-                    }
+                    break
 
                 state.repair_attempts += 1
                 repair_started = time.monotonic()
                 self._emit(
                     GraphEvent("node_start", {"node": "repair_node", "runId": state.run_id, "attempt": state.repair_attempts})
                 )
-                repaired = self._repair_targets(state, gate_result.errors)
+                repaired = self._repair_targets(state, gate_result.errors, writes)
+                # Recheck even when the provider returned no changes. A user
+                # may have edited one of the targets while the request ran.
+                writes.check_current()
                 self._checkpoint_store(state)
                 self._emit(
                     GraphEvent(
@@ -1170,7 +1253,9 @@ class WikiIngestGraph:
             if state.current_node == "seal_and_certify":
                 self._emit(GraphEvent("node_start", {"node": "seal_and_certify", "runId": state.run_id}))
                 state.diff_summary = self._compute_diff_summary(
-                    self.workspace_root, state.written_targets, pre_write_snapshots
+                    self.workspace_root, state.written_targets,
+                    {p.relative_to(self.workspace_root).as_posix(): old[0].decode("utf-8") if old else None
+                     for p, old in writes.originals.items()},
                 )
                 state.meta_updates = sync_wiki_meta(
                     self.workspace_root,
@@ -1185,9 +1270,10 @@ class WikiIngestGraph:
                     quarantined_targets=state.quarantined_targets,
                     diff_summary=state.diff_summary,
                     conflicts=state.conflicts,
+                    write_text=writes.write,
                 )
                 receipt_file = self._run_dir(state.run_id) / "receipt.json"
-                _atomic_write_text(
+                writes.write(
                     receipt_file,
                     json.dumps(
                         {
@@ -1206,6 +1292,15 @@ class WikiIngestGraph:
                     )
                     + "\n",
                 )
+                writes.check_current()
+                stale_errors = self._check_run_sources(state)
+                stale_errors.extend(check_target_freshness(self.workspace_root, {
+                    path: digest for receipt in state.coverage_receipts
+                    for path, digest in receipt["targetHashes"].items()
+                }))
+                if stale_errors:
+                    state.gate_errors = stale_errors
+                    return {"status": "failed", "gate_errors": stale_errors}
                 state.status = "certified"
                 self._checkpoint_store(state)
                 self._emit(

@@ -1,7 +1,7 @@
 """Deterministic UTF-8 byte-range Markdown unit splitter for WikiIngestGraph."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import re
@@ -22,6 +22,7 @@ class SourceUnit:
     start_byte: int
     end_byte: int
     content_sha256: str
+    context_ranges: tuple[tuple[int, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -32,6 +33,7 @@ class SourceUnit:
             "startByte": self.start_byte,
             "endByte": self.end_byte,
             "contentSha256": self.content_sha256,
+            "contextRanges": [list(pair) for pair in self.context_ranges],
         }
 
     @classmethod
@@ -44,6 +46,7 @@ class SourceUnit:
             start_byte=int(data["startByte"]),
             end_byte=int(data["endByte"]),
             content_sha256=str(data["contentSha256"]),
+            context_ranges=tuple((int(a), int(b)) for a, b in data.get("contextRanges", ())),
         )
 
 
@@ -151,6 +154,62 @@ def _split_by_lines_or_codepoints(data: bytes, start: int, end: int, max_bytes: 
     return ranges
 
 
+# Korean administrative outlines conventionally progress 1. → 가. → 1) → 가) → (1) → (가).
+_OUTLINE = re.compile(
+    r"^\s*(?:([0-9]{1,3}\.)|([가나다라마바사아자차카타파하]\.)|([0-9]{1,3}\))|"
+    r"([가나다라마바사아자차카타파하]\))|(\([0-9]{1,3}\))|(\([가나다라마바사아자차카타파하]\)))\s+\S"
+)
+_TABLE_RULE = re.compile(rb"\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*")
+_CAPTION = re.compile(r"^(?:[<【\[(]?\s*(?:표\s*\d|표 병합 범위|단위\s*[:：]|Table\s+\d)|\*\*단위)", re.I)
+
+
+def _context_ranges(lines: list[bytes], starts: list[int]) -> dict[int, tuple[tuple[int, int], ...]]:
+    """Point to preceding context. Never duplicate source rows in coverage or checkpoint text."""
+    pending = iter(starts)
+    boundary = next(pending, None)
+    contexts = {}
+    parents: dict[int, tuple[int, int]] = {}
+    table: tuple[tuple[int, int], ...] = ()
+    caption = None
+    fence = b""
+    pos = 0
+    for i, line in enumerate(lines):
+        if boundary is None:
+            break
+        end = pos + len(line)
+        marker = _FENCE_RE.match(line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+                table, caption = (), None
+            elif marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = b""
+        elif not fence:
+            if _HEADING_RE.match(line):
+                parents.clear()
+                table, caption = (), None
+            elif b"|" in line and i + 1 < len(lines) and _TABLE_RULE.fullmatch(lines[i + 1]):
+                table = ((caption,) if caption else ()) + ((pos, end),)
+                caption = None
+            elif not (table and b"|" in line):
+                table = ()
+                text = line[:512].decode("utf-8", errors="ignore").strip()
+                item = _OUTLINE.match(text)
+                if item and not re.match(r"^\d{1,2}\.\s*\d{1,2}\.", text):
+                    depth = item.lastindex
+                    parents = {level: ptr for level, ptr in parents.items() if level < depth}
+                    parents[depth] = (pos, end)
+                if text:
+                    caption = (pos, end) if _CAPTION.match(text) else None
+        while boundary is not None and boundary < end:
+            refs = tuple((a, b) for a, b in (*parents.values(), *table) if b <= boundary)
+            if refs:
+                contexts[boundary] = refs
+            boundary = next(pending, None)
+        pos = end
+    return contexts
+
+
 def split_source_units(
     workspace_root: Path,
     source_path: str,
@@ -165,11 +224,17 @@ def split_source_units(
     data = resolved.read_bytes()
     source_sha256 = _sha256_bytes(data)
 
+    def unit_id(index: int, digest: str) -> str:
+        # Multiple sources can have identical sections at the same position.
+        # Mapping keys and draft filenames are shared by the entire run.
+        identity = hashlib.sha256(f"{rel_posix}\0{digest}".encode("utf-8")).hexdigest()
+        return f"u{index:04d}_{identity[:24]}"
+
     if not data:
         content_sha = _sha256_bytes(b"")
         return [
             SourceUnit(
-                unit_id=f"u0000_{content_sha.split(':', 1)[1][:8]}",
+                unit_id=unit_id(0, content_sha),
                 source_path=rel_posix,
                 source_sha256=source_sha256,
                 heading_path="(empty)",
@@ -230,7 +295,7 @@ def split_source_units(
             chunk = data[s_byte:e_byte]
             content_sha = _sha256_bytes(chunk)
             label = heading_path if total_parts == 1 else f"{heading_path} (part {part_idx}/{total_parts})"
-            uid = f"u{unit_idx:04d}_{content_sha.split(':', 1)[1][:8]}"
+            uid = unit_id(unit_idx, content_sha)
             units.append(
                 SourceUnit(
                     unit_id=uid,
@@ -244,10 +309,14 @@ def split_source_units(
             )
             unit_idx += 1
 
+    if len(units) > 1:
+        contexts = _context_ranges(lines, [u.start_byte for u in units[1:]])
+        units = [replace(u, context_ranges=contexts[u.start_byte]) if u.start_byte in contexts else u
+                 for u in units]
     return units
 
 
-def read_unit_text(workspace_root: Path, unit: SourceUnit) -> str:
+def read_unit_with_context(workspace_root: Path, unit: SourceUnit) -> tuple[str, str]:
     """Read a unit's exact byte slice from disk after verifying source and content hashes."""
     resolved, _ = _resolve_source_file(workspace_root, unit.source_path)
     data = resolved.read_bytes()
@@ -262,4 +331,16 @@ def read_unit_text(workspace_root: Path, unit: SourceUnit) -> str:
         raise ValueError(
             f"Unit content hash mismatch for {unit.unit_id}: expected {unit.content_sha256}, got {live_content_sha}"
         )
-    return chunk.decode("utf-8")
+    context = []
+    for start, end in unit.context_ranges:
+        if not 0 <= start < end <= unit.start_byte:
+            raise ValueError("Invalid unit context boundaries")
+        value = data[start:end].decode("utf-8").strip()
+        if len(value) > 1024:
+            value = value[:1023] + "…"
+        context.append(value)
+    return chunk.decode("utf-8"), "\n".join(context)
+
+
+def read_unit_text(workspace_root: Path, unit: SourceUnit) -> str:
+    return read_unit_with_context(workspace_root, unit)[0]

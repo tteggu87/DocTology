@@ -145,6 +145,8 @@ class TestWikiIngestGraphV2Phase2(unittest.TestCase):
         self.assertTrue((root / "wiki" / "concepts" / "good.md").is_file())
         report = (root / "wiki" / "_meta" / "ingest_reports" / f"{state.run_id}.md").read_text(encoding="utf-8")
         self.assertIn("## Quarantined Targets", report)
+        self.assertIn("status: partial", report)
+        self.assertIn("verification_scope: studio_v2", report)
         self.assertIn("wiki/concepts/bad.md", report)
 
     def test_incremental_mode_skips_already_certified_unchanged_sources(self) -> None:

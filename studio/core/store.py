@@ -1,6 +1,7 @@
 """SQLite persistence for Studio v2 conversations, receipts, and graph runs."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 from pathlib import Path
 import sqlite3
@@ -161,6 +162,27 @@ class StudioStore:
             ],
         }
 
+    def chat_context(self, conversation_id: str, workspace_root: str) -> list[dict[str, Any]]:
+        """Load only the last three committed turns, with bounded text for the model."""
+        with self._lock:
+            conv = self._conn.execute(
+                "SELECT workspace_root FROM conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+            if conv is None:
+                return []
+            if conv["workspace_root"] != workspace_root:
+                raise ValueError("Conversation belongs to another workspace")
+            rows = self._conn.execute(
+                """SELECT role, substr(content, 1, 1500) AS content, receipts_json
+                   FROM messages WHERE conversation_id = ? AND role IN ('user', 'assistant')
+                   ORDER BY rowid DESC LIMIT 6""",
+                (conversation_id,),
+            ).fetchall()
+        return [
+            {"role": row["role"], "content": row["content"], "receipts": json.loads(row["receipts_json"])}
+            for row in reversed(rows)
+        ]
+
     def delete_conversation(self, conversation_id: str) -> bool:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
@@ -297,6 +319,70 @@ class StudioStore:
                 {"target": target_path, "limit": limit},
             ).fetchall()
         return [row["source_path"] for row in rows]
+
+    def certified_ingest_runs(self, relative: str) -> Iterator[dict[str, Any]]:
+        """Stream matching runs newest first, including history before a failed retry."""
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                SELECT id FROM graph_runs
+                WHERE graph_id = 'wiki_ingest' AND status = 'certified'
+                  AND EXISTS (SELECT 1 FROM json_each(state_json, '$.source_hashes') WHERE key = ?)
+                ORDER BY updated_at DESC, rowid DESC
+                """,
+                (relative,),
+            )
+        try:
+            while True:
+                with self._lock:
+                    row = cursor.fetchone()
+                if row is None:
+                    break
+                run = self.get_graph_run(row["id"])
+                if run and run["status"] == "certified":
+                    yield run
+        finally:
+            with self._lock:
+                cursor.close()
+
+    def latest_ingest_runs(self, paths: list[str] | None = None) -> Iterator[dict[str, Any]]:
+        """Return only the latest relevant attempt per source, grouping shared runs.
+
+        An incremental no-op has no source_hashes and cannot supersede the
+        original receipt. A later failed or interrupted attempt does supersede it.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                WITH ranked AS (
+                    SELECT run.rowid AS run_row, source.key AS path,
+                           row_number() OVER (
+                               PARTITION BY source.key ORDER BY run.updated_at DESC, run.rowid DESC
+                           ) AS position
+                    FROM graph_runs AS run, json_each(run.state_json, '$.source_hashes') AS source
+                    WHERE run.graph_id = 'wiki_ingest'
+                      AND run.status IN ('certified', 'failed', 'interrupted')
+                      AND (:paths IS NULL OR source.key IN (SELECT value FROM json_each(:paths)))
+                ), latest AS (
+                    SELECT run_row, json_group_array(path) AS paths
+                    FROM ranked WHERE position = 1 GROUP BY run_row
+                )
+                SELECT run.id, run.status, run.state_json, latest.paths
+                FROM latest JOIN graph_runs AS run ON run.rowid = latest.run_row
+                """,
+                {"paths": None if paths is None else json.dumps(paths, ensure_ascii=False)},
+            )
+        try:
+            while True:
+                with self._lock:
+                    row = cursor.fetchone()
+                if row is None:
+                    break
+                yield {"id": row["id"], "status": row["status"], "state": json.loads(row["state_json"]),
+                       "paths": json.loads(row["paths"])}
+        finally:
+            with self._lock:
+                cursor.close()
 
     def list_graph_runs(self, *, graph_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:

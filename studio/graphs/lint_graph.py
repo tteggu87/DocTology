@@ -15,7 +15,9 @@ import uuid
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
-from studio.core.gates import file_digest
+from studio.core.extractors import companion_extracted_relpath
+from studio.core.gates import check_extraction, file_digest
+from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
 from studio.graphs.state import GraphEvent
 
@@ -327,14 +329,7 @@ class WikiLintGraph:
             return []
 
         issues: list[LintIssue] = []
-        certified_hashes: dict[str, str] = {}
-        if self.store is not None:
-            for run in self.store.list_graph_runs(graph_id="wiki_ingest", limit=200):
-                if run.get("status") != "certified":
-                    continue
-                st = run.get("state") or {}
-                for path, digest in (st.get("source_hashes") or {}).items():
-                    certified_hashes.setdefault(path, str(digest))
+        outcomes = source_outcomes(self.workspace_root, self.store) if self.store is not None else {}
 
         for dirpath, dirnames, filenames in os.walk(raw_dir, followlinks=False):
             cur = Path(dirpath)
@@ -348,12 +343,34 @@ class WikiLintGraph:
                 if fpath.is_symlink() or fpath.suffix.lower() not in _RAW_EXTS:
                     continue
                 rel = fpath.relative_to(self.workspace_root).as_posix()
+                if fpath.suffix.lower() == ".csv":
+                    companion = self.workspace_root / companion_extracted_relpath(rel)
+                    if not companion.is_symlink() and companion.is_file():
+                        # A converted CSV and its Markdown represent one source.
+                        continue
+                if error := check_extraction(self.workspace_root, rel):
+                    issues.append(LintIssue(
+                        code=error.partition(":")[0], severity="error", path=rel, detail=error,
+                    ))
+                    continue
                 try:
                     live_sha = file_digest(fpath)
-                except OSError:
+                except OSError as exc:
+                    issues.append(LintIssue(
+                        code="source_unavailable", severity="error", path=rel, detail=str(exc),
+                    ))
                     continue
-                cert_sha = certified_hashes.get(rel)
-                if cert_sha is None:
+                outcome = outcomes.get(rel)
+                if outcome and not outcome.certified:
+                    issues.append(
+                        LintIssue(
+                            code="source_needs_review",
+                            severity="warning",
+                            path=rel,
+                            detail="원문 반영이 완료되지 않았거나 반영된 문서가 없습니다. 원문 작업 보드에서 확인하세요.",
+                        )
+                    )
+                elif outcome is None:
                     issues.append(
                         LintIssue(
                             code="unprocessed_source",
@@ -362,7 +379,7 @@ class WikiLintGraph:
                             detail="아직 위키에 인증 반영되지 않은 신규 원문입니다.",
                         )
                     )
-                elif cert_sha != live_sha:
+                elif outcome.sha256 != live_sha:
                     issues.append(
                         LintIssue(
                             code="stale_source",

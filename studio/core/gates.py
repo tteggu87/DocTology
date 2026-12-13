@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from studio.core import extractors
+
 try:
     import fcntl as _fcntl
 except ModuleNotFoundError:  # Windows
@@ -201,6 +203,36 @@ class WriterLock:
         self.release()
 
 
+def check_extraction(workspace_root: Path, source: str) -> str | None:
+    """A valid Markdown hash alone cannot establish complete source extraction."""
+    if Path(source).suffix.lower() in extractors.CONVERTIBLE_SOURCE_EXTS:
+        return f"extraction_required: {source} — 원본을 가져온 뒤 .extracted.md 파일을 선택하세요."
+    try:
+        issues = extractors.extraction_issues(workspace_root, source)
+    except (OSError, ValueError) as exc:
+        return f"source_unavailable: {source} ({exc})"
+    if issues:
+        return f"extraction_incomplete: {source} ({', '.join(issues)}) — 원본을 확인하고 다시 추출하세요."
+    return None
+
+
+def check_source_freshness(workspace_root: Path, source_hashes: dict[str, str]) -> list[str]:
+    """Recheck both the exact ingest inputs and any originals they represent."""
+    errors = []
+    for source, expected in sorted(source_hashes.items()):
+        try:
+            path, relative = validate_source_path(workspace_root, source)
+            digest = file_digest(path)
+        except (OSError, ValueError) as exc:
+            errors.append(f"source_unavailable: {source} ({exc})")
+            continue
+        if expected != digest:
+            errors.append(f"stale_source: {relative} changed during run (expected {expected}, got {digest})")
+        elif error := check_extraction(workspace_root, relative):
+            errors.append(error)
+    return errors
+
+
 def check_target_freshness(
     workspace_root: Path,
     base_target_hashes: dict[str, str],
@@ -291,20 +323,8 @@ def verify_ingest_gates(
 ) -> tuple[GateResult, list[dict[str, Any]], str]:
     """Deterministic pure-Python verification of source freshness, unit coverage, and wiki structure."""
     root = Path(workspace_root).resolve()
-    errors: list[str] = []
+    errors = check_source_freshness(root, source_hashes)
     warnings: list[str] = []
-
-    # 1. Source freshness check (fail closed on mid-run raw mutations)
-    for src_rel, expected_hash in sorted(source_hashes.items()):
-        try:
-            src_abs, _ = validate_source_path(root, src_rel)
-            live_hash = file_digest(src_abs)
-            if live_hash != expected_hash:
-                errors.append(
-                    f"stale_source: {src_rel} changed during run (expected {expected_hash}, got {live_hash})"
-                )
-        except (OSError, ValueError) as exc:
-            errors.append(f"source_unavailable: {src_rel} ({exc})")
 
     # 2. Exact unit-set coverage accounting
     planned_by_id: dict[str, dict[str, Any]] = {}
@@ -331,6 +351,9 @@ def verify_ingest_gates(
 
         status = str(mapping.get("status") or "")
         src_rel = str(planned_by_id[uid]["sourcePath"])
+        if src_rel != mapping.get("sourcePath") or src_rel not in source_hashes:
+            errors.append(f"invalid_unit_source: {uid}")
+            continue
         mappings_by_source.setdefault(src_rel, []).append(mapping)
 
         if status == "projected":
@@ -367,7 +390,8 @@ def verify_ingest_gates(
             errors.append(f"missing_target_file: {norm_target}")
             continue
         try:
-            text = target_abs.read_text(encoding="utf-8")
+            raw = target_abs.read_bytes()
+            text = raw.decode("utf-8")
         except UnicodeDecodeError:
             errors.append(f"invalid_utf8: {norm_target}")
             continue
@@ -378,7 +402,7 @@ def verify_ingest_gates(
             errors.append(f"unclosed_frontmatter: {norm_target}")
         if not _H1_RE.search(text):
             errors.append(f"missing_h1_heading: {norm_target}")
-        checked_targets[norm_target] = file_digest(target_abs)
+        checked_targets[norm_target] = "sha256:" + hashlib.sha256(raw).hexdigest()
 
         # Check relative .md links inside wiki/ (ignoring fenced and inline code spans)
         stripped_text = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
@@ -414,6 +438,19 @@ def verify_ingest_gates(
     for src_rel, src_hash in sorted(source_hashes.items()):
         src_planned = [u for u in planned_units if u.get("sourcePath") == src_rel]
         src_maps = mappings_by_source.get(src_rel, [])
+        target_hashes = {}
+        reused = 0
+        for mapping in src_maps:
+            if mapping.get("status") != "projected":
+                continue
+            target = str(mapping.get("targetPath") or "")
+            if target in checked_targets:
+                target_hashes[target] = checked_targets[target]
+            if mapping.get("reusedFromRunId"):
+                reused += 1
+                if (target in written_targets or not mapping.get("reusedTargetSha256")
+                        or mapping["reusedTargetSha256"] != checked_targets.get(target)):
+                    errors.append(f"stale_reused_target: {target}")
         projected_count = sum(1 for m in src_maps if m.get("status") == "projected")
         omitted_count = sum(1 for m in src_maps if m.get("status") == "omitted")
         deferred_count = len(src_planned) - projected_count - omitted_count
@@ -429,6 +466,8 @@ def verify_ingest_gates(
                 "omittedUnits": omitted_count,
                 "deferredUnits": deferred_count,
                 "unitIds": [u["unitId"] for u in src_planned],
+                "targetHashes": target_hashes,
+                "reusedUnits": reused,
             }
         )
 

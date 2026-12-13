@@ -67,6 +67,28 @@ class TestStudioV2IngestGraph(unittest.TestCase):
         (root / "wiki").mkdir(parents=True)
         return root
 
+    def test_identical_sources_keep_separate_drafts_and_receipts(self) -> None:
+        root = self._make_workspace(self.enterContext(tempfile.TemporaryDirectory()))
+        sources = ["raw/a.md", "raw/b.md"]
+        for path in sources:
+            (root / path).write_text("# Same\n\nIdentical section.\n", encoding="utf-8")
+        store = StudioStore(root / "state" / "studio.db", workspace_root=root)
+        self.addCleanup(store.close)
+
+        def draft(req):
+            name = "a" if "Source: raw/a.md" in req.messages[-1].content else "b"
+            return json.dumps({"action": "project", "target_path": f"wiki/{name}.md", "markdown": f"# {name}\n"})
+
+        graph = WikiIngestGraph(root, CallableLLMClient(draft), store)
+        self.addCleanup(graph.close)
+        state = graph.start(sources)
+        self.assertEqual(state.status, "certified", state.gate_errors)
+        self.assertCountEqual(state.written_targets, ["wiki/a.md", "wiki/b.md"])
+        self.assertEqual(len({m["unitId"] for m in state.unit_mappings}), 2)
+        self.assertCountEqual([r["rawPath"] for r in state.coverage_receipts], sources)
+        for name in ("a", "b"):
+            self.assertEqual((root / f"wiki/{name}.md").read_text().strip(), f"# {name}")
+
     def test_parallel_fanout_pointer_only_state_and_certification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._make_workspace(tmp)

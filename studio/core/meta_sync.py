@@ -5,7 +5,7 @@ import datetime as dt
 import os
 from pathlib import Path, PurePosixPath
 import re
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 _H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
@@ -92,6 +92,7 @@ def sync_wiki_meta(
     quarantined_targets: list[dict[str, Any]] | None = None,
     diff_summary: list[dict[str, Any]] | None = None,
     conflicts: list[dict[str, Any]] | None = None,
+    write_text: Callable[[Path, str], None] = _atomic_write_text,
 ) -> list[str]:
     """Deterministically sync wiki/_meta/index.md, log.md, and ingest_reports/<run_id>.md.
 
@@ -136,7 +137,7 @@ def sync_wiki_meta(
                 new_index = new_index.rstrip() + "\n\n## Pages\n\n" + block + "\n"
         else:
             new_index = new_index.rstrip() + "\n"
-        _atomic_write_text(index_abs, new_index)
+        write_text(index_abs, new_index)
         updated_paths.append(index_rel)
 
     # 2. Sync wiki/_meta/log.md (prepend dated entry)
@@ -162,7 +163,7 @@ def sync_wiki_meta(
             new_log = new_log.rstrip() + f"\n\n{entry}\n"
         if not new_log.endswith("\n"):
             new_log += "\n"
-        _atomic_write_text(log_abs, new_log)
+        write_text(log_abs, new_log)
         updated_paths.append(log_rel)
 
     # 3. Write wiki/_meta/ingest_reports/<run_id>.md coverage receipt
@@ -173,19 +174,22 @@ def sync_wiki_meta(
         "---",
         f"title: Ingest Coverage Receipt ({safe_run_id})",
         "type: meta",
-        "status: certified",
+        "status: partial" if quarantined else "status: verified",
+        "verification_scope: studio_v2",
         f"run_id: {safe_run_id}",
         f"updated: {today}",
         "---",
         "",
         f"# Ingest Coverage Receipt: `{safe_run_id}`",
         "",
-        f"- Certified At (UTC): `{now_iso}`",
+        f"- Studio v2 structural checks (UTC): `{now_iso}`",
+        "- Full loop batch certification requires a separate llm-wiki-loop run.",
         f"- Execution Mode: `{'autonomous' if autonomous else 'standard'}`",
         f"- Auto-Repair Attempts: `{repair_attempts}`",
         f"- Auto-Merged Conflicts: `{len(conflict_list)}`",
         f"- Quarantined Targets: `{len(quarantined)}`",
         f"- Skipped Incremental Sources: `{len(skipped)}`",
+        f"- Reused Units: `{sum(r.get('reusedUnits', 0) for r in coverage_receipts)}`",
         f"- Corpus Fingerprint: `{corpus_fingerprint}`",
         "",
         "## Source Coverage",
@@ -226,7 +230,7 @@ def sync_wiki_meta(
             q_errors = "; ".join(str(e) for e in (q.get("errors") or []))
             lines.append(f"- `{q_target}`: {q_errors}")
     lines.append("")
-    _atomic_write_text(report_abs, "\n".join(lines))
+    write_text(report_abs, "\n".join(lines))
     updated_paths.append(report_rel)
 
     return updated_paths
