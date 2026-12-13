@@ -10,9 +10,11 @@ import hashlib
 import importlib.util
 from itertools import islice
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import stat
 import sys
 from typing import Any, Callable
 import unicodedata
@@ -20,6 +22,7 @@ import unicodedata
 from studio.core.query_terms import expanded_terms, identifier_span
 from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
+from studio.core.vector_search import semantic_candidates
 
 
 MAX_FILE_BYTES = 2_000_000
@@ -317,7 +320,7 @@ class WikiBootstrapBinding:
                 return [], None
             with closing(mod.open_current_index(workspace_root)) as conn:
                 args = argparse.Namespace(query=query, limit=max(limit * 2, 12))
-                rows = mod.semantic_candidates(conn, args, config, frozenset())
+                rows = semantic_candidates(conn, args, config, mod)
                 return list(rows or []), None
         except Exception as exc:
             return [], f"ONNX 의미 검색 폴백: {exc}"
@@ -436,15 +439,35 @@ class UnifiedRetrieval:
                 rel = single.relative_to(self.workspace_root).as_posix()
                 if self._admitted_relatives_for_path(rel):
                     found[rel] = single
-        for base in roots:
-            if not base.exists() or base.is_symlink() or not base.is_dir():
-                continue
-            for path in base.rglob("*.md"):
-                if not self._is_safe_regular_file(path):
+        # Admission is a discovery hint. Check each directory once and only stat
+        # Markdown entries. Every subsequent open still revalidates the live path.
+        pending = list(roots)
+        while pending:
+            base = pending.pop()
+            try:
+                if base.is_symlink() or not base.resolve(strict=True).is_relative_to(self.workspace_root):
                     continue
-                rel = path.relative_to(self.workspace_root).as_posix()
-                if self._admitted_relatives_for_path(rel):
-                    found[rel] = path
+                if any(p.is_symlink() for p in base.parents if p.is_relative_to(self.workspace_root)):
+                    continue
+                with os.scandir(base) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                pending.append(Path(entry.path))
+                                continue
+                            if not entry.name.endswith(".md"):
+                                continue
+                            info = entry.stat(follow_symlinks=False)
+                            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                                continue
+                            path = Path(entry.path)
+                            rel = path.relative_to(self.workspace_root).as_posix()
+                            if self._admitted_relatives_for_path(rel):
+                                found[rel] = path
+                        except OSError:
+                            continue
+            except (OSError, RuntimeError):
+                continue
         return DocumentInventory(self, dict(sorted(found.items())))
 
     def _request_inventory(self, inventory: DocumentInventory | None) -> DocumentInventory:
