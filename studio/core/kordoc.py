@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any
 
@@ -23,7 +24,12 @@ def _engine() -> tuple[str, str | None, Path | None]:
     if configured.lower() == "off":
         return "kordoc-disabled", None, None
     package = Path(configured).expanduser() if configured else _DEFAULT_PACKAGE
-    node = shutil.which("node")
+    if getattr(sys, "frozen", False):
+        bundled = Path(sys._MEIPASS) / "node" / ("node.exe" if os.name == "nt" else "node")
+        node = str(bundled) if bundled.is_file() and not bundled.is_symlink() else None
+        package = _DEFAULT_PACKAGE
+    else:
+        node = shutil.which("node")
     unavailable = ("kordoc-unavailable", None, None)
     entry = package / "dist" / "index.js"
     if not node or not package.is_absolute() or not entry.is_file():
@@ -63,7 +69,8 @@ def extract_kordoc(path: Path, ext: str) -> dict[str, Any]:
             worker = subprocess.run(
                 [node, "--max-old-space-size=384", str(_BRIDGE), str(entry), ext, str(_MAX_OUTPUT)],
                 stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=sandbox,
-                env={**env, "KORDOC_NO_HANCOM": "1"}, timeout=_TIMEOUT, check=True,
+                env={**env, "KORDOC_NO_HANCOM": "1"},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=_TIMEOUT, check=True,
             )
     except subprocess.TimeoutExpired as exc:
         raise ValueError("kordoc PARSE_TIMEOUT") from exc

@@ -1,0 +1,54 @@
+name: Studio Windows installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          architecture: x64
+      - name: Install the CPU runtime and packaging tools
+        run: python -m pip install -r packaging/requirements.txt
+      - name: Build the model-free backend
+        run: python packaging/build_backend.py
+      - name: Exercise the backend without a system Python or Node on PATH
+        run: python packaging/smoke_backend.py
+      - name: Test the Rust host with its bundled backend
+        working-directory: desktop
+        run: cargo test --locked -- --include-ignored
+      - name: Build x64 NSIS and MSI installers
+        working-directory: desktop
+        run: npx --yes @tauri-apps/cli@2.13.1 build --config tauri.release.conf.json --bundles nsis,msi
+      - name: Check both formats and smoke-test installed resources
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem desktop/target/release/bundle/nsis/*-setup.exe)
+          $msi = @(Get-ChildItem desktop/target/release/bundle/msi/*.msi)
+          if ($setup.Count -ne 1 -or $msi.Count -lt 1) { throw 'Expected NSIS and MSI installers' }
+          $target = Join-Path $env:RUNNER_TEMP 'studio-installed'
+          $install = Start-Process -FilePath $setup[0].FullName -ArgumentList '/S', "/D=$target" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exited with $($install.ExitCode)" }
+          if (!(Test-Path "$target/doctology-desktop.exe")) { throw 'Desktop host missing' }
+          python packaging/smoke_backend.py --output "$target/backend"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DocTology-Studio-Windows-x64
+          if-no-files-found: error
+          path: |
+            desktop/target/release/bundle/nsis/*-setup.exe
+            desktop/target/release/bundle/msi/*.msi

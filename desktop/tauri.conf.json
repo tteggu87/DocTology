@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "DocTology Studio",
+  "version": "0.1.0",
+  "identifier": "io.github.tteggu87.doctology",
+  "build": { "frontendDist": "fallback" },
+  "app": {
+    "windows": [],
+    "security": { "capabilities": [] }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": { "installMode": "currentUser", "languages": ["English", "Korean"], "displayLanguageSelector": true }
+    }
+  }
+}

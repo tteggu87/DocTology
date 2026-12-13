@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import webbrowser
 
 from studio.api.server import StudioServerApp, create_server
@@ -41,11 +42,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Default model name",
     )
     parser.add_argument("--reasoning-effort", help="Default reasoning effort for model requests")
+    parser.add_argument("--desktop", action="store_true", help="Exit when the desktop host closes its input pipe")
     parser.add_argument("--open", action="store_true", help="Open Studio v2 in the default web browser")
     parser.add_argument("--lint", action="store_true", help="Run WikiLintGraph once in headless mode and exit")
     parser.add_argument("--json", action="store_true", help="Output JSON when running with --lint")
     args = parser.parse_args(argv)
 
+    if args.desktop:
+        # The host owns the lifetime, endpoint, and window. Never launch a
+        # second browser or inherit another process's model overrides.
+        if not Path(args.root).is_dir():
+            parser.error("Select an existing workspace folder")
+        args.open = False
+        args.port = 0
+        for key in list(os.environ):
+            if key.startswith("WIKI_ONNX_") or key in ("WIKI_TOKENIZER", "STUDIO_RERANK"):
+                os.environ.pop(key, None)
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
     workspace_root = Path(args.root).resolve()
     resolved_mode = resolve_mode(workspace_root, args.mode)
 
@@ -83,7 +97,15 @@ def main(argv: list[str] | None = None) -> int:
     actual_port = server.server_port
     url = f"http://127.0.0.1:{actual_port}"
     active_graphs = ", ".join(g["id"] for g in app.registry.list_specs(mode=resolved_mode))
-    print(f"DocTology Studio v2 ({resolved_mode}) listening on {url}")
+    print(f"DocTology Studio v2 ({resolved_mode}) listening on {url}", flush=True)
+    if args.desktop:
+        def monitor_parent():
+            try:
+                while os.read(sys.stdin.fileno(), 1024):
+                    pass
+            finally:
+                server.shutdown()
+        threading.Thread(target=monitor_parent, name="studio-desktop-parent", daemon=True).start()
     print(f"Workspace root: {app.workspace_root}")
     print(f"Active graphs: {active_graphs}")
     if args.open:
