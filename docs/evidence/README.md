@@ -1,5 +1,7 @@
 # Evidence
 
+- [2026-12-13 Studio token windows, source context and warning calibration](2026-12-13-studio-passages.md)
+
 - [2026-12-13 Studio first-result failures, CLI and vector contribution](2026-12-13-studio-first-hit.md)
 
 - [2026-12-13 Studio v2 work documents, first-result hits and warning checks](2026-12-13-studio-work-search.md)
