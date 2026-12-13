@@ -81,6 +81,7 @@ _METRICS = frozenset("순위 평균 중앙값 최대값 최댓값 최솟값 최�
 # Additional common terms for attributes and operations in read prose.
 # Keep these local to triage: they do not change ranking or expand a search.
 _ATTRIBUTES = {
+    "열기": "open opening", "프로젝트": "project projects",
     "위치": "location anchor", "엑셀": "excel xlsx", "한글": "hwp hwpx korean",
     "시험": "test tests testing", "검사": "check checks", "계획": "plan planning",
     "프로세스": "process", "설치": "install installation", "이벤트": "event events",

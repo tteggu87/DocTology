@@ -132,6 +132,11 @@ class EvidenceCheckTests(unittest.TestCase):
         result = assess_evidence("How many seconds for server network drives?", docs)
         self.assertEqual(result["reason"], "qualified_request")
 
+    def test_partial_project_context_allows_a_cautious_answer(self):
+        docs = evidence("Open the project folder in a new window.")
+        query = "폴더 열기 도중 다른 프로젝트로 옮기면 이전 화면이 남는 이유가 뭔가요?"
+        self.assertEqual(assess_evidence(query, docs)["status"], "uncertain")
+
     def test_totals_are_not_individual_measurements(self):
         docs = evidence("서버 설정 변경 시간은 총 42초입니다.")
         for query in ("서버 설정 변경 시간은 각각 몇 초야?", "서버 설정 변경을 시간순으로 정리해 줘"):
