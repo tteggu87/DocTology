@@ -12,6 +12,16 @@ Studio v2는 로컬 위키에서 질문에 답하고, 원문을 위키에 반영
 
 위키의 `state/retrieval_config.json`에는 활성 연결 정보, `state/studio_embedding_profiles.json`에는 이름별 연결과 사용 여부를 보관합니다. 두 파일 모두 로컬 경로가 들어가므로 공유하지 마세요. 브라우저 실행기의 환경 변수는 저장한 값보다 우선하며 데스크톱은 임베딩 환경 변수를 상속하지 않습니다.
 
+### 적용 전에 두 모델 비교하기
+
+소스 저장소의 [비교 도구](../scripts/compare_studio_models.py)에 현재 위키의 [평가용 질문](../benchmarks/studio_real/README.md)과 후보 프로필 이름을 전달합니다. 아래 명령은 현재 모델과 저장한 후보를 비교합니다.
+
+```sh
+.venv/bin/python scripts/compare_studio_models.py --root /path/to/wiki --questions /path/to/questions.jsonl --candidate "후보 B"
+```
+
+`--baseline`을 추가하면 두 저장 프로필을 직접 지정할 수 있습니다. 도구는 별도의 임시 작업 공간 두 곳에 같은 문서를 복사하고 각 모델로 다시 색인해 검색 정확도와 처리 시간을 비교합니다. 임시 파일을 위한 여유 공간이 필요합니다. 비교 결과는 자동으로 적용되지 않으며 LLM과 리랭커를 호출하지 않습니다.
+
 ## 실행
 
 저장소 루트에서 Python 3.12로 다음 명령을 실행합니다. Windows에서는 첫 줄에 `py -3.12`를 사용하고 아래 `.venv/bin/python`을 `.venv\Scripts\python.exe`로 바꾸세요.
