@@ -71,6 +71,77 @@ class EvidenceCheckTests(unittest.TestCase):
         other = evidence("다른 문서", "wiki/other.md")
         self.assertEqual(assess_evidence("그건?", other, history=history)["status"], "insufficient")
 
+    def test_local_concepts_can_cover_a_natural_question(self):
+        items = evidence("The dashboard shows each server configuration change.")
+        query = "서버 설정 변경이 대시보드에 어떻게 반영되는지 쉽게 알려줘"
+        result = assess_evidence(query, items)
+        self.assertEqual((result["status"], result["reason"]), ("supported", "local_overlap"))
+        self.assertLess(result["matchedTermCount"], result["termCount"])
+        for prompt in ("서버 설정 변경 방법은?", "How does the dashboard server configuration work?"):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(assess_evidence(prompt, items)["status"], "supported")
+
+    def test_words_in_different_spans_and_repeated_synonyms_do_not_combine(self):
+        query = "서버 설정 변경이 대시보드에 어떻게 반영되는지 쉽게 알려줘"
+        for items in (
+            {**evidence("Server configuration."), **evidence("Dashboard change.", "wiki/other.md")},
+            evidence("Server configuration." + " filler" * 200 + " Dashboard change."),
+            evidence("Settings config configuration. Server server."),
+        ):
+            self.assertEqual(assess_evidence(query, items)["status"], "uncertain")
+        for label, body, other in (("AB-31", "AB-31", "AB-32"), ("3.13", "Widget 3.13", "Widget 3.12")):
+            items = {**evidence(body), **evidence(other + " server configuration", "wiki/other.md")}
+            self.assertEqual(assess_evidence(label + " server configuration", items)["status"], "uncertain")
+
+    def test_detailed_requests_need_more_than_related_terms(self):
+        items = evidence("서버 설정 변경은 대시보드에 표시됩니다. 이전 기록은 총 12건입니다.")
+        for query in (
+            "서버 설정 변경 기록을 항목별로 나열해 줘.",
+            "서버 설정 변경 기록의 가격은 얼마야?",
+            "서버 설정 변경에 따른 평균 지연 시간은 얼마야?",
+            "서버 설정 변경 기록에서 승인자는?",
+            "서버 설정 변경 기록이 대시보드에 표시되지 않나요?",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(assess_evidence(query, items)["status"], "uncertain")
+        for query, text in (
+            ("Is cache refresh disabled?", "Cache refresh is enabled."),
+            ("cache refresh status", "Cache refresh status is unknown."),
+            ("What is the server port number?", "The server reported 32 requests."),
+        ):
+            self.assertEqual(assess_evidence(query, evidence(text))["status"], "uncertain")
+
+    def test_requested_numbers_and_units_are_not_inferred_from_dates_or_counts(self):
+        query = "서버 설정 변경이 대시보드에 반영되기까지 몇 초 걸렸어?"
+        for suffix in ("Updated 2026-01-07.", "12 calls.", "12 ms."):
+            items = evidence("Dashboard server settings changed. " + suffix)
+            self.assertEqual(assess_evidence(query, items)["reason"], "missing_quantity")
+        items = evidence("Dashboard server settings changed in 12 seconds.")
+        self.assertEqual(assess_evidence(query, items)["status"], "supported")
+        self.assertEqual(assess_evidence("서버 설정 변경이 13초 걸렸어?", items)["status"], "uncertain")
+        self.assertEqual(assess_evidence("server 1.2 seconds", items)["status"], "uncertain")
+        self.assertEqual(assess_evidence("Python 3.13", evidence("Python 3.130"))["reason"], "missing_identifier")
+
+    def test_quantity_cannot_cross_a_version_row_or_ignore_a_disclaimer(self):
+        query = "How many seconds for server v3.12?"
+        docs = evidence("server v3.12 | pending\nserver v3.13 | 7 seconds")
+        self.assertEqual(assess_evidence(query, docs)["status"], "uncertain")
+        docs = evidence("server v3.12 | 4 seconds\nserver v3.13 | 7 seconds")
+        self.assertEqual(assess_evidence(query, docs)["status"], "supported")
+        docs = evidence("Server | 4 seconds. Local storage only, not a speed\nclaim for network drives.")
+        result = assess_evidence("How many seconds for server network drives?", docs)
+        self.assertEqual(result["reason"], "qualified_request")
+
+    def test_totals_are_not_individual_measurements(self):
+        docs = evidence("서버 설정 변경 시간은 총 42초입니다.")
+        for query in ("서버 설정 변경 시간은 각각 몇 초야?", "서버 설정 변경을 시간순으로 정리해 줘"):
+            self.assertEqual(assess_evidence(query, docs)["reason"], "qualified_request")
+
+    def test_incidental_korean_words_are_not_a_topic(self):
+        query = "단풍나무 가지를 잘라낼 때는 어떤 순서로 작업해야 하나요?"
+        items = evidence("문서 순서로 검색합니다. 인덱스 갱신 작업을 할 때는 미리 점검해야 합니다.")
+        self.assertEqual(assess_evidence(query, items)["status"], "insufficient")
+
 
 class EvidenceChatTests(unittest.TestCase):
     def setUp(self):
@@ -119,6 +190,17 @@ class EvidenceChatTests(unittest.TestCase):
         prompt = self.calls[0].messages[0].content
         self.assertIn("Start with the limitations", prompt)
         self.assertIn("Do not guess", prompt)
+
+    def test_live_warnings_follow_local_coverage_and_preserve_the_prompt(self):
+        (self.root / self.path).write_text("# Settings\nDashboard server settings changed.\n")
+        state, check = self.ask("서버 설정 변경이 대시보드에 어떻게 반영되는지 쉽게 알려줘")
+        self.assertEqual((check["status"], check["citationStatus"]), ("supported", "verified"))
+        self.assertFalse(state.warnings)
+        self.assertIn("Do not guess", self.calls[-1].messages[0].content)
+        state, check = self.ask("서버 설정 변경이 대시보드에 반영되기까지 몇 초 걸렸어?")
+        self.assertEqual((check["status"], check["reason"]), ("uncertain", "missing_quantity"))
+        self.assertTrue(any("수치" in s for s in state.warnings))
+        self.assertIn("Start with the limitations", self.calls[-1].messages[0].content)
 
     def test_uncited_invalid_and_mixed_answers_have_distinct_status_and_warnings(self):
         for answer, expected in (("March.", "uncited"), ("[Gone](wiki/gone.md)", "invalid"),

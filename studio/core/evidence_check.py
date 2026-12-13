@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from math import ceil
 from typing import TYPE_CHECKING
 
 from studio.core.query_terms import identifier_matches, particle_base
@@ -20,8 +21,12 @@ if TYPE_CHECKING:
 # Preserve a spaced acronym + number as one code, but not e.g. "budget 2026".
 _TOKEN = re.compile(r"\b[A-Z]{2,32} [0-9]{2,20}[가-힣]*\b|\w+(?:-\w+)*")
 _LITERAL = re.compile(
-    r"(?<![a-z0-9_-])(?:--[a-z][a-z0-9_-]{2,63}|v?\d{1,4}\.\d{1,4}\.\d{1,4}(?:\.\d{1,4})?)"
+    r"(?<![a-z0-9_-])(?:--[a-z][a-z0-9_-]{2,63}|v?\d{1,4}(?:\.\d{1,4}){1,3})"
     r"(?![a-z0-9_-]|\.\d)", re.ASCII,
+)
+_DECIMAL_UNIT = re.compile(
+    r"\s*(?:%|초|분|시간|건|개|원|억|명|일|달|배|개월|년|점|밀리초|"
+    r"(?:[kmgt]?b|m?s|minutes?|seconds?|hours?|days?|percent)\b)"
 )
 _COMPOUND = re.compile(r"(?<![a-z0-9_-])[a-z][a-z0-9]{1,30}(?:[-_][a-z0-9]{1,48}){2,10}(?![a-z0-9_-])")
 _HEX = re.compile(r"(?<![a-z0-9])[a-f0-9]{7,64}(?![a-z0-9])")
@@ -32,12 +37,179 @@ _GENERIC = frozenset(
     "versus overview summary summarize structure wiki documents document source sources all files "
     "위키 문서 자료 파일 전체 요약 요약해줘 요약해주세요 개요 구조 목록 내용 원문 출처 근거 비교 각각 차이 설명 설명해줘 "
     "어떻게 무엇 무엇인가 무슨 어떤 언제 어디 왜 뭐야 알려줘 알려주세요 찾아줘 해줘 대한 대해 "
-    "한 할 수 때 몇 또 좀 다 된 되는 중 등 이 그 저 있는 있어 있나 인가 가능해 했어 어떤지".split()
+    "한 할 수 때 몇 또 좀 다 된 되는 중 등 이 그 저 있는 있어 있나 인가 가능해 했어 어떤지 "
+    "줘 알려 알려줄래 정리해 설명해 설명해주세요 보여줘 확인해 알려줄래요 "
+    "describe briefly could would should work works used using many much".split()
 )
 _FOLLOW_UP = re.compile(
     r"^(?:그(?:건|것|럼|러면|래서|\s)|이어서|계속|다음|더\s|왜\b|"
     r"(?:then|that|this|it|continue|next|why|more|and|what about)\b)"
 )
+
+# A lexical match cannot distinguish a condition from its opposite or
+# reconstruct an individual observation from a published aggregate.
+_QUALIFIED = re.compile(
+    r"않|없|못한|못했|없이|제외|아니|(?:^|\s)안\s|(?:켠|켜면|끄면|끄고|끈)\b|비활성|활성화|"
+    r"\b(?:not|never|without|except|excluding|disabled?|enabled?|no)\b|"
+    r"별로|각각|나열|순서대로|순으로|\s중(?:에서)?\s|가장\s|최[댓솟]값|정확[한히]|원문[을은]?\s*(?:그대로|인용|보여|가져)|전체\s*경로|"
+    r"몇[^?]{1,45}몇|차이[가는를]?\s*얼마|\bhow (?:much )?(?:faster|slower|higher|lower)\b|"
+    r"(?:중|가운데|중에서)\s.{0,36}(?:몇|얼마)|(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)\s*(?:개|건|명|회)[로가를씩의 ]|"
+    r"\b(?:each|per|breakdown|exact|verbatim|individual|slowest|fastest)\b"
+)
+_ASK_VALUE = re.compile(
+    r"몇|얼마|\s(?:수|개수|횟수)(?:[를는가와의]|\b)|중앙값|평균|합계|번호|"
+    r"\b(?:how (?:much|many|long)|number|count|median|average|total|duration)\b"
+)
+_NUMBER = re.compile(r"(?<![a-z0-9_.-])\d+(?:,\d{3})*(?:\.\d+)?(?![\d_]|[.-]\d)")
+_NUMBER_WORD = re.compile(r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen)\b")
+_UNITS = (
+    (r"몇\s*초|\bseconds?\b", r"\d\s*(?:초|s(?:ec(?:onds?)?)?\b)"),
+    (r"(?:몇\s*)?밀리초|\bms|\bmilliseconds?\b", r"\d\s*(?:밀리초|ms\b|milliseconds?\b)"),
+    (r"몇\s*(?:%|퍼센트)|\bwhat percent", r"\d\s*(?:%|퍼센트|percent)"),
+    (r"몇\s*바이트|\bhow many bytes", r"\d\s*(?:바이트|bytes?\b)"),
+    (r"몇\s*분|\bminutes?\b", r"\d\s*(?:분|min(?:utes?)?\b)"),
+    (r"몇\s*시간|\bhours?\b", r"\d\s*(?:시간|h(?:ours?)?\b)"),
+    (r"포트\s*번호|\bport number", r"(?:\bport\b|포트)\D{0,12}\d{1,5}\b|:\d{2,5}\b"),
+)
+_UNAVAILABLE = re.compile(
+    r"기록되지 않|확인되지 않|미확인|확인 불가|자료가 없|"
+    r"\bnot (?:a |an )?(?:speed\s+|performance\s+)?(?:claim|estimate|prediction|benchmark)\b|"
+    r"\b(?:unverified|unknown|not (?:recorded|available|documented|tested|measured))\b"
+)
+_METRICS = frozenset("순위 평균 중앙값 최대값 최댓값 최솟값 최소값 가격 비용 예산 일정 날짜 유사도 비율 정확도".split())
+
+# Additional common terms for attributes and operations in read prose.
+# Keep these local to triage: they do not change ranking or expand a search.
+_ATTRIBUTES = {
+    "위치": "location anchor", "엑셀": "excel xlsx", "한글": "hwp hwpx korean",
+    "시험": "test tests testing", "검사": "check checks", "계획": "plan planning",
+    "프로세스": "process", "설치": "install installation", "이벤트": "event events",
+    "네트워크": "network", "무선": "wireless", "원격": "remote", "이동식": "removable",
+    "읽기": "read reads reading", "읽은": "read reads", "호출": "call calls", "권한": "permissions",
+    "포트": "port ports", "바이트": "byte bytes", "자산": "asset assets", "스크립트": "script scripts",
+    "브리지": "bridge", "클라이언트": "client", "배치": "batch", "분기": "branch branches",
+    "순위": "rank ranking", "단어": "word token", "정수": "integer", "본문": "body bodies",
+    "스캔": "scan", "지문": "fingerprint fingerprints", "마크다운": "markdown",
+    "접근성": "access accessibility", "미디어": "media", "재사용": "reuse reused",
+    "타이머": "timer timers", "자원": "resource resources", "서버": "servers",
+    "평균": "average mean", "중앙값": "median", "유사도": "similarity",
+    "예산": "budget", "비용": "cost", "가격": "price", "일정": "schedule",
+    "최대값": "maximum max", "최소값": "minimum min", "정확도": "accuracy", "비율": "ratio rate",
+}
+
+
+def _literals(text: str) -> set[str]:
+    # A decimal with a unit is a measurement, not a version identifier.
+    return {m[0].removeprefix("v") for m in _LITERAL.finditer(text)
+            if not (m[0][0].isdigit() and m[0].count(".") == 1 and _DECIMAL_UNIT.match(text, m.end()))}
+
+
+def _groups(words: list[str]) -> list[set[str]]:
+    """One vote per concept, even if phrasing repeats a synonym."""
+    groups: list[set[str]] = []
+    for word in words:
+        if len(word) < 2 or word[0].isdigit():
+            continue
+        choices = {word}
+        for group in concepts(word):
+            choices.update(group.split())
+        choices.update(_ATTRIBUTES.get(word, "").split())
+        for existing in groups:
+            if existing & choices:
+                existing.update(choices)
+                break
+        else:
+            groups.append(choices)
+    return groups
+
+
+def _numbers(text: str) -> set[str]:
+    return {n.replace(",", "") for n in _NUMBER.findall(text)}
+
+
+def _incidental(words: list[str], passages: dict[str, str], text: str) -> bool:
+    """Scattered short Korean words (often verb endings) are weak topic evidence."""
+    if len(words) < 5 or any(w[0].isdigit() for w in words) or _different_scripts(words, text):
+        return False
+    translated = concepts(" ".join(words))
+    if len(translated) >= 2 or any(w in _ATTRIBUTES or w.isascii() for w in words):
+        return False
+    if any(len(w) >= 3 and not w.endswith("별") and w in text for w in words):
+        return False
+    return not any(sum(len(w) >= 2 and w in body for w in words) >= ceil(len(words) / 2)
+                   for body in passages.values())
+
+
+def _local_support(query: str, words: list[str], passages: dict[str, str], codes: list[str],
+                   *, complete: bool) -> str:
+    """Require distinct query concepts and requested values in the same read window."""
+    if _QUALIFIED.search(query):
+        return "qualified_request"
+    if not words:
+        return "missing_quantity" if _ASK_VALUE.search(query) else "term_overlap"
+    literals = _literals(query)
+    numbers = _numbers(query) - literals
+    units = [pattern for request, pattern in _UNITS if re.search(request, query)]
+    quantitative = bool(_ASK_VALUE.search(query) or units)
+    groups = _groups(words)
+    # Only allow partial wording in a longer Korean question. Keep every
+    # explicit Latin name and preserve short requests for multiple attributes.
+    latin = {w for w in words if w.isascii() and w[0].isalpha()}
+    known = [g for g in groups if any(s.isascii() for s in g)]
+    if not complete and (len(words) < 5 or not re.search("[가-힣]", query)):
+        return "partial_overlap"
+    # Require a majority of the translatable terms plus a floor on coverage
+    # of the whole question. One explicit number may supply a third signal.
+    floor = min(len(known), max(2, ceil(len(known) * .6)))
+    coverage = .30 if len(known) >= 3 else .40
+    threshold = len(groups) if complete else max(3, ceil(len(groups) * coverage))
+    attribute = re.search(r"([가-힣]{2,})(?:은|는|이|가|을|를)\s*(?:뭐|얼마|몇|알려|찾아|무엇|[?]|$)", query)
+    reason = "partial_overlap"
+    width = 480 if units else 960
+    # A specific initial noun may be the only named subject of a long question.
+    topic = groups[0] if groups and groups[0] not in known and len(words[0]) >= 3 else None
+    for text in passages.values():
+        for start in range(0, len(text), width // 2):
+            span = text[start:start + width]
+            tokens = set(re.findall(r"[a-z0-9]+", span))
+            tokens.update(_TOKEN.findall(span))
+            if (not latin.issubset(tokens) or any(not identifier_matches(code, span) for code in codes)
+                    or (literals and not literals.issubset(_literals(span)))):
+                continue
+            hits = [g for g in groups if g & tokens or any(not s.isascii() and s in span for s in g)]
+            # Preserve the question's topic. A cluster of generic verbs and
+            # familiar product words can otherwise pass for an unrelated subject.
+            if not complete and (topic and topic not in hits or not any(g in hits for g in groups[:2])):
+                continue
+            if not complete and sum(g in known for g in hits) < floor:
+                continue
+            if len(hits) + int(bool(numbers) and not complete) < threshold:
+                continue
+            if attribute and attribute[1] in words and not any(attribute[1] in g for g in hits):
+                continue
+            if any(g & _METRICS and g not in hits for g in groups):
+                continue
+            if quantitative and any(g & {"network", "wireless", "remote", "removable"} and g not in hits
+                                    for g in groups):
+                continue
+            values = _numbers(span)
+            if (not numbers.issubset(values) or any(not re.search(unit, span) for unit in units)
+                    or (quantitative and not (values - numbers or _NUMBER_WORD.search(span)))):
+                reason = "missing_quantity"
+                continue
+            # A neighbouring version in another table row may own the
+            # number. Never join its value to the requested release.
+            if units and literals and _literals(span) - literals and not any(
+                literals.issubset(_literals(line)) and all(re.search(unit, line) for unit in units)
+                for line in span.splitlines()
+            ):
+                reason = "missing_quantity"
+                continue
+            if _UNAVAILABLE.search(span):
+                reason = "qualified_request"
+                continue
+            return "term_overlap" if complete else "local_overlap"
+    return reason
 
 
 def _terms(query: str) -> tuple[list[str], list[str]]:
@@ -49,6 +221,10 @@ def _terms(query: str) -> tuple[list[str], list[str]]:
             codes.setdefault(term, None)
         elif token.casefold() not in _GENERIC and term not in _GENERIC and len(words) < 36:
             words.setdefault(term, None)
+    if len(words) >= 4:
+        # Only discard a generic request for instructions after the query
+        # supplies enough other words to describe a specific operation.
+        words.pop("방법", None)
     return list(words), list(codes)
 
 
@@ -80,9 +256,9 @@ def assess_evidence(
     codes = [code for code in codes if code not in hashes]
     missing = [code for code in codes if not identifier_matches(code, text)]
     # Do not accept --dry-run for --dry or version 2.3.40 for 2.3.4.
-    requested = {s.removeprefix("v") for s in _LITERAL.findall(norm)}
+    requested = _literals(norm)
     if requested:
-        actual = {s.removeprefix("v") for s in _LITERAL.findall(text)}
+        actual = _literals(text)
         missing.extend(sorted(requested - actual))
     identifiers = {s for s in _COMPOUND.findall(norm) if any(c.isdigit() for c in s)}
     if identifiers:
@@ -99,7 +275,7 @@ def assess_evidence(
     def has_signal(word: str) -> bool:
         if word.isascii():
             return word in tokens
-        return word in text or any(t in tokens for g in concepts(word) for t in g.split())
+        return word in text or any(t in tokens for g in (*concepts(word), _ATTRIBUTES.get(word, "")) for t in g.split())
 
     hits = sum(has_signal(word) for word in words)
     count = len(codes) + len(words) + len(requested) + len(identifiers)
@@ -113,15 +289,16 @@ def assess_evidence(
         return decision("insufficient", "no_excerpts")
     if missing:
         return decision("insufficient", "missing_identifier")
-    if matched and matched == count:
-        return decision("supported", "term_overlap")
     # One coincidental word among many unrelated terms cannot justify a
     # confident response. Retain follow-ups, filenames and language bridges.
-    if (matched <= 1 and count >= 5 and not (history or codes or identifiers or requested)
-            and ".md" not in norm and not concepts(norm) and not _different_scripts(words, text)):
+    if (not (history or codes or identifiers or requested) and ".md" not in norm
+            and ((matched <= 2 and _incidental(words, passages, text))
+                 or (matched <= 1 and count >= 5 and not concepts(norm) and not _different_scripts(words, text)))):
         return decision("insufficient", "no_overlap")
     if matched:
-        return decision("uncertain", "partial_overlap")
+        reason = _local_support(norm, words, passages, codes, complete=matched == count)
+        status = "supported" if reason in ("term_overlap", "local_overlap") else "uncertain"
+        return decision(status, reason)
     if intent == "overview" and not count:
         return decision("supported", "overview")
     if history and history[-1].get("role") == "assistant" and _FOLLOW_UP.search(query.strip().casefold()):

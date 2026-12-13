@@ -429,7 +429,11 @@ class WikiChatGraph:
             yield GraphEvent("token", {"text": state.draft_answer, "provisional": True})
             return
         if check["status"] == "uncertain":
-            state.warnings.append("읽은 발췌문과 질문의 일치 여부가 불확실합니다. 인용된 원문을 확인해 주세요.")
+            caution = {
+                "missing_quantity": "읽은 발췌문에서 요청한 수치나 단위를 확인하기 어렵습니다.",
+                "qualified_request": "발췌문이 질문의 세부 조건까지 뒷받침하는지 불확실합니다.",
+            }.get(check["reason"], "읽은 발췌문과 질문의 일치 여부가 불확실합니다.")
+            state.warnings.append(f"{caution} 인용된 원문을 확인해 주세요.")
         messages = self._build_messages(state, excerpts, history)
         request = LLMRequest(messages=messages, model=state.model, reasoning_effort=reasoning_effort)
         chunks: list[str] = []
