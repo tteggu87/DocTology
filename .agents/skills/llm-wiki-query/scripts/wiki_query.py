@@ -35,6 +35,14 @@ def _norm(value: str) -> str:
     return unicodedata.normalize("NFKC", value).casefold()
 
 
+def _model_paths(config: argparse.Namespace) -> tuple[Path | None, Path | None]:
+    """Use the bootstrap's resolved paths and preserve older bindings."""
+    return (
+        getattr(config, "model_path", None) or getattr(config, "onnx_model", None),
+        getattr(config, "tokenizer_path", None) or getattr(config, "onnx_tokenizer", None),
+    )
+
+
 def _extract_terms(query: str) -> list[str]:
     norm = _norm(query)
     raw_terms = [part.strip() for part in re.split(r"[\s,.;:!?/()\[\]{}\"'`]+", norm) if part.strip()]
@@ -81,7 +89,7 @@ class ReadOnlyVault:
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = Path(repo_root).resolve()
 
-    def _is_safe_file(self, path: Path) -> bool:
+    def _is_safe_file(self, path: Path, *, max_bytes: int | None = MAX_FILE_BYTES) -> bool:
         try:
             if path.is_symlink():
                 return False
@@ -93,7 +101,7 @@ class ReadOnlyVault:
             resolved = path.resolve(strict=True)
             if not resolved.is_relative_to(self.repo_root) or not resolved.is_file():
                 return False
-            return resolved.stat().st_size <= MAX_FILE_BYTES
+            return max_bytes is None or resolved.stat().st_size <= max_bytes
         except OSError:
             return False
 
@@ -123,7 +131,8 @@ class ReadOnlyVault:
         return dict(sorted(found.items()))
 
     def _safe_sqlite_ro(self, db_path: Path) -> sqlite3.Connection | None:
-        if not self._is_safe_file(db_path):
+        # SQLite reads pages on demand. Keep the size cap for Markdown only.
+        if not self._is_safe_file(db_path, max_bytes=None):
             return None
         for suffix in ("-wal", "-shm", "-journal"):
             if Path(str(db_path) + suffix).is_symlink():
@@ -213,8 +222,7 @@ class ReadOnlyVault:
         if mod is not None:
             try:
                 cfg = mod.resolve_onnx_config(self.repo_root, argparse.Namespace())
-                mp = getattr(cfg, "onnx_model", None)
-                tp = getattr(cfg, "onnx_tokenizer", None)
+                mp, tp = _model_paths(cfg)
                 if mp and tp:
                     onnx["modelConfigured"] = True
                     onnx["modelPresent"] = Path(str(mp)).is_file() and Path(str(tp)).is_file()
@@ -240,7 +248,17 @@ class ReadOnlyVault:
             "onnx": onnx,
         }
 
-    def _resolve_outbound_links(self, relative: str, text: str, inv: dict[str, Path]) -> list[str]:
+    @staticmethod
+    def _stem_index(inv: dict[str, Path]) -> dict[str, list[str]]:
+        """Keep ambiguous names and build only once per scoped request."""
+        by_stem: dict[str, list[str]] = {}
+        for rel in inv:
+            by_stem.setdefault(PurePosixPath(rel).stem, []).append(rel)
+        return by_stem
+
+    def _resolve_outbound_links(
+        self, relative: str, text: str, inv: dict[str, Path], by_stem: dict[str, list[str]],
+    ) -> list[str]:
         found: list[str] = []
         seen: set[str] = set()
         current_dir = PurePosixPath(relative).parent
@@ -263,10 +281,6 @@ class ReadOnlyVault:
             if cand in inv and cand != relative and cand not in seen:
                 seen.add(cand)
                 found.append(cand)
-
-        by_stem: dict[str, list[str]] = {}
-        for rel in inv:
-            by_stem.setdefault(PurePosixPath(rel).stem, []).append(rel)
 
         for match in _WIKI_LINK_RE.finditer(text):
             target = match.group(1).strip()
@@ -315,6 +329,7 @@ class ReadOnlyVault:
 
     def build_graph(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         inv = self.inventory()
+        by_stem = self._stem_index(inv)
         outbound: dict[str, list[str]] = {rel: [] for rel in inv}
         inbound: dict[str, list[str]] = {rel: [] for rel in inv}
         for rel, path in inv.items():
@@ -322,7 +337,7 @@ class ReadOnlyVault:
                 text = path.read_bytes().decode("utf-8", errors="replace")
             except OSError:
                 continue
-            links = self._resolve_outbound_links(rel, text, inv)
+            links = self._resolve_outbound_links(rel, text, inv, by_stem)
             outbound[rel] = links
             for dst in links:
                 inbound.setdefault(dst, []).append(rel)
@@ -383,13 +398,14 @@ class ReadOnlyVault:
         if not inv:
             return {"query": query, "candidates": [], "receipts": [], "metadata": {}}
 
+        by_stem = self._stem_index(inv)
         warnings: list[str] = []
         semantic_hits: dict[str, RankedCandidate] = {}
         mod = self._load_bootstrap()
         if mod is not None:
             try:
                 cfg = mod.resolve_onnx_config(self.repo_root, argparse.Namespace())
-                if getattr(cfg, "onnx_model", None) and getattr(cfg, "onnx_tokenizer", None):
+                if all(_model_paths(cfg)):
                     with closing(mod.open_current_index(self.repo_root)) as conn:
                         rows = mod.semantic_candidates(
                             conn,
@@ -429,7 +445,7 @@ class ReadOnlyVault:
             headings = _extract_headings(text)
             doc_titles[rel] = title
             doc_snippets[rel] = _snippet(text, terms)
-            for dst in self._resolve_outbound_links(rel, text, inv):
+            for dst in self._resolve_outbound_links(rel, text, inv, by_stem):
                 adjacency.setdefault(rel, set()).add(dst)
                 adjacency.setdefault(dst, set()).add(rel)
 
