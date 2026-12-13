@@ -66,11 +66,16 @@ class StudioChatContextTests(unittest.TestCase):
         self.page.unlink()
         done = self.chat("first", "그러면?")
         self.assertEqual(done["verifiedCitations"], [])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(done["retrievalUsage"]["evidenceCheck"]["reason"], "no_excerpts")
         self.assertTrue(any("record.md" in warning for warning in done["warnings"]))
+        self.page.write_text("# 다른질문\n기록", encoding="utf-8")
         self.chat("second", "다른질문")
+        self.assertEqual(len(self.requests), 3)
         self.assertEqual(len(self.requests[-1].messages), 2)
 
     def test_bounded_context_rejects_another_root(self):
+        self.page.write_text("# Next\nContext.", encoding="utf-8")
         self.server()
         for turn in range(4):
             self.app.store.append_turn_atomic(

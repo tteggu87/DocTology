@@ -217,6 +217,9 @@ class LLMSettingsTest(unittest.TestCase):
 
     def test_empty_effort_disables_provider_default_through_chat_ingest_and_resume(self):
         self.studio(OpenAICompatibleClient(self.provider(), default_model="reasoner", default_reasoning_effort="high"))
+        (self.root / "raw").mkdir()
+        (self.root / "wiki").mkdir()
+        (self.root / "raw/note.md").write_text("# Note\nSource.\n", encoding="utf-8")
         alternate = {"model": "plain", "reasoningEffort": ""}
         status, events = self.request("chat/stream", {"query": "summary", **alternate})
         self.assertEqual((status, events[-1]["status"]), (200, "completed"))
@@ -224,9 +227,6 @@ class LLMSettingsTest(unittest.TestCase):
         self.assertEqual(payload["model"], "plain")
         self.assertNotIn("reasoning_effort", payload)
 
-        (self.root / "raw").mkdir()
-        (self.root / "wiki").mkdir()
-        (self.root / "raw/note.md").write_text("# Note\nSource.\n", encoding="utf-8")
         source = {"sourcePaths": ["raw/note.md"], "requireReview": True}
         for route, start, resume in (("ingest/start", alternate, {}),
                                      ("ingest/start/stream", {}, alternate)):

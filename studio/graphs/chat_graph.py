@@ -10,6 +10,7 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
 from studio.core.citations import CitationIndex, answer_links
+from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
 from studio.core.retrieval import DocumentInventory, ReadReceipt, UnifiedRetrieval
@@ -212,6 +213,8 @@ class WikiChatGraph:
             if history and history[-1]["role"] == "assistant":
                 for previous in history[-1].get("receipts", [])[:3]:
                     path = previous.get("path")
+                    if path and path not in inv:
+                        state.warnings.append(f"이전 답변의 인용 문서를 다시 읽을 수 없습니다 ({path}).")
                     if path not in inv or len(state.candidate_paths) >= state.budget.max_docs:
                         continue
                     if path not in state.candidate_paths:
@@ -387,9 +390,16 @@ class WikiChatGraph:
             "Use a separate link for every cited heading, page, slide or sheet. "
             "Include a fragment only if you see the exact heading in that excerpt "
             "(e.g. #page-2 for Page 2, #section-2 for Section 2). Never infer page numbers. "
-            "Never invent paths or claims not supported by the read excerpts."
+            "Never invent paths or claims not supported by the read excerpts. "
+            "Explicitly identify any part of the question the excerpts do not answer. "
+            "If the evidence is insufficient, say so and ask for a relevant source. Do not guess."
             f"{skill_hint}"
         )
+        if state.retrieval_usage.get("evidenceCheck", {}).get("status") == "uncertain":
+            system_prompt += (
+                "\nEvidence coverage is uncertain. Start with the limitations. Check each requested "
+                "entity and attribute separately. Never transfer a fact from a similar entity."
+            )
         user_prompt = f"질문: {state.query}\n\n[읽은 문서 발췌]\n{context_text}"
         prior = [LLMMessage(row["role"], row["content"]) for row in history or ()]
         return [LLMMessage("system", system_prompt), *prior, LLMMessage("user", user_prompt)]
@@ -403,6 +413,23 @@ class WikiChatGraph:
         reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[GraphEvent]:
+        self._check_cancel(cancel_event)
+        check = assess_evidence(state.query, excerpts, history=history, intent=state.intent)
+        state.retrieval_usage["evidenceCheck"] = check
+        if check["status"] == "insufficient":
+            missing = ", ".join(code if code.startswith("--") else code.upper()
+                                for code in check["missingIdentifiers"][:5])
+            reason = {
+                "no_excerpts": "이번 질문에 사용할 수 있는 문서 발췌문이 없습니다.",
+                "missing_identifier": f"읽은 범위에서 요청한 식별자({missing})를 찾지 못했습니다.",
+                "no_overlap": "읽은 범위에서 질문과 관련된 핵심 단어를 찾지 못했습니다.",
+            }[check["reason"]]
+            state.warnings.append(f"근거 부족으로 답변을 보류했습니다. {reason}")
+            state.draft_answer = f"{reason} 답변할 근거가 부족합니다. 관련 문서명이나 검색어를 알려주세요."
+            yield GraphEvent("token", {"text": state.draft_answer, "provisional": True})
+            return
+        if check["status"] == "uncertain":
+            state.warnings.append("읽은 발췌문과 질문의 일치 여부가 불확실합니다. 인용된 원문을 확인해 주세요.")
         messages = self._build_messages(state, excerpts, history)
         request = LLMRequest(messages=messages, model=state.model, reasoning_effort=reasoning_effort)
         chunks: list[str] = []
@@ -456,6 +483,15 @@ class WikiChatGraph:
 
         state.verified_citations = verified
         state.invalidated_citations = invalidated
+        check = state.retrieval_usage.get("evidenceCheck")
+        if check is not None:
+            if check["status"] == "insufficient":
+                check["citationStatus"] = "abstained"
+            elif not verified:
+                check["citationStatus"] = "invalid" if invalidated else "uncited"
+                state.warnings.append("답변에서 확인 가능한 인용이 없습니다. 답변 내용을 원문과 대조해 주세요.")
+            else:
+                check["citationStatus"] = "partial" if invalidated else "verified"
         state.status = "completed"
         return state
 

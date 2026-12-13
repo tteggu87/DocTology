@@ -91,7 +91,9 @@ class TestExtractionGuards(unittest.TestCase):
         result = list(graph.run_stream(query="amounts", conversation_id="test"))[-1][1]
         self.assertTrue(any("ORIGINAL_CHANGED" in w for w in result.warnings))
         self.assertFalse(result.read_receipts)
-        self.assertNotIn("70", self.calls[-1].messages[-1].content)
+        self.assertFalse(self.calls)
+        self.assertEqual(result.retrieval_usage["evidenceCheck"]["reason"], "no_excerpts")
+        self.assertNotIn("70", result.draft_answer)
 
     def test_incomplete_or_unreadable_extraction_does_not_enter_drafting(self):
         self.extract()
