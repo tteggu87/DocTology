@@ -104,3 +104,5 @@ templates/llm-wiki-three-layer/
    the vault root. Use `python3 scripts/raw_retrieval.py rebuild` to index the
    source for raw search.
 6. Add any future ontology system only through a separate, explicit product decision.
+
+The optional CPU embedding path pools ordinary NumPy token tensors before converting them to Python. Masked means retain binary64 accumulation with scalar fallback for outlier columns. CLS still selects the first attended token. The model identity, tokenizer, prefix, padding and SQLite vector format are unchanged.

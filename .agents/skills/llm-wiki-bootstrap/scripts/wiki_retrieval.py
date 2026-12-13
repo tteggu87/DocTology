@@ -542,6 +542,38 @@ class OnnxSemanticProvider:
             raise SemanticLaneUnavailable(f"ONNX inference failed: {exc}") from exc
         try:
             output = outputs[self.output_index]
+            # Reduce actual token tensors before transferring them to Python.
+            # Accumulate in float64 like the scalar path. Keep non-floating
+            # outputs and array-like runtime adapters on the compatible path.
+            if (output.ndim == 3 and isinstance(output, getattr(np, "ndarray", ()))
+                    and output.dtype.kind == "f" and output.dtype.itemsize <= 4):
+                mask = available["attention_mask"]
+                if output.shape[:2] != mask.shape or len(output) != len(encodings):
+                    raise ValueError("ONNX token output and attention mask widths differ")
+                if self.pooling == "cls":
+                    attended = mask != 0
+                    if not attended.any(axis=1).all():
+                        raise ValueError("CLS pooling requires an attended token")
+                    return output[np.arange(len(output)), attended.argmax(axis=1)].tolist()
+                if ((mask == 0) | (mask == 1)).all():
+                    totals = np.einsum("btd,bt->bd", output, mask, dtype=np.float64)
+                    if output.dtype.itemsize == 4:
+                        # Exact binary64 sums fit 24 mantissa bits plus the
+                        # column exponent spread and at most ceil(log2(width))
+                        # carry bits. Preserve Python's sum for outliers where
+                        # cancellation could otherwise change a cached vector.
+                        # Binary16 fits even at MAX_SEQUENCE_LENGTH (8192).
+                        spread = 53 - 24 - (width - 1).bit_length()
+                        for i, tokens in enumerate(output):
+                            powers = np.frexp(tokens)[1]
+                            low = powers.min(axis=0, where=tokens != 0, initial=200)
+                            for j in np.flatnonzero(powers.max(axis=0) - low > spread):
+                                totals[i, j] = sum(
+                                    float(value) * weight for value, weight in
+                                    zip(tokens[:, j], mask_rows[i], strict=True)
+                                )
+                    counts = np.maximum(mask.sum(axis=1, dtype=np.float64), 1)
+                    return (totals / counts[:, None]).tolist()
             values = output.tolist()
             if output.ndim == 3:
                 pooled = []
