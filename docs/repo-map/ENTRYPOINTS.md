@@ -1,11 +1,16 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-09-07
+last_updated: 2026-12-13
 superseded_by: N/A
 ---
 
 # Entrypoints
+
+- [Studio v2 document processing](../../studio/README.md) uses an optional [pinned parser](../../studio/package.json) installed with `npm ci --prefix studio --ignore-scripts`. Set `STUDIO_OCR=1` for local OCR or `STUDIO_RERANK=1` for local passage reranking.
+- [Studio evaluation](../../scripts/bench_studio_v2.py) accepts `--root`, `--queries` and `--require-onnx`. The older [ranking benchmark](../../scripts/bench_wiki_query.py) uses injected semantic scores.
+
+- [Studio v2](../../studio/README.md) runs with `python3 scripts/run_studio.py --root <workspace> --open` after installing [its dependencies](../../requirements-studio.txt). [macOS](../../Studio-v2.command) and [Windows](../../Studio-v2.bat) prefer the repository's local virtual environment. The original Wiki Studio launchers remain separate.
 
 - Canonical repository command: `python3 scripts/manage_skills.py check|install`; it validates and installs exactly the three reusable skills.
 - Studio backend: `runtime/wiki_dashboard.py [--repo-root <vault>] [--port <available-port>]` serves the repository-owned UI and isolated wiki-reading Pi RPC adapter. The dashboard chat mode settings expose the experimental persistent native adapter without a launch flag; see [usage](../../dashboard/README.md#pi-기본-세션-사용하기--실험).

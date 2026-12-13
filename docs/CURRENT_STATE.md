@@ -1,11 +1,37 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-04
+last_updated: 2026-12-13
 superseded_by: N/A
 ---
 
 # Current state
+
+## Studio v2 experiment
+
+The [document intake guide](../studio/README.md) covers optional kordoc 4.25.83 and local OCR. Extraction metadata, integrity, and completeness checks apply before incremental skips, during review and verification, and immediately before completion. An incomplete extraction cannot certify the original. Change previews use the last complete manifest. Reuse additionally checks the live target and the section's structural context. Deleted sections require review and never trigger automatic deletion.
+
+Each citation records the claim, location and exact excerpt. Missing, ambiguous and unread anchors are excluded. Number discrepancies are advisory. Comparison queries share the read budget. The [offline evaluator](../scripts/bench_studio_v2.py) compares real retrieval profiles without changing runtime settings.
+
+[Studio v2](../studio/README.md) runs separately from the Pi application.
+It uses LangGraph and an OpenAI-compatible endpoint. The project mode keeps
+chat, checkpoints and API setting changes in memory. Wiki mode uses a local
+store and can apply reviewed or autonomous drafts. A failed apply restores
+the files it changed while the writer lock is held. A concurrent external
+change is preserved and reported. The undo records live in memory.
+
+The board, incremental ingest and lint all use the latest outcome for each
+source. Quarantined units and missing targets require attention even if the
+run kept other pages. The API retains `certified` for Studio's structural
+checks on retained output. A mixed report is marked `partial`. Formal batch
+certification still belongs to `llm-wiki-loop`.
+
+Search reads the generated wiki and raw FTS layouts, checks vector identity
+against the configured ONNX artifacts and reports limited Markdown scans.
+Follow-up questions can use up to three previous exchanges from the same
+workspace and conversation. Citations require evidence reopened this turn.
+
+## Wiki Studio and distribution
 
 DocTology is a local Wiki Studio application plus exactly three reusable skills: `llm-wiki-bootstrap`, `llm-wiki-loop`, and `repo-docs-intelligence-bootstrap`. `runtime/` owns the Studio backend and launchers, `dashboard/` owns the UI, and `tests/dashboard/` owns Studio JavaScript evaluations. `scripts/manage_skills.py` still installs only the three skills.
 

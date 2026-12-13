@@ -18,3 +18,4 @@ Use this directory for bounded, reproducible performance, compatibility, securit
 - [Pi manual preparation help](2026-09-07-pi-setup.md)
 - [2026-12-04 Generated vault ONNX search and skill distribution](2026-12-04-skills-onnx-hardening.md)
 - [2026-12-04 ONNX upgrade, external tensor identity and vault configuration](2026-12-04-onnx-review-remediation.md)
+- [2026-12-13 Studio v2 Korean document and citation checks](2026-12-13-studio-v2-documents.md)

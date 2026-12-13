@@ -4,6 +4,8 @@
 
 # DocTology
 
+LangGraph 기반 [Studio v2 실행 및 검증 안내](studio/README.md)에서 설치 방법과 기존 Wiki Studio와의 차이를 확인할 수 있습니다.
+
 > 에이전트가 만들고, 사람이 읽고, 결정적 게이트가 지키는 Markdown 지식 시스템.
 
 DocTology는 상시 서버를 요구하는 지식 플랫폼이 아닙니다. 핵심은 세 가지

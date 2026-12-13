@@ -1,11 +1,13 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-08-27
+last_updated: 2026-12-13
 superseded_by: N/A
 ---
 
 # Documentation portal
+
+- [Studio v2 setup, checks and limits](../studio/README.md)
 
 - [Current state](CURRENT_STATE.md)
 - [Architecture](ARCHITECTURE.md)

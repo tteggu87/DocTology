@@ -2,10 +2,14 @@
 title: DocTology maintenance log
 type: meta
 status: active
-updated: 2026-12-11
+updated: 2026-12-13
 ---
 
 # Maintenance log
+
+- 2026-12-13 — [Studio v2 document intake and evaluation](../../studio/README.md) added Korean documents and spreadsheets via optional kordoc, offline OCR, checks for incomplete conversions, page-specific evidence, table context, selective draft reuse and an offline ranking comparison. Studio retains its own LangGraph runtime. No AutoRAG runtime or external reranking provider was installed.
+
+- 2026-12-13 — [Studio v2](../../studio/README.md) now restores failed writes and marks quarantined sources for retry. Chat uses bounded prior turns and targeted excerpts. Added canonical FTS and ONNX identity checks, paged browsing and session-only project settings. The installer distributes the three public skills and leaves the repository-local query tool in place.
 
 - 2026-12-11: Completed Studio v2 workbench evolution across `studio/` and `dashboard/`: kinetic wireframe intro & gallery-light redesign, persistent Knowledge Map & 880px reader modal, LLM API settings (`state/studio_llm_config.json`) with model discovery and `reasoning_effort`, Living Knowledge Loom, bulk multi-file/folder intake & local folder snapshot import, multi-format document extraction (`.pdf`/`.pptx`/`.docx`/`.doc`/`.rtf`/`.csv`/`.html`) with `raw/` original preservation, inline `#page=N` PDF viewer & citation excerpt highlighting, n8n-style Fan-Out/Fan-In parallel ingest Command Deck + synchronized Kanban, wide live-streaming Markdown chat with collapsible panels & answer/code copy, and 4-stage SSE Health Check pipeline (`103/103` Studio v2 tests, `163/163` dashboard tests, `manage_skills.py check` OK).
 

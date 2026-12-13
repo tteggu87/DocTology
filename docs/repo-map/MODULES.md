@@ -1,11 +1,19 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-04
+last_updated: 2026-12-13
 superseded_by: N/A
 ---
 
 # Modules
+
+- [Extractors](../../studio/core/extractors.py) emit versioned companions using [kordoc](../../studio/core/kordoc.py) and optional [OCR](../../studio/core/local_ocr.py). [Units](../../studio/core/units.py) track byte ranges for table and outline context.
+- [Impact comparison](../../studio/core/impact.py) is read-only. [Incremental reuse](../../studio/core/incremental.py) requires matching content, context and current output. [Gates](../../studio/core/gates.py) check original and derived text before completion.
+- [Citation resolution](../../studio/core/citations.py) matches distinct answer anchors to the current read window. [Evaluation](../../scripts/bench_studio_v2.py) checks paths, pages, tables and invalid anchors.
+
+- [Studio v2 server](../../studio/api/server.py) serves [the UI](../../studio/web/index.html) and streams three [workflows](../../studio/graphs/registry.py).
+- [Chat](../../studio/graphs/chat_graph.py) uses bounded [stored context](../../studio/core/store.py) and [retrieval](../../studio/core/retrieval.py) over current files.
+- [Ingest](../../studio/graphs/ingest_graph.py) protects page and metadata changes inside the writer lock. [Per-source outcomes](../../studio/core/source_status.py) guide incremental runs, the board and [lint](../../studio/graphs/lint_graph.py).
 
 - `runtime/`: repository-owned Wiki Studio backend, launchers, chat bridge,
   watcher/queue and conversation-save adapters, and `wiki_loop_adapter.py`.
