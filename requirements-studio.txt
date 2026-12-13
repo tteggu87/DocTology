@@ -1,0 +1,3 @@
+# Studio v2 uses LangGraph's executor and checkpoint interfaces.
+langgraph==1.1.6
+pypdf>=5

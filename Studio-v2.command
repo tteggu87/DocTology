@@ -6,4 +6,6 @@ if [ ! -f "$LAUNCHER" ]; then
   if [ -t 0 ]; then read -r -p 'Press Enter to close...'; fi
   exit 1
 fi
-exec python3 "$LAUNCHER" --root "$HERE" --open "$@"
+PYTHON=python3
+if [ -x "$HERE/.venv/bin/python" ]; then PYTHON="$HERE/.venv/bin/python"; fi
+exec "$PYTHON" "$LAUNCHER" --root "$HERE" --open "$@"

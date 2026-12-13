@@ -12,7 +12,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install PyYAML
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --prefix studio --ignore-scripts --no-audit --no-fund
+      - run: python -m pip install PyYAML Pillow -r requirements-studio.txt
       - run: python scripts/manage_skills.py check
       - run: python -m unittest discover -s tests
       - name: Validate repository docs
@@ -27,5 +31,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install numpy onnx onnxruntime tokenizers
+      - run: python -m pip install numpy onnx onnxruntime tokenizers -r requirements-studio.txt
       - run: python -m unittest discover -s tests -p test_wiki_sqlite_semantic.py
+      - run: python -m unittest discover -s tests -p test_studio_v2_real_onnx.py
