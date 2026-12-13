@@ -7,6 +7,8 @@ updated: 2026-12-13
 
 # Maintenance log
 
+- 2026-12-13 — [First-result diagnostics](../../docs/evidence/2026-12-13-studio-first-hit.md) tracked 107 misses and nine unsupported clear decisions. Repaired standalone CLI model detection, improved large-wiki field scoring and local evidence checks, then compared vector contribution on the same 2,431 documents with a separate 48-question audit.
+
 - 2026-12-13 — [Studio v2 work-document evaluation](../../docs/evidence/2026-12-13-studio-work-search.md) added optional first-pass field scoring, revised evidence warnings and a local benchmark for pinned Git documents. Compared 196 answerable questions and 88 unsupported probes across 2,431 actual documents. Only aggregates and public fixtures are tracked.
 
 - 2026-12-13 — [Studio v2 search at 10,000 documents](../../docs/evidence/2026-12-13-studio-real-search.md) measured reranker-free retrieval and evidence checks on 109 answerable and 64 unsupported questions. Added an optional Korean–English technical policy, blockwise vector scoring, and explicit abstention. Existing workspace search settings remain unchanged.

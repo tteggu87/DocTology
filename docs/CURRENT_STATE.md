@@ -9,7 +9,7 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
-[Work-document verification](evidence/2026-12-13-studio-work-search.md) covers 2,431 real documents. The optional `ko_precision` policy improved first-result hits from 73 to 89 across 196 questions relative to `ko_technical`. API reference hits fell from 24 to 22 out of 25. Existing workspace choices stay in effect. The updated warning check uses nearby concepts and requested measurements in current excerpts. It cannot establish truth.
+[First-result diagnostics](evidence/2026-12-13-studio-first-hit.md) compare the [previous work-document evaluation](evidence/2026-12-13-studio-work-search.md) with the revised `ko_precision` session profile. On 2,431 documents first hits increased from 89 to 145 across 196 development questions and from 31 to 33 across 48 new questions. The latter still had one missing source without a caution. Saved workspace choices stay in effect. The standalone wiki query CLI now recognizes current ONNX configuration keys.
 
 [Real-document verification](evidence/2026-12-13-studio-real-search.md) compares 48 tracked documents with up to 9,952 synthetic distractors. The optional `ko_technical` policy expands Korean technical concepts to English terms. A session override leaves the saved policy unchanged and disables reranking. Retrieval validates vector blocks and current file excerpts. Chat with insufficient evidence skips generation. Partial matches remain advisory and can still reach the model.
 
