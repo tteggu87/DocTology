@@ -2566,7 +2566,7 @@ function renderDiagnostics() {
     host.append(element("h3", title), list);
   }
   if (profile) {
-    const source = { default: "기본값", validated: "검증 후 적용", fallback: "기본값으로 복귀" };
+    const source = { default: "기본값", session: "이번 실행만", validated: "검증 후 적용", fallback: "기본값으로 복귀" };
     section("검색 설정", [
       ["프로필", [profile.label || profile.id, source[profile.source]].filter(Boolean).join(" · ")],
       ["후보 재정렬", yesNo(profile.rerank)],

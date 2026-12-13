@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from studio.api.server import StudioServerApp
 from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
 from studio.core.technical_terms import concepts, concept_score
 from studio.graphs.chat_graph import WikiChatGraph
@@ -42,6 +43,16 @@ class TechnicalSearchTests(unittest.TestCase):
             excerpt = self.retrieval.read_document(hit.candidates[0].path, focus_query=query, limit=1500)
             self.assertIn("worker must release its lock", excerpt.excerpt)
             self.assertTrue(self.retrieval.verify_receipt(excerpt)[0])
+
+    def test_session_profile_does_not_change_the_saved_policy(self):
+        with patch.dict("os.environ", {"STUDIO_RERANK": "1"}):
+            app = StudioServerApp(workspace_root=self.root, llm=CallableLLMClient(lambda _: ""),
+                                  search_profile="ko_technical")
+        self.addCleanup(app.close)
+        selected = app.retrieval.search_profile()
+        self.assertEqual((selected["id"], selected["source"], selected["rerank"]),
+                         ("ko_technical", "session", False))
+        self.assertEqual(UnifiedRetrieval(self.root).search_profile()["id"], "baseline")
 
     def test_filename_can_reach_tail_without_index(self):
         (self.folder / "a.md").write_text("# Introduction")

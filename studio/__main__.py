@@ -10,6 +10,7 @@ import webbrowser
 
 from studio.api.server import StudioServerApp, create_server
 from studio.core.llm import OpenAICompatibleClient, load_llm_config
+from studio.core.search_profiles import PROFILES
 from studio.graphs.lint_graph import WikiLintGraph
 
 
@@ -29,6 +30,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Workspace mode: auto detects wiki/ directory (default: auto)",
     )
     parser.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
+    parser.add_argument("--search-profile", choices=tuple(PROFILES),
+                        help="Try one local retrieval policy for this server only, with reranking off")
     parser.add_argument(
         "--base-url",
         help="OpenAI-compatible API base URL",
@@ -74,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
         default_reasoning_effort=effort if args.reasoning_effort is None else args.reasoning_effort,
     )
     overridden = any(value is not None for value in (args.base_url, args.model, args.reasoning_effort))
-    app = StudioServerApp(workspace_root=workspace_root, mode=resolved_mode, llm=llm,
+    app = StudioServerApp(workspace_root=workspace_root, mode=resolved_mode, llm=llm, search_profile=args.search_profile,
                           llm_source="saved" if saved and not overridden else "runtime")
     server = create_server(app, port=args.port)
     actual_port = server.server_port

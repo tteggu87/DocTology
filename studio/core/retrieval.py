@@ -380,7 +380,7 @@ class UnifiedRetrieval:
 
     def search_profile(self) -> dict:
         if self.profile or self.mode == "project":
-            config = {"id": self.profile or "baseline", "source": "default"}
+            config = {"id": self.profile or "baseline", "source": "session" if self.profile else "default"}
         else:
             config = load_profile(self.workspace_root)
         return {**config, "label": PROFILES[config["id"]].label, "rerank": self.rerank}

@@ -878,13 +878,15 @@ class StudioServerApp:
         mode: str = "wiki",
         llm: LLMClient,
         llm_source: str = "runtime",
+        search_profile: str | None = None,
         store: StudioStore | None = None,
         skills: SkillLoader | None = None,
         token: str | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.mode = mode
-        self.retrieval = UnifiedRetrieval(self.workspace_root, mode=mode, rerank=os.getenv("STUDIO_RERANK") == "1")
+        self.retrieval = UnifiedRetrieval(self.workspace_root, mode=mode, profile=search_profile,
+                                          rerank=search_profile is None and os.getenv("STUDIO_RERANK") == "1")
         self.llm = llm
         self._llm_lock = threading.Lock()
         self._llm_source = llm_source
