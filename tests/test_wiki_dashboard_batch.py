@@ -470,12 +470,12 @@ class WikiDashboardBatchTests(unittest.TestCase):
         self.assertEqual(sum(row["status"] == "pending" for row in app.snapshot()["workers"]), 2)
         self.release(app, first[0], submit=False, fail=True)
         self.release(app, first[1])
-        self.wait(lambda: len(FakeSourceDraftTools.instances) >= 4)
+        # Tool construction can finish before the runner PID is published.
+        remaining = set(sources) - set(first)
+        self.wait(lambda: {r["source"] for r in self.running_rows(app)} == remaining)
         self.assertLessEqual(len(self.live_rows(app)), 2)
-        for source in sources:
-            row = next(row for row in app.snapshot()["workers"] if row["source"] == source)
-            if row["status"] in {"reading", "drafting"}:
-                self.release(app, source)
+        for source in sorted(remaining):
+            self.release(app, source)
         result = self.wait(lambda: app.snapshot() if app.snapshot()["phase"] == "needs_attention" and
                            not self.live_rows(app) else None)
         statuses = {row["source"]: row["status"] for row in result["workers"]}
