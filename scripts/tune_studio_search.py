@@ -28,7 +28,8 @@ from studio.core.search_profiles import PROFILES, index_identity, load_profile, 
 from studio.graphs.chat_graph import WikiChatGraph  # noqa: E402
 
 FIXTURE = ROOT / "benchmarks/studio_search"
-QUALITY = ("readCoverage", "recallAtK", "allEntityRecall", "mrr", "top1", "pageRecall", "tableRecall")
+QUALITY = ("readCoverage", "recallAtK", "allEntityRecall", "mrr", "top1", "pageRecall", "tableRecall",
+           "evidenceRecall", "allEvidenceRecall")
 
 
 def _key(text: str) -> str:

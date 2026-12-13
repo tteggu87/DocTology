@@ -2,7 +2,8 @@
 """Evaluate Studio's live retrieval and citation checks without invoking an LLM.
 
 JSONL fields: query, expected_paths, optional required_all, expected_pages
-(["wiki/x.md#page-2"]), expected_table_rows ([{"path":"wiki/x.md",
+(["wiki/x.md#page-2"]), expected_evidence ([{"path":"wiki/x.md","text":"exact quote"}]),
+expected_table_rows ([{"path":"wiki/x.md",
 "cells":["Seoul","100"]}]), invalid_citations (["wiki/x.md#page-999"]).
 The optional semantic_scores used by the separate ranking fixture are ignored.
 """
@@ -54,6 +55,13 @@ def _questions(file: Path) -> list[dict]:
             raise ValueError(f"Invalid expected_table_rows on line {number}")
         if set(q.get("expected_pages", [])) & set(q.get("invalid_citations", [])):
             raise ValueError(f"Conflicting citation labels on line {number}")
+        if "expected_evidence" in q:
+            evidence = q["expected_evidence"]
+            if (not isinstance(evidence, list) or not evidence
+                    or not all(isinstance(e, dict) and isinstance(e.get("path"), str)
+                               and isinstance(e.get("text"), str) and e["text"].strip() for e in evidence)
+                    or {e["path"] for e in evidence} != set(q["expected_paths"])):
+                raise ValueError(f"Each expected document needs a supporting quote on line {number}")
         questions.append(q)
     if not questions:
         raise ValueError("At least one labeled query is required")
@@ -67,15 +75,17 @@ def _table_match(excerpt: str, cells: list[str]) -> bool:
                for line in map(str.strip, excerpt.splitlines()))
 
 
-def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int, *, observations: list | None = None) -> dict:
+def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int, *, observations: list | None = None,
+              details: list | None = None, inventory=None, assess=None) -> dict:
     ranks, times, sizes = [], [], []
     pages = page_hits = tables = table_hits = negatives = false_hits = 0
     onnx = limited = errors = 0
     coverage = []
+    exact_checks = exact_hits = all_checks = all_hits = 0
     for q in questions:
         start = perf_counter()
-        inventory = graph.retrieval.inventory()
-        result = graph.retrieval.search(q["query"], limit=limit, inventory=inventory)
+        current = inventory if inventory is not None else graph.retrieval.inventory()
+        result = graph.retrieval.search(q["query"], limit=limit, inventory=current)
         paths = [item.path for item in result.candidates]
         state = ChatState("benchmark", str(graph.retrieval.workspace_root), "wiki", "offline", q["query"])
         graph.classify_query(state)
@@ -84,13 +94,27 @@ def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int, *, observ
         # The evaluated read set is exactly the top K. Do not credit off-list link expansion.
         state.budget.max_docs = len(paths)
         _, excerpts, _ = graph.read_and_expand(
-            state, hints={c.path: c.snippet for c in result.candidates}, inventory=inventory,
+            state, hints={c.path: c.snippet for c in result.candidates}, inventory=current,
         )
         times.append((perf_counter() - start) * 1000)
         sizes.append(state.budget.used_chars)
         ranks.append(_eval_query_metrics(paths, q["expected_paths"], required_all=q.get("required_all")))
         expected = set(q["expected_paths"])
         coverage.append(len(expected.intersection(excerpts)) / len(expected))
+        quotes = q.get("expected_evidence", [])
+        found = sum(e["path"] in excerpts and e["text"] in excerpts[e["path"]].excerpt for e in quotes)
+        if quotes:
+            exact_checks += len(quotes)
+            exact_hits += found
+            all_checks += 1
+            all_hits += int(found == len(quotes))
+        if details is not None:
+            details.append({
+                "id": q.get("id"), "bucket": q.get("bucket"), "top1": ranks[-1][0],
+                "recall": ranks[-1][1], "mrr": ranks[-1][2],
+                "quotes": len(quotes), "found": found, "ms": round(times[-1], 3),
+                "evidence": assess(q["query"], excerpts, intent=state.intent)["status"] if assess else None,
+            })
         onnx += bool(result.metadata.get("onnxUsed"))
         limited += bool(result.metadata.get("scanLimited"))
         errors += bool(result.warnings or state.warnings)
@@ -120,6 +144,9 @@ def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int, *, observ
     return {
         **dict(zip(("top1", "recallAtK", "mrr", "allEntityRecall"), averages)),
         "readCoverage": round(statistics.mean(coverage), 5),
+        "evidenceChecks": exact_checks, "evidenceHits": exact_hits,
+        "evidenceRecall": exact_hits / exact_checks if exact_checks else None,
+        "allEvidenceRecall": all_hits / all_checks if all_checks else None,
         "pageChecks": pages, "pageRecall": page_hits / pages if pages else None,
         "tableChecks": tables, "tableRecall": table_hits / tables if tables else None,
         "negativeChecks": negatives, "falseVerifications": false_hits,
