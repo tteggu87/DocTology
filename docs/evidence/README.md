@@ -1,5 +1,7 @@
 # Evidence
 
+- [2026-12-13 Studio v2 work documents, first-result hits and warning checks](2026-12-13-studio-work-search.md)
+
 - [2026-12-13 Studio real documents, scale and evidence checks](2026-12-13-studio-real-search.md)
 
 - [2026-12-13 Studio v2 local search tuning](2026-12-13-studio-search-tuning.md)

@@ -7,6 +7,8 @@ updated: 2026-12-13
 
 # Maintenance log
 
+- 2026-12-13 — [Studio v2 work-document evaluation](../../docs/evidence/2026-12-13-studio-work-search.md) added optional first-pass field scoring, revised evidence warnings and a local benchmark for pinned Git documents. Compared 196 answerable questions and 88 unsupported probes across 2,431 actual documents. Only aggregates and public fixtures are tracked.
+
 - 2026-12-13 — [Studio v2 search at 10,000 documents](../../docs/evidence/2026-12-13-studio-real-search.md) measured reranker-free retrieval and evidence checks on 109 answerable and 64 unsupported questions. Added an optional Korean–English technical policy, blockwise vector scoring, and explicit abstention. Existing workspace search settings remain unchanged.
 
 - 2026-12-13 — [Studio v2 retrieval evaluation](../../docs/evidence/2026-12-13-studio-search-tuning.md) connected a local DragonKue E5 bundle, tested four reranker-free policies on separate question families and applied the validated graph profile in this workspace. Model settings, local labels and indexes stay in local state.
