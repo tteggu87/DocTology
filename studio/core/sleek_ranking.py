@@ -433,6 +433,7 @@ def rank_sleek_v3(
     ppr_min_confidence: float = DEFAULT_PPR_MIN_CONFIDENCE_RATIO,
     scr_floor_ratio: float = DEFAULT_SCR_FLOOR_RATIO,
     rerank: bool = False,
+    lexical_weight: float = .45,
 ) -> SleekOutcome:
     """Run Sleek v3 (Mean-IDF Gate + Vector-Backbone + Local PPR + SCR-Lite)."""
     has_semantic = bool(semantic_candidates)
@@ -467,7 +468,7 @@ def rank_sleek_v3(
                 source = lex.source if lex else "lexical_scan"
         elif fusion_mode == "lexical_blend":
             # High-IDF / identifier query: blend normalized semantic + lexical with exact lexical lift.
-            score = (0.55 * sem_norm) + (0.45 * lex_norm)
+            score = ((1 - lexical_weight) * sem_norm) + (lexical_weight * lex_norm)
             if sem and lex:
                 source = sem.source
             elif sem:

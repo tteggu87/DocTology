@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator, Mapping
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 import hashlib
 import importlib.util
@@ -17,6 +17,8 @@ import sys
 from typing import Any, Callable
 import unicodedata
 
+from studio.core.query_terms import expanded_terms, identifier_span
+from studio.core.search_profiles import PROFILES, LocalScores, load_profile, term_hits
 from studio.core.sleek_ranking import RankedCandidate, rank_sleek_v3
 
 
@@ -149,17 +151,24 @@ def _snippet(text: str, terms: list[str], limit: int = 280) -> str:
     return f"{prefix}{clean[start:end]}{suffix}"
 
 
-def _focused_offset(text: str, limit: int, query: str, hint: str) -> int:
+def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: bool = False) -> int:
     """Choose a character window in the current text, never in a normalized copy."""
     if len(text) <= limit:
         return 0
     terms = _extract_terms(query)
+    # A clipped window can turn DOC-123 into a spurious DOC-12 at its edge.
+    # Match codes against the complete original text to retain character offsets.
+    if korean:
+        for term in terms:
+            span = identifier_span(term, text)
+            if span:
+                return max(0, min(span[0] - limit // 3, len(text) - limit))
     # Semantic candidates can carry a heading path instead of a literal query hit.
     anchor = _normalize(hint.rsplit(" > ", 1)[-1].strip()[:240])
     best_offset, best_score = 0, (0, False, 0, 0)
     for start in range(0, len(text), max(1, limit // 2)):
         window = _normalize(text[start : start + limit])
-        matched = [term for term in terms if term in window]
+        matched = [t for t in terms if (term_hits(t, window) if korean else t in window)]
         has_anchor = bool(anchor and anchor in window)
         # Prefer a window that also shows the lines following the hit.
         last_hit = max((window.find(term) for term in matched), default=0)
@@ -350,6 +359,7 @@ class UnifiedRetrieval:
         mode: str = "wiki",
         semantic_search_fn: Callable[[str, int], list[dict[str, Any]]] | None = None,
         rerank: bool = False,
+        profile: str | None = None,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"Unsupported workspace mode: {mode!r}")
@@ -357,6 +367,16 @@ class UnifiedRetrieval:
         self.mode = mode
         self._semantic_search_fn = semantic_search_fn
         self.rerank = rerank
+        if profile is not None and profile not in PROFILES:
+            raise ValueError("Unknown local search profile")
+        self.profile = profile
+
+    def search_profile(self) -> dict:
+        if self.profile or self.mode == "project":
+            config = {"id": self.profile or "baseline", "source": "default"}
+        else:
+            config = load_profile(self.workspace_root)
+        return {**config, "label": PROFILES[config["id"]].label, "rerank": self.rerank}
 
     def _is_safe_regular_file(self, path: Path, *, max_bytes: int | None = MAX_FILE_BYTES) -> bool:
         try:
@@ -570,13 +590,18 @@ class UnifiedRetrieval:
         inventory: DocumentInventory | None = None,
     ) -> SearchResult:
         terms = _extract_terms(query)
+        profile = self.search_profile()
+        policy = PROFILES[profile["id"]]
+        trace = {"searchProfile": profile["id"], "searchProfileLabel": profile["label"]}
+        local = LocalScores(terms) if terms and profile["id"] != "baseline" else None
+        lookup = expanded_terms(terms) if local else terms
         inv = self._request_inventory(inventory)
         if scope != "all":
             inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
-            return SearchResult(candidates=[], limited=False, warnings=[], metadata={})
+            return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
 
-        sqlite_hits, warnings = self._probe_sqlite_candidates(terms, inv, scope, limit)
+        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, limit)
         semantic_hits, sem_warnings = self._probe_semantic_candidates(query, inv, limit)
         warnings.extend(sem_warnings)
 
@@ -616,7 +641,7 @@ class UnifiedRetrieval:
             norm_body = _normalize(text)
 
             doc_titles[rel] = title
-            doc_snippets[rel] = _snippet(text, terms)
+            doc_snippets[rel] = _snippet(text, lookup)
             doc_chars[rel] = len(text)
 
             outbound = self._resolve_outbound_links(rel, text, inv)
@@ -628,6 +653,14 @@ class UnifiedRetrieval:
 
             if not terms:
                 score = 1.0 if rel in {"wiki/_meta/index.md", "README.md", "AGENTS.md"} else 0.5
+            elif local:
+                score = local.observe(rel, norm_title, norm_path, norm_headings, norm_body)
+                if rel in sqlite_hits and score > 0:
+                    score += 5.0
+                for term in sorted(local.codes):
+                    if span := identifier_span(term, text):
+                        doc_snippets[rel] = text[max(0, span[0] - 80):span[1] + 120]
+                        break
             else:
                 score = 0.0
                 for term in terms:
@@ -679,22 +712,32 @@ class UnifiedRetrieval:
                 ],
                 limited=limited,
                 warnings=warnings,
-                metadata={"fusionMode": "lexical_only", "onnxUsed": False, "scanLimited": scan_limited,
+                metadata={**trace, "fusionMode": "lexical_only", "onnxUsed": False, "scanLimited": scan_limited,
                           "candidateChars": {c.path: doc_chars[c.path] for c in ranked_list[:limit]}},
             )
 
+        if local and policy.bm25:
+            for path, relevance in local.bm25().items():
+                candidate = lexical_candidates[path]
+                score = candidate.score + 20 * relevance
+                lexical_candidates[path] = replace(candidate, score=score, lexical_score=score)
+        exact_code = bool(local and local.code_hits)
         outcome = rank_sleek_v3(
             query=query,
             terms=terms,
             lexical_candidates=lexical_candidates,
             semantic_candidates=semantic_hits,
-            doc_freq=doc_freq,
+            doc_freq=local.df if local else doc_freq,
             corpus_size=max(1, scanned_count),
             adjacency=adjacency,
             doc_titles=doc_titles,
             doc_snippets=doc_snippets,
             limit=limit,
             rerank=self.rerank,
+            mean_idf_threshold=0 if exact_code else policy.idf_threshold,
+            lexical_weight=.75 if exact_code else policy.lexical_weight,
+            ppr_min_confidence=policy.bridge_ratio,
+            scr_floor_ratio=policy.anchor_floor,
         )
 
         total_pool_size = len(set(lexical_candidates.keys()) | set(semantic_hits.keys()))
@@ -714,6 +757,7 @@ class UnifiedRetrieval:
         ]
         meta = {
             "scanLimited": scan_limited,
+            **trace,
             # Keep all contributing paths through retrieval, even when fusion
             # assigns one winning lane to a document. No document body is retained.
             "candidateChars": {c.path: doc_chars[c.path] for c in candidates if c.path in doc_chars},
@@ -797,7 +841,8 @@ class UnifiedRetrieval:
         safe_offset = max(0, int(offset))
         safe_limit = max(1, min(int(limit), 50000))
         if not safe_offset and (focus_query or focus_hint):
-            safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint)
+            safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint,
+                                          korean=self.search_profile()["id"] != "baseline")
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
         links = []
@@ -933,6 +978,7 @@ class UnifiedRetrieval:
             "mode": self.mode,
             "root": str(self.workspace_root),
             "inventoryDocs": len(inv),
+            "searchProfile": self.search_profile(),
             "sqlite": {
                 "state": overall,
                 "fts": any_fts,

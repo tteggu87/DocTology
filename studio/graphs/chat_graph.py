@@ -241,6 +241,9 @@ class WikiChatGraph:
                 lanes["scan"] = int(lanes.get("scan", 0)) + 1
 
         meta = getattr(result, "metadata", None) or {}
+        for key in ("onnxUsed", "searchProfile", "searchProfileLabel"):
+            if key in meta:
+                state.retrieval_usage[key] = meta[key]
         if meta.get("fusionMode"):
             state.retrieval_usage["fusionMode"] = meta["fusionMode"]
         if meta.get("missingEntities"):
