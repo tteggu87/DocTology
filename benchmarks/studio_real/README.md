@@ -30,3 +30,28 @@
 - `retrieval`은 상위 5개와 해당 파일에서 읽은 구간을 측정한다. `evidenceRecall`은 정답으로 지정한 문구 전체 중 실제 읽은 문구의 비율이다. `allEvidenceRecall`은 필요한 문구를 모두 읽은 질문의 비율이다.
 - `chatAnswerable`, `chatUnanswerable`, `chatNegativeAudit`는 채팅과 같은 최대 8개 문서 예산에서 근거 검사를 수행한다. `supported`는 단어 일치, `uncertain`은 경고 후 진행, `insufficient`는 생성 보류다. 모델 답변의 정확도는 측정하지 않는다.
 - `retrieval.p95Ms`는 공유 후보 준비를 제외한다. `live.p95Ms`는 매 질문의 파일 목록 확인, 실제 추론과 읽기를 포함한다. [실험 보고서](../../docs/evidence/2026-12-13-studio-real-search.md)
+
+## 실제 업무 문서로 확장하기
+
+[로컬 준비 도구](../../scripts/stage_studio_work.py)는 기준 문서 48개에 지정한 Git 커밋의 실제 마크다운을 추가한다. 저장소 밖의 빈 폴더에서 실행한다. 원본 작업 트리와 네트워크를 사용하지 않는다. 추출 후 문서 수와 지문을 확인한다. 테스트·예제 폴더, 심볼릭 링크, 바이너리, 180바이트 미만 또는 2,000,000바이트 초과 문서와 공백 정규화 후 중복 문서는 제외한다.
+
+아래 예시의 `manifest.json`은 비공개 JSON 배열이다. `root`에는 실제 경로, `revision`에는 로컬에 보관된 전체 커밋 해시를 지정한다. 별칭은 영문·숫자·하이픈·밑줄로 구성한다. 각 문서는 `wiki/sources/collection/<별칭>/<저장소 내 경로>`에 놓인다.
+
+```json
+[{"alias":"project-a","root":"/absolute/path/to/repo","revision":"0123456789abcdef0123456789abcdef01234567","folders":["docs","wiki"]}]
+```
+
+```sh
+WORK=$(mktemp -d)
+WORK=$(cd "$WORK" && pwd -P)
+LABELS=state/studio-evaluation/work-v2
+python3 scripts/stage_studio_work.py --manifest "$LABELS/manifest.json" --target "$WORK"
+.venv/bin/python scripts/prepare_studio_index.py --root "$WORK" --model "$MODEL" --tokenizer "$TOKENIZER" --e5
+.venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --split holdout --negative --live 12
+.venv/bin/python scripts/bench_studio_scale.py --work-root "$WORK" --questions "$LABELS/questions.jsonl"
+```
+
+- `MODEL`과 `TOKENIZER`는 로컬 E5 모델과 토크나이저의 절대 경로다. 실행 후 임시 위키에는 원문과 색인이 남으므로 작업을 마치면 해당 임시 폴더를 정리한다. 비공개 매니페스트와 평가용 질문은 배포하지 않는다.
+- `--work-root`는 기존 색인을 읽어 `ko_technical`과 `ko_precision`을 비교한다. 두 설정 모두 현재 코드의 경고 규칙을 사용한다. 규칙 변경 전과 비교하려면 이전 커밋의 코드로 같은 입력을 측정해야 한다. 비공개 결과에는 질문 ID, 질문별 분류와 문서 경로를 출력하지 않는다.
+- `--questions`에는 `query`, `expected_paths`와 `expected_evidence`가 있는 JSONL을 준다. 인용문을 보관하지 않으려면 `expected_evidence` 대신 `evidence_ranges` 배열을 사용한다. 각 항목은 `path`, `start`, `end`, `sha256`을 가진다. UTF-8 텍스트를 읽고 줄바꿈을 LF로 통일한 뒤 파이썬 문자 기준으로 시작 포함, 끝 제외 범위의 SHA-256을 확인한다. 정답 문서마다 근거가 필요하다.
+- `--negative`는 [추가 경고 점검 24문항](warning_audit.jsonl)을 포함한 88문항을 세 묶음으로 보고한다. 다른 문서가 추가되면 정답이 생길 수 있어 업무 위키에서 재사용할 때는 부정 질문의 전제를 다시 확인한다. `supportedWithAllQuotes`는 경고 없이 진행한 질문에서 지정한 근거 문구를 전부 읽은 횟수다.

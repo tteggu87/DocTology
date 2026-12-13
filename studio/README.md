@@ -105,7 +105,7 @@ Model과 tokenizer가 이미 설치되어 있다면 저장소 루트에서 아�
 
 ### 검색 설정을 자동으로 비교하고 적용
 
-[최적화 도구](../scripts/tune_studio_search.py)는 기존 Sleek, 한국어·코드 일치, 한국어·의미 균형, 한국어·연결 탐색, 한영 기술 문서의 다섯 가지 설정을 비교합니다. 모두 사용 가능한 로컬 ONNX를 유지합니다. 이 도구는 리랭커와 외부 LLM을 호출하지 않습니다. Studio에서도 `STUDIO_RERANK`를 설정하지 않은 상태로 사용하세요.
+[최적화 도구](../scripts/tune_studio_search.py)는 기존 Sleek, 한국어·코드 일치, 한국어·의미 균형, 한국어·연결 탐색, 한영 기술 문서, 제목·본문 정밀 검색의 여섯 가지 설정을 비교합니다. 모두 사용 가능한 로컬 ONNX를 유지합니다. 이 도구는 리랭커와 외부 LLM을 호출하지 않습니다. Studio에서도 `STUDIO_RERANK`를 설정하지 않은 상태로 사용하세요.
 
 ```sh
 .venv/bin/python scripts/tune_studio_search.py --root . --demo --require-onnx

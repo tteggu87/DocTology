@@ -42,6 +42,10 @@ def no_model(_request):
 @contextmanager
 def staged(args):
     """A prebuilt fixture may be reused only after checking the inventory and corpus fingerprint."""
+    if args.work_root:
+        root = args.work_root.resolve(strict=True)
+        yield root, {"total": len(UnifiedRetrieval(root).inventory()), "source": "work"}
+        return
     with TemporaryDirectory(prefix="studio-scale-") as tmp:
         workspace = Path(tmp).resolve()
         manifest = stage_corpus(workspace, args.size, revision=REVISION)
@@ -66,6 +70,7 @@ def _triage(graph, rows, inventory):
     counts = Counter()
     buckets = defaultdict(Counter)
     reasons = Counter()
+    supported_checked = supported_complete = 0
     for q in rows:
         state = ChatState("check", str(graph.retrieval.workspace_root), "wiki", "offline", q["query"])
         graph.classify_query(state)
@@ -76,18 +81,71 @@ def _triage(graph, rows, inventory):
         counts[decision["status"]] += 1
         buckets[q["bucket"]][decision["status"]] += 1
         reasons[decision["reason"]] += 1
-    return {"questions": len(rows), "counts": dict(counts), "byBucket": dict(buckets), "reasons": dict(reasons)}
+        if decision["status"] == "supported" and q.get("expected_evidence"):
+            supported_checked += 1
+            supported_complete += all(item["path"] in excerpts and item["text"] in excerpts[item["path"]].excerpt
+                                      for item in q["expected_evidence"])
+    return {"questions": len(rows), "counts": dict(counts), "byBucket": dict(buckets), "reasons": dict(reasons),
+            "supportedQuoteChecks": supported_checked, "supportedWithAllQuotes": supported_complete}
 
 
-def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negatives: bool = False):
+def _work_questions(file: Path, inventory) -> list[dict]:
+    """Resolve only inventoried paths, and require a verbatim quote for each target."""
+    rows = _questions(file)
+    for n, row in enumerate(rows):
+        row.setdefault("id", str(n))
+        row.setdefault("family", "work")
+        row.setdefault("bucket", "work")
+    validate_splits([], rows, inventory)
+    for row in rows:
+        # Private labels may retain character ranges and checksums instead
+        # of copying source passages outside their original repositories.
+        if "evidence_ranges" in row:
+            ranges = row["evidence_ranges"]
+            if "expected_evidence" in row or not isinstance(ranges, list):
+                raise ValueError("Choose one evidence format")
+            quotes = []
+            for span in ranges:
+                if not isinstance(span, dict) or span.get("path") not in row["expected_paths"]:
+                    raise ValueError("Unknown range target")
+                text = inventory[span["path"]].read_text(encoding="utf-8")
+                start, end = span.get("start"), span.get("end")
+                if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
+                    raise ValueError("Invalid evidence range")
+                quote = text[start:end]
+                if not quote.strip() or hashlib.sha256(quote.encode()).hexdigest() != span.get("sha256"):
+                    raise ValueError("The original quote has changed")
+                quotes.append({"path": span["path"], "text": quote})
+            if {item["path"] for item in quotes} != set(row["expected_paths"]):
+                raise ValueError("Missing range for a labeled document")
+            row["expected_evidence"] = quotes
+        if not row.get("expected_evidence") or any(
+            item["text"] not in inventory[item["path"]].read_text(encoding="utf-8")
+            for item in row["expected_evidence"]
+        ):
+            raise ValueError("Expected a literal supporting quote from every labeled document")
+    return rows
+
+
+def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negatives: bool = False,
+            questions: Path | None = None, private: bool = False):
     if split not in ("train", "holdout") or not profiles or not 0 <= live <= 48:
         raise ValueError("Invalid evaluation settings")
-    train, held = (_questions(LABELS / f"{part}.jsonl") for part in ("train", "holdout"))
-    validate_splits(train, held, UnifiedRetrieval(root).inventory())
-    rows = train if split == "train" else held
-    unseen = [json.loads(line) for line in (LABELS / "unanswerable.jsonl").read_text().splitlines()] if negatives else []
-    audit = [json.loads(line) for line in (LABELS / "negative_audit.jsonl").read_text().splitlines()] if negatives else []
-    queries = [q["query"] for q in rows + unseen + audit]
+    inventory = UnifiedRetrieval(root).inventory()
+    if questions:
+        private = True
+        rows = _work_questions(questions, inventory)
+        split = "work"
+    else:
+        train, held = (_questions(LABELS / f"{part}.jsonl") for part in ("train", "holdout"))
+        validate_splits(train, held, inventory)
+        rows = train if split == "train" else held
+    audits = {}
+    if negatives:
+        for key, name in (("chatUnanswerable", "unanswerable"), ("chatNegativeAudit", "negative_audit"),
+                          ("chatWarningAudit", "warning_audit")):
+            audits[key] = [json.loads(line) for line in (LABELS / f"{name}.jsonl").read_text().splitlines()]
+    queries = [q["query"] for group in (rows, *audits.values()) for q in group]
     start = perf_counter()
     # Retrieve 16 distinct pages once. Truncate to the live size for k=5
     # quality checks or k=8 chat checks. Never provide labels to the retriever.
@@ -104,12 +162,16 @@ def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negat
         metrics = _evaluate(graph, rows, 5, inventory=inventory, details=details)
         if metrics["onnxUsedQueries"] != len(rows):
             raise ValueError("Expected actual ONNX candidates on every labeled query")
-        output["profiles"][name] = report = {"retrieval": metrics,
-            "allQuoteMissIds": [s["id"] for s in details if s["quotes"] and s["found"] < s["quotes"]],
-            "chatAnswerable": _triage(graph, rows, inventory)}
-        if unseen:
-            report["chatUnanswerable"] = _triage(graph, unseen, inventory)
-            report["chatNegativeAudit"] = _triage(graph, audit, inventory)
+        output["profiles"][name] = report = {"retrieval": metrics}
+        misses = [s["id"] for s in details if s["quotes"] and s["found"] < s["quotes"]]
+        if private:
+            report["allQuoteMissCount"] = len(misses)
+        else:
+            report["allQuoteMissIds"] = misses
+        for key, group in {"chatAnswerable": rows, **audits}.items():
+            report[key] = _triage(graph, group, inventory)
+            if private:
+                report[key].pop("byBucket")
         if live:
             # Include a fresh filesystem walk, model loading, inference, all
             # SQLite probes and excerpt reads. The batch scorer is not used.
@@ -132,19 +194,29 @@ def measure(root: Path, split: str, profiles: list[str], *, live: int = 0, negat
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-from", type=Path, default=ROOT)
+    p.add_argument("--work-root", type=Path, help="Read an indexed local corpus and report aggregates only")
+    p.add_argument("--questions", type=Path, help="Use private JSONL questions with literal quotes in --work-root")
     p.add_argument("--prepared", type=Path, help="Read an identical pre-indexed temporary benchmark folder")
-    p.add_argument("--size", type=int, default=0, help="Total pages, 0 for the original 48 only")
+    p.add_argument("--size", type=int, help="Total pages, 0 for the original 48 only")
     p.add_argument("--profile", action="append", choices=tuple(PROFILES))
-    p.add_argument("--split", choices=("train", "holdout"), default="train")
+    p.add_argument("--split", choices=("train", "holdout"))
     p.add_argument("--negative", action="store_true", help="Also measure unanswerable questions")
     p.add_argument("--live", type=int, default=0, help="Run a separate live latency sample of up to 48 questions")
     args = p.parse_args()
+    if args.work_root and (args.prepared or args.size is not None):
+        p.error("--work-root cannot be combined with --prepared or --size")
+    if args.questions and (not args.work_root or args.split):
+        p.error("--questions requires --work-root and replaces --split")
+    args.size = args.size or 0
+    defaults = ["ko_technical", "ko_precision"] if args.work_root else ["ko_graph", "ko_technical"]
     try:
         with staged(args) as (root, manifest):
-            result = measure(root, args.split, args.profile or ["ko_graph", "ko_technical"],
-                             live=args.live, negatives=args.negative)
+            result = measure(root, args.split or "train", args.profile or defaults, live=args.live,
+                             negatives=args.negative, questions=args.questions, private=bool(args.work_root))
             print(json.dumps({"corpus": manifest, **result}, ensure_ascii=False, indent=2))
     except (OSError, ValueError) as exc:
+        if args.work_root:
+            p.error("Check the work corpus, ONNX index, and labels including their exact supporting quotes")
         p.error(str(exc))
 
 

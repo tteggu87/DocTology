@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Entrypoints
 
+- [Work document staging](../../scripts/stage_studio_work.py) reads a private manifest of pinned Git folders. Use `--work-root` and optional `--questions` in the scale evaluator for aggregate-only reports. Select `--search-profile ko_precision` for a session.
+
 - [Scale evaluation](../../scripts/bench_studio_scale.py) builds a disposable copy of the [pinned document set](../../benchmarks/studio_real/README.md). Use `--split train` before final validation. Studio accepts a session-only `--search-profile ko_technical` override.
 
 - [Index setup](../../scripts/prepare_studio_index.py) initializes only missing search schema and local retrieval state. [Policy selection](../../scripts/tune_studio_search.py) accepts `--demo` or disjoint `--train` and `--holdout` files. `--apply` is available only for the latter.
