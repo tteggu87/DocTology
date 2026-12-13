@@ -241,7 +241,7 @@ def rebuild_onnx_vectors(workspace_root: Path) -> dict[str, Any]:
         _config_path(workspace_root)
         status = WikiBootstrapBinding.probe_onnx_status(workspace_root)
         if not status["packages"]["allReady"]:
-            missing = [k for k in ("onnxruntime", "tokenizers", "numpy") if not status["packages"][k]]
+            missing = [k for k in ("onnx", "onnxruntime", "tokenizers", "numpy") if not status["packages"].get(k)]
             return {"status": "error", "error": "필요한 패키지: " + ", ".join(missing)}
         if not status["modelPresent"]:
             return {"status": "error", "error": f"ONNX 모델과 토크나이저 설정을 확인하세요. ({status['reason']})"}

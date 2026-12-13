@@ -10,7 +10,7 @@ vaults without adding external dependencies:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import re
 import unicodedata
@@ -401,6 +401,22 @@ def apply_scr_lite(
     return result, missing, swaps
 
 
+def _rerank_passages(pool: list[RankedCandidate], terms: list[str], limit: int) -> None:
+    """Optional local second pass over current Markdown snippets, before graph/coverage selection."""
+    if len(terms) < 2 or not pool:
+        return
+    depth = min(len(pool), max(24, limit * 3), 100)
+    phrase = " ".join(terms)
+    boosted = []
+    for item in pool[:depth]:
+        passage = _norm(item.snippet)
+        # Reward query terms co-occurring in a passage. Repetition alone earns no bonus.
+        coverage = sum(term in passage for term in terms) / len(terms)
+        bonus = 0.18 * coverage ** 2 + (0.17 if phrase in passage else 0)
+        boosted.append(replace(item, score=item.score * (1 + bonus)))
+    pool[:depth] = sorted(boosted, key=lambda item: (-item.score, item.path))
+
+
 def rank_sleek_v3(
     *,
     query: str,
@@ -416,6 +432,7 @@ def rank_sleek_v3(
     mean_idf_threshold: float = DEFAULT_MEAN_IDF_THRESHOLD,
     ppr_min_confidence: float = DEFAULT_PPR_MIN_CONFIDENCE_RATIO,
     scr_floor_ratio: float = DEFAULT_SCR_FLOOR_RATIO,
+    rerank: bool = False,
 ) -> SleekOutcome:
     """Run Sleek v3 (Mean-IDF Gate + Vector-Backbone + Local PPR + SCR-Lite)."""
     has_semantic = bool(semantic_candidates)
@@ -480,6 +497,8 @@ def rank_sleek_v3(
         )
 
     pool.sort(key=lambda item: (-item.score, item.path))
+    if rerank:
+        _rerank_passages(pool, terms, limit)
     primary_cut = pool[:limit]
 
     # Seed-based Local Page<->Link PPR (top-ranked primary hits with rank-decay weights).

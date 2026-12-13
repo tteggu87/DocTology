@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import sqlite3
 import tempfile
 import threading
 import unittest
 from urllib.request import Request, urlopen
 
+from runtime.wiki_dashboard_index import StudioIndex
 from studio.api.server import StudioServerApp, create_server
 from studio.core.llm import CallableLLMClient
 
@@ -33,14 +33,8 @@ class TestStudioV2Batch1(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Create a minimal read-only SQLite FTS index to verify status probing
-            db_path = root / "state" / "studio_search.sqlite"
-            conn = sqlite3.connect(str(db_path))
-            conn.execute("CREATE VIRTUAL TABLE documents_fts USING fts5(path, content)")
-            conn.execute("CREATE TABLE documents (path TEXT PRIMARY KEY)")
-            conn.execute("INSERT INTO documents(path) VALUES ('wiki/concepts/alpha.md')")
-            conn.commit()
-            conn.close()
+            # Use the Studio producer's actual FTS and document freshness stamps.
+            StudioIndex(root).ensure({p.relative_to(root).as_posix(): p for p in root.rglob("*.md")})
 
             llm = CallableLLMClient(lambda _req: "응답 [알파](wiki/concepts/alpha.md)")
             app = StudioServerApp(workspace_root=root, mode="wiki", llm=llm)
