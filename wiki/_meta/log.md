@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Studio v2 browser startup](../../studio/README.md) now isolates the Windows launcher port and optional health actions, with a visible retry path for failed script loads or session timeouts.
+
 - 2026-12-14 — [Windows desktop packaging](../../desktop/README.md) added a root NSIS build launcher, nine Cython search modules and checks for duplicate bytecode, local retrieval and verified citations in the frozen backend.
 
 - 2026-12-14 — [Studio v2](../../studio/README.md) added gateway reasoning settings, first-use SQLite setup for external embedding models, resumable draft cancellation and actionable health findings under 위키 파일 추가.
