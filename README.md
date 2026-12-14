@@ -9,21 +9,21 @@
 </p>
 
 <p align="center">
+  <a href="#studio-v2">Studio v2</a> ·
+  <a href="#이중-파이프라인과-결정적-게이트">아키텍처 & 게이트</a> ·
+  <a href="#빠른-시작">빠른 시작</a> ·
+  <a href="#두-가지-지식-모드">지식 모드</a> ·
+  <a href="#세-가지-재사용-스킬">3가지 스킬</a> ·
+  <a href="#선택적-검색-가속층-sqlite--local-onnx">검색 가속</a> ·
+  <a href="docs/README.md">문서 포털</a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/Truth-Markdown%20First-111827?style=flat-square&logo=markdown&logoColor=white" alt="Markdown First" />
   <img src="https://img.shields.io/badge/Studio%20v2-LangGraph-0F766E?style=flat-square" alt="Studio v2 LangGraph" />
   <img src="https://img.shields.io/badge/Search-SQLite%20FTS%20%2B%20Local%20ONNX-4F46E5?style=flat-square" alt="SQLite FTS + Local ONNX" />
   <img src="https://img.shields.io/badge/Desktop-Tauri%202%20(Windows)-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri 2 Windows" />
-</p>
-
-<p align="center">
-  <a href="#studio-v2">Studio v2</a> ·
-  <a href="#아키텍처-한눈에-보기">아키텍처</a> ·
-  <a href="#빠른-시작">빠른 시작</a> ·
-  <a href="#두-가지-지식-모드">지식 모드</a> ·
-  <a href="#세-가지-재사용-스킬">3가지 스킬</a> ·
-  <a href="#결정적-게이트가-보장하는-것">게이트</a> ·
-  <a href="docs/README.md">문서 포털</a>
 </p>
 
 ---
@@ -34,6 +34,10 @@ DocTology는 상시 클라우드 서버나 독점 DB 없이 **로컬 Markdown �
 - **고속 위키 생성 + 정밀 하이브리드 검색**: 위키 파일 추가는 키워드 기반 고속 병렬 랭그래프 루프로 즉시 처리하고, 질의응답(Chat)은 `wiki/` + `raw/` + 긴 문서 구간(`passages`)을 ONNX 하이브리드 검색으로 탐색합니다.
 - **환각을 줄이는 결정적 검증**: 인용 발췌·파일 해시 대조, 단일 라이터 잠금과 실패 롤백, 부분 격리(quarantine), 중단 후 체크포인트 재개, coverage receipt를 코드로 강제합니다.
 - **실전 한국어·기업 환경 지원**: `kordoc` 한글 문서·표 추출, Windows Classic Outlook 메일 가져오기(GUI 탭 + CLI), 사내 LLM 추론 옵션 매핑(OpenAI/DeepSeek/Qwen/vLLM), 외부 로컬 ONNX 모델 프리셋과 실시간 재임베딩 진행률·ETA를 제공합니다.
+
+<p align="center">
+  <img src="branding/doctology-architecture.webp" alt="DocTology Studio v2 End-to-End Architecture" width="100%" />
+</p>
 
 ---
 
@@ -49,29 +53,31 @@ LangGraph와 OpenAI 호환 API 기반으로 동작하는 로컬 웹·데스크�
 | **건강 점검 & 작업공간 UI** | 끊긴 링크·추출 누락·미반영 원문 진단 및 원클릭 재선택, 드래그 리사이즈 3단 레이아웃, 지식 그래프 탐색, ONNX 설정 및 실시간 재임베딩 진행률·ETA |
 
 <p align="center">
-  <img src="branding/wiki-studio-project-mode.png" alt="DocTology 프로젝트 문서를 연결한 Wiki Studio 화면" width="820" />
+  <img src="branding/studio-v2-workspace.webp" alt="DocTology Studio v2 문서 대화 및 지식 그래프 화면" width="100%" />
   <br />
-  <sub>문서 열람, 근거 기반 대화, 추천 질문과 전체 지식 그래프를 한 화면에서 탐색하는 Studio 화면</sub>
+  <sub>Studio v2 메인 작업공간 — 좌측 탐색기, 중앙 문서 대화(문서 기반 추천 질문), 우측 지식 그래프·건강 점검 3단 레이아웃</sub>
 </p>
 
 <p align="center">
-  <img src="branding/wiki-studio-kanban-preview.png" alt="원문 처리 단계와 검증 상태를 보여 주는 작업 칸반 미리보기" width="820" />
+  <img src="branding/studio-v2-ingest.webp" alt="DocTology Studio v2 위키 파일 추가 및 원문 보드 화면" width="100%" />
   <br />
-  <sub>원문별 대기 · 분할 · 병렬 초안 · 검증 상태와 처리량을 추적하는 파이프라인 칸반 미리보기</sub>
+  <sub>Studio v2 위키 파일 추가 — 원문 보드, 병렬도·추론 강도·검토 게이트 설정 및 실시간 지식 그래프 연동</sub>
 </p>
 
 ---
 
-## 아키텍처 한눈에 보기
+## 이중 파이프라인과 결정적 게이트
 
-```mermaid
-flowchart LR
-    A["원문 유입<br/>raw/ · 파일/폴더 · kordoc/OCR · Classic Outlook"] --> B["위키 생성 (WikiIngestGraph)<br/>원문 분할 → 고속 키워드 병렬 초안 → 병합·검증·롤백"]
-    B --> C["Markdown 지식 저장소<br/>wiki/ (원본 진실) + raw/"]
-    C --> D["선택적 파생 인덱스<br/>SQLite FTS · Passages · Local ONNX"]
-    C --> E["위키 채팅 (WikiChatGraph)<br/>wiki + raw 하이브리드 검색 → 발췌·해시 검증 인용"]
-    D --> E
-```
+DocTology는 *"에이전트가 답했으니 완료"*라고 간주하지 않습니다. **위키 생성(Ingest)**과 **근거 기반 대화(Chat)**의 책임을 분리해 속도와 신뢰성을 동시에 확보합니다.
+
+<p align="center">
+  <img src="branding/doctology-dual-pipeline.webp" alt="DocTology Dual-Lane Engine and Deterministic Safety Gates" width="100%" />
+</p>
+
+- 일반 위키화 요청은 기본적으로 `full` coverage로 해석하고 heading/chunk별 반영·생략·보류 수량을 receipt로 기록합니다.
+- 위키 반영 중 오류가 발생하면 쓰기 잠금을 유지한 채 변경 파일을 롤백하고, 문제 단위만 격리(quarantine)합니다.
+- 채팅 답변의 인용은 이번 턴에 실제로 다시 읽은 파일의 발췌와 현재 파일 SHA-256 해시를 대조해 검증합니다.
+- 실패한 SQLite/ONNX 검색 인덱스는 Markdown 원본과 완료 상태를 절대 훼손하지 않습니다.
 
 ---
 
@@ -162,18 +168,6 @@ LLM Wiki 부트스트랩 시 `--sqlite on` / `--sqlite off`를 자유롭게 선�
 - `state/studio_passages.sqlite` / `state/studio_extra_vectors.sqlite`: 긴 문서 구간(overflow window) 및 추가 위키·원문 벡터
 
 자세한 CLI 전환과 모델 비교(`scripts/compare_studio_models.py`)는 [스킬 통합 안내](docs/SKILLS_INTEGRATION.md#generated-vault-search) 및 [Studio v2 안내서](studio/README.md#외부-임베딩-모델)를 참고하세요.
-
----
-
-## 결정적 게이트가 보장하는 것
-
-DocTology는 *"에이전트가 답했으니 완료"*라고 간주하지 않습니다.
-
-- 일반 위키화 요청은 기본적으로 `full` coverage로 해석하고 heading/chunk별 반영·생략·보류 수량을 receipt로 기록합니다.
-- 누락된 절차, 오래된 검토, 미반영 원문, 외부 파일 수정 충돌을 결정적으로 차단합니다.
-- 위키 반영 중 오류가 발생하면 쓰기 잠금을 유지한 채 변경 파일을 롤백하고, 문제 단위만 격리(quarantine)합니다.
-- 채팅 답변의 인용은 이번 턴에 실제로 다시 읽은 파일의 발췌와 현재 파일 해시를 대조해 검증합니다.
-- 실패한 SQLite/ONNX 검색 인덱스는 Markdown 완료 상태를 절대 훼손하지 않습니다.
 
 ---
 
