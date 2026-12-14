@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Native compilation](../../packaging/compile_core.py) builds the search modules selected in [the sidecar builder](../../packaging/build_backend.py). [Smoke checks](../../packaging/smoke_backend.py) run local ONNX retrieval and verify an answer citation in a disposable wiki.
+
 - [Reasoning controls](../../studio/core/reasoning.py) normalize advertised levels and translate Studio choices for [model requests](../../studio/core/llm.py). [ONNX settings](../../studio/core/onnx_config.py) validate the active artifacts and initialize missing search schemas.
 - [Lint actions](../../studio/web/lint_actions.js) match [health reports](../../studio/graphs/lint_graph.py) with live source digests. The [ingest graph](../../studio/graphs/ingest_graph.py) coordinates stop requests, durable drafts and the final handoff to review or publication.
 

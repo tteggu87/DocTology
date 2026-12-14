@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Windows desktop packaging](../../desktop/README.md) added a root NSIS build launcher, nine Cython search modules and checks for duplicate bytecode, local retrieval and verified citations in the frozen backend.
+
 - 2026-12-14 — [Studio v2](../../studio/README.md) added gateway reasoning settings, first-use SQLite setup for external embedding models, resumable draft cancellation and actionable health findings under 위키 파일 추가.
 
 - 2026-12-13 — [Studio desktop](../../desktop/README.md) added a Tauri 2 host and a Windows packaging workflow. External ONNX profiles can be saved, compared in isolated copies and applied per wiki. Users can disable Studio embeddings independently of the answer model. No model files or workspace state are included in the installer.

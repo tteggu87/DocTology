@@ -24,6 +24,8 @@ Studio v2는 로컬 위키에서 질문에 답하고, 원문을 위키에 반영
 
 ## 실행
 
+Windows 설치 파일을 만들려면 [빌드 도구 준비](../desktop/README.md)를 확인하고 루트의 [Build-Studio-Windows.bat](../Build-Studio-Windows.bat)를 실행하세요. 아래는 소스에서 직접 실행하는 방법입니다.
+
 저장소 루트에서 Python 3.12로 다음 명령을 실행합니다. Windows에서는 첫 줄에 `py -3.12`를 사용하고 아래 `.venv/bin/python`을 `.venv\Scripts\python.exe`로 바꾸세요.
 
 ```sh

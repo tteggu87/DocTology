@@ -24,15 +24,27 @@ cargo test --locked -- --include-ignored
 
 ## Windows x64 설치 파일 만들기
 
-Windows에서 64비트 Python 3.12, Node.js 24, 안정판 Rust MSVC 도구 체인과 Tauri CLI 2를 사용합니다. 저장소 루트에서 PowerShell로 실행하세요. 빌드 전용 `desktop/backend/`는 비어 있거나 없어야 합니다.
+저장소 루트의 [Build-Studio-Windows.bat](../Build-Studio-Windows.bat)를 더블클릭하세요. [Studio-v2.bat](../Studio-v2.bat)는 개발용 실행기입니다. 두 파일의 용도가 다릅니다.
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r packaging\requirements.txt
-.\.venv\Scripts\python.exe packaging\build_backend.py
-Set-Location desktop
-cargo test --locked -- --include-ignored
-npx --yes @tauri-apps/cli@2.13.1 build --config tauri.release.conf.json --bundles nsis,msi
+### 처음 한 번 준비할 도구
+
+- Windows x64에서 64비트 Python 3.12를 설치합니다. 명령 프롬프트에서 `python` 또는 `py -3.12`로 실행할 수 있어야 합니다.
+- 공식 Node.js 24 x64 배포판과 npm, npx를 설치합니다. 배포판의 LICENSE 파일도 필요합니다.
+- Visual Studio 2022 Build Tools의 **C++를 사용한 데스크톱 개발**과 Windows SDK, 안정판 Rust의 `x86_64-pc-windows-msvc` 도구 체인, WebView2를 준비합니다.
+- 패키지를 내려받을 수 있는 인터넷 연결과 넉넉한 디스크 공간이 필요합니다. 경로 길이 오류가 나면 `C:\src\DocTology`처럼 짧은 폴더에서 실행하세요.
+
+### 실행과 결과
+
+명령 프롬프트에서도 실행할 수 있습니다.
+
+```bat
+Build-Studio-Windows.bat
 ```
 
-[백엔드 빌드 도구](../packaging/build_backend.py)가 만든 `backend/doctology-studio.exe`와 `backend/_internal/`을 함께 묶습니다. 배포 설정에는 이 폴더 전체가 들어가므로 모델, 사용자 파일, API 키를 이곳에 두지 마세요. 설치 파일은 `desktop/target/release/bundle/` 아래에 생성됩니다. 공개 배포 전 실제 Windows PC에서 설치·업데이트·제거와 코드 서명을 별도로 확인하세요.
+성공하면 창에 표시된 `desktop\target\release\bundle\nsis\*-setup.exe`를 전달하세요. 설치 패키지는 현재 사용자용이며 한국어와 영어를 선택할 수 있습니다. 설치 대상 PC에는 개발 도구가 필요하지 않습니다. 임베딩 모델과 토크나이저는 설치 후 **ONNX 설정**에서 직접 연결하세요.
+
+[빌드 스크립트](../packaging/build_windows.py)는 `packaging\build\venv`에 전용 환경을 준비하고 핵심 검색 모듈을 컴파일합니다. 이어서 PyInstaller onedir 백엔드를 검증한 뒤 Rust 호스트 테스트와 Tauri NSIS 빌드를 실행합니다. 이전 설치 파일은 이번 빌드의 성공으로 처리하지 않습니다. 문제가 생기면 창의 첫 오류를 확인하세요.
+
+- `desktop\backend`는 자동으로 잠시 사용합니다. 이미 파일이 있다면 덮어쓰지 않고 중단합니다. 필요하면 내용을 확인한 뒤 다른 폴더로 옮기세요.
+- `Build-Studio-Windows.bat --ci`는 창을 일시 정지하지 않고 NSIS와 MSI를 모두 만듭니다. [Windows 워크플로](../.github/workflows/studio-windows.yml)는 그 뒤 NSIS를 직접 설치하고 설치된 백엔드를 다시 검사합니다.
+- [배포 범위와 검증 절차](../packaging/README.md)를 참고하세요. 현재 설치본에는 코드 서명이 없습니다. 외부 공개 전 배포자 서명, 기존 버전에서의 업데이트, 제거 절차를 확인하세요.
