@@ -53,6 +53,15 @@ LangGraph와 OpenAI 호환 API 기반으로 동작하는 로컬 웹·데스크�
 | **건강 점검 & 작업공간 UI** | 끊긴 링크·추출 누락·미반영 원문 진단 및 원클릭 재선택, 드래그 리사이즈 3단 레이아웃, 지식 그래프 탐색, ONNX 설정 및 실시간 재임베딩 진행률·ETA |
 
 <p align="center">
+  <img src="branding/studio-v2-demo.webp" alt="DocTology Studio v2 실제 작동 데모 (패널 리사이즈 · 위키 파일 추가 · 이메일 탭 · 문서 대화)" width="100%" />
+  <br />
+  <sub>Studio v2 실제 작동 화면 — 좌우 패널 드래그 리사이즈, 위키 파일 추가 원문 보드, Classic Outlook 이메일 탭, 문서 대화 및 실시간 지식 그래프</sub>
+</p>
+
+<details>
+<summary><strong>고해상도 정지 스크린샷 보기 (문서 대화 · 위키 파일 추가)</strong></summary>
+
+<p align="center">
   <img src="branding/studio-v2-workspace.webp" alt="DocTology Studio v2 문서 대화 및 지식 그래프 화면" width="100%" />
   <br />
   <sub>Studio v2 메인 작업공간 — 좌측 탐색기, 중앙 문서 대화(문서 기반 추천 질문), 우측 지식 그래프·건강 점검 3단 레이아웃</sub>
@@ -63,6 +72,8 @@ LangGraph와 OpenAI 호환 API 기반으로 동작하는 로컬 웹·데스크�
   <br />
   <sub>Studio v2 위키 파일 추가 — 원문 보드, 병렬도·추론 강도·검토 게이트 설정 및 실시간 지식 그래프 연동</sub>
 </p>
+
+</details>
 
 ---
 
