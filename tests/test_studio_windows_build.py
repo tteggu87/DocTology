@@ -55,8 +55,10 @@ class WindowsBuildTests(unittest.TestCase):
 
     def test_bat_launcher_uses_quoted_checkout_and_noninteractive_ci(self):
         text = (ROOT / "Build-Studio-Windows.bat").read_text(encoding="ascii")
+        # Tauri/tauri-winres use RC to locate the Windows resource compiler.
+        self.assertNotRegex(text, r'(?im)^\s*set\s+"?RC=')
         for part in ('pushd "%~dp0"', "DisableDelayedExpansion", "py -3.12", "packaging\\build_windows.py %*",
-                     "if not defined CI pause", "exit /b %RC%"):
+                     "if not defined CI pause", "exit /b %STUDIO_BUILD_EXIT%"):
             self.assertIn(part, text)
 
     def test_repeat_local_build_and_both_ci_installers(self):

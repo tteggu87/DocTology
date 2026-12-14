@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 pushd "%~dp0" || exit /b 1
-set "RC=1"
+set "STUDIO_BUILD_EXIT=1"
 set "PYTHONHOME="
 set "PYTHONPATH="
 set "VIRTUAL_ENV="
@@ -16,15 +16,15 @@ goto :done
 
 :python
 python -I packaging\build_windows.py %*
-set "RC=%ERRORLEVEL%"
+set "STUDIO_BUILD_EXIT=%ERRORLEVEL%"
 goto :done
 
 :launcher
 py -3.12 -I packaging\build_windows.py %*
-set "RC=%ERRORLEVEL%"
+set "STUDIO_BUILD_EXIT=%ERRORLEVEL%"
 
 :done
 popd
-if not "%RC%"=="0" echo [ERROR] Studio build failed. See the first error above.
+if not "%STUDIO_BUILD_EXIT%"=="0" echo [ERROR] Studio build failed. See the first error above.
 if "%~1"=="" if not defined CI pause
-exit /b %RC%
+exit /b %STUDIO_BUILD_EXIT%
