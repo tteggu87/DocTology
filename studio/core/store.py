@@ -11,6 +11,30 @@ from typing import Any
 import uuid
 
 
+def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
+    """Persist only display metrics, never candidate lists or document bodies."""
+    summary = {}
+    for key in ("scanCount", "scanTotal", "scanLimit", "readCalls", "passageHits"):
+        if type(usage.get(key)) is int and usage[key] >= 0:
+            summary[key] = usage[key]
+    for key in ("onnxUsed", "scanLimited"):
+        if isinstance(usage.get(key), bool):
+            summary[key] = usage[key]
+    for key in ("searchProfile", "searchProfileLabel", "fusionMode"):
+        if isinstance(usage.get(key), str):
+            summary[key] = usage[key]
+    lanes = usage.get("lanes")
+    if isinstance(lanes, dict):
+        summary["lanes"] = {
+            key: lanes[key] for key in ("onnx", "fts", "scan", "ppr_bridge", "wikilink")
+            if type(lanes.get(key)) is int and lanes[key] >= 0
+        }
+    missing = usage.get("missingEntities")
+    if isinstance(missing, list):
+        summary["missingEntities"] = [item for item in missing if isinstance(item, str)]
+    return summary
+
+
 class StudioStore:
     """Port-independent SQLite store; uses :memory: for read-only/project workspaces."""
 
@@ -71,6 +95,11 @@ class StudioStore:
                     receipts_json TEXT NOT NULL,
                     warnings_json TEXT NOT NULL,
                     created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS message_retrieval (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    read_paths_json TEXT NOT NULL,
+                    usage_json TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS graph_runs (
                     id TEXT PRIMARY KEY,
@@ -140,7 +169,11 @@ class StudioStore:
             if conv is None:
                 return None
             msgs = self._conn.execute(
-                "SELECT id, role, content, receipts_json, warnings_json, created_at FROM messages WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+                """SELECT m.id, m.role, m.content, m.receipts_json, m.warnings_json, m.created_at,
+                          r.read_paths_json, r.usage_json
+                   FROM messages m LEFT JOIN message_retrieval r
+                     ON r.message_id = m.id AND m.role = 'assistant'
+                   WHERE m.conversation_id = ? ORDER BY m.created_at, m.rowid""",
                 (conversation_id,),
             ).fetchall()
         return {
@@ -157,6 +190,9 @@ class StudioStore:
                     "receipts": json.loads(m["receipts_json"]),
                     "warnings": json.loads(m["warnings_json"]),
                     "createdAt": m["created_at"],
+                    **({"readPaths": json.loads(m["read_paths_json"]),
+                        "retrievalUsage": json.loads(m["usage_json"])}
+                       if m["read_paths_json"] is not None else {}),
                 }
                 for m in msgs
             ],
@@ -236,6 +272,20 @@ class StudioStore:
                     "INSERT INTO messages(id, conversation_id, role, content, receipts_json, warnings_json, created_at) VALUES (?,?,?,?,?,?,?)",
                     (assistant_id, conversation_id, "assistant", assistant_content, receipts_json, warnings_json, now + 0.0001),
                 )
+                # Only this transaction knows the exact run-to-answer pairing.
+                # Never infer one for old messages by matching text or timestamps.
+                reads = run_record.get("read_receipts")
+                if graph_id == "wiki_chat" and status == "completed" and isinstance(reads, list):
+                    paths = list(dict.fromkeys(
+                        item["path"] for item in reads
+                        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]
+                    ))
+                    usage = run_record.get("retrieval_usage")
+                    summary = _usage_summary(usage) if isinstance(usage, dict) else {}
+                    self._conn.execute(
+                        "INSERT INTO message_retrieval(message_id, read_paths_json, usage_json) VALUES (?,?,?)",
+                        (assistant_id, json.dumps(paths, ensure_ascii=False), json.dumps(summary, ensure_ascii=False)),
+                    )
                 self._conn.execute(
                     "INSERT OR REPLACE INTO graph_runs(id, graph_id, conversation_id, status, state_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
                     (run_id, graph_id, conversation_id, status, state_json, now, now),
