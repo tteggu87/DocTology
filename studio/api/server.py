@@ -43,7 +43,7 @@ from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
 from studio.graphs.chat_graph import WikiChatGraph
-from studio.graphs.ingest_graph import WikiIngestGraph, unit_drafted_event
+from studio.graphs.ingest_graph import IngestControls, WikiIngestGraph, unit_drafted_event
 from studio.graphs.lint_graph import WikiLintGraph
 from studio.graphs.registry import GraphRegistry
 from studio.graphs.state import GraphEvent, IngestState
@@ -911,6 +911,7 @@ class StudioServerApp:
             read_only_workspace=(mode == "project"),
         )
         self.checkpointer = create_checkpointer(self.workspace_root, mode=self.mode)
+        self.ingest_controls = IngestControls()
         self.token = token or secrets.token_urlsafe(24)
         self.registry = GraphRegistry.default(
             lambda: WikiChatGraph(self.retrieval, self.llm, skills=self.skills),
@@ -979,7 +980,7 @@ class StudioServerApp:
     def create_ingest_graph(self, *, stream_units: bool = False) -> WikiIngestGraph:
         # stream_units is retained for callers of the earlier HTTP-specific graph factory.
         return WikiIngestGraph(self.workspace_root, self.llm, self.store, mode=self.mode,
-                               skills=self.skills, checkpointer=self.checkpointer)
+                               skills=self.skills, checkpointer=self.checkpointer, controls=self.ingest_controls)
 
     def conversation_lock(self, conversation_id: str) -> threading.Lock:
         with self._conv_locks_guard:
@@ -1270,7 +1271,7 @@ def _make_handler(app: StudioServerApp):
                 return self._stream_ingest(events, state, fill_missing_drafts=True)
             graph: WikiIngestGraph = app.registry.get("wiki_ingest").runner_factory()
             state = graph.start(raw_sources, parallelism=parallelism, **options)
-            code = 200 if state.status == "certified" else (202 if state.status == "interrupted" else 422)
+            code = 200 if state.status in {"certified", "cancelled"} else (202 if state.status == "interrupted" else 422)
             return self._send_json(state.to_record(), code=code)
 
         def _start_sse(self) -> None:
@@ -1313,7 +1314,7 @@ def _make_handler(app: StudioServerApp):
                 saved = app.store.get_graph_run(rid)
                 if saved:
                     state = IngestState.from_record(saved["state"])
-                if fill_missing_drafts and connected:
+                if fill_missing_drafts and connected and state.status != "cancelled":
                     headings = {unit["unitId"]: unit.get("headingPath", "") for unit in state.planned_units}
                     for mapping in state.unit_mappings:
                         uid = mapping["unitId"]
@@ -1364,7 +1365,9 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"error": str(exc)}, code=404)
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, code=400)
-            code = 200 if state.status in {"certified", "rejected"} else (202 if state.status == "interrupted" else 422)
+            code = 200 if state.status in {"certified", "rejected", "cancelled"} else (
+                202 if state.status == "interrupted" else 422
+            )
             return self._send_json(state.to_record(), code=code)
 
         def _handle_conversation_promote(self, conv_id: str, body: dict[str, Any]) -> None:
@@ -1516,6 +1519,20 @@ def _make_handler(app: StudioServerApp):
                 if self._read_json_body() is None:
                     return
                 return self._stream_lint()
+            if route == "/api/v2/ingest/cancel":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                if app.mode != "wiki":
+                    return self._send_json({"error": "Ingest is disabled in read-only/project mode"}, code=403)
+                if body.get("expectedRoot") is None:
+                    return self._send_json({"error": "expectedRoot is required"}, code=400)
+                run_id = body.get("runId")
+                if not isinstance(run_id, str) or not run_id.strip():
+                    return self._send_json({"error": "runId is required"}, code=400)
+                if not app.ingest_controls.cancel(run_id):
+                    return self._send_json({"error": "Run is inactive or past the cancellation point"}, code=409)
+                return self._send_json({"runId": run_id, "status": "cancelling"}, code=202)
             if route in {"/api/v2/ingest/start", "/api/v2/ingest/start/stream"}:
                 body = self._read_json_body()
                 if body is None:

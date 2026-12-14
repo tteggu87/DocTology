@@ -22,7 +22,7 @@ from langgraph.config import get_stream_writer
 from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.pregel._executor import BackgroundExecutor
-from langgraph.types import Command, Send, interrupt
+from langgraph.types import Command, Overwrite, Send, interrupt
 
 from studio.core.checkpoint import StudioSqliteSaver, create_checkpointer
 from studio.core.gates import (
@@ -208,6 +208,46 @@ class _IngestLGState(TypedDict, total=False):
     current_node: str
 
 
+class IngestControls:
+    """Coordinate requests from different HTTP threads within one Studio workspace."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[str, str] = {}
+
+    @contextmanager
+    def claim(self, run_id: str, *, cancellable: bool = True) -> Iterator[None]:
+        with self._lock:
+            if run_id in self._active:
+                raise ValueError(f"Ingest run {run_id} is already streaming")
+            self._active[run_id] = "running" if cancellable else "sealed"
+        try:
+            yield
+        finally:
+            with self._lock:
+                del self._active[run_id]
+
+    def cancel(self, run_id: str) -> bool:
+        with self._lock:
+            if self._active.get(run_id) not in {"running", "cancelling"}:
+                return False
+            self._active[run_id] = "cancelling"
+            return True
+
+    def requested(self, run_id: str) -> bool:
+        with self._lock:
+            return self._active.get(run_id) == "cancelling"
+
+    def seal(self, run_id: str) -> bool:
+        """Resolve a stop racing the handoff to review, publish, or a terminal result."""
+        with self._lock:
+            if self._active.get(run_id) == "cancelling":
+                return False
+            if run_id in self._active:
+                self._active[run_id] = "sealed"
+            return True
+
+
 class WikiIngestGraph:
     """Native LangGraph deterministic pipeline for wiki ingestion with Send fan-out, interrupt/Command, and pure-Python gates."""
 
@@ -220,6 +260,7 @@ class WikiIngestGraph:
         mode: str = "wiki",
         skills: SkillLoader | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
+        controls: IngestControls | None = None,
         max_unit_bytes: int = 16384,
         parallelism: int = 4,
         max_retries: int = 2,
@@ -240,6 +281,7 @@ class WikiIngestGraph:
         self.incremental = bool(incremental)
         self._owns_checkpointer = checkpointer is None
         self.checkpointer = checkpointer or create_checkpointer(self.workspace_root, mode=mode)
+        self.controls = controls or IngestControls()
         self.compiled_graph = self._build_graph()
 
     def close(self) -> None:
@@ -265,7 +307,7 @@ class WikiIngestGraph:
         builder.add_conditional_edges(
             "plan_units",
             self._route_fan_out_drafts,
-            ["draft_unit", "reconcile_conflicts"],
+            ["draft_unit", "reconcile_conflicts", END],
         )
         builder.add_edge("draft_unit", "reconcile_conflicts")
         builder.add_conditional_edges(
@@ -354,7 +396,7 @@ class WikiIngestGraph:
 
     def _draft_single_unit(
         self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str | None = None,
-    ) -> tuple[UnitMapping, str]:
+    ) -> tuple[UnitMapping, str] | None:
         """Read a verified byte range and its preceding structure for an isolated draft."""
         unit_text, context = read_unit_with_context(self.workspace_root, unit)
         structural_hint = (
@@ -400,6 +442,8 @@ class WikiIngestGraph:
             f"{existing_block}\n{structural_hint}"
             f"--- UNIT CONTENT ---\n{unit_text}\n--- END UNIT ---"
         )
+        if self.controls.requested(run_id):
+            return None
         response = self.llm.complete(
             LLMRequest(
                 messages=[
@@ -509,7 +553,7 @@ class WikiIngestGraph:
         # Semantic LLM merge when updating an existing wiki page or merging cross-source drafts
         distinct_sources = {str(m.get("sourcePath") or "") for m in mappings}
         needs_semantic_merge = bool(existing_text.strip()) or len(distinct_sources) > 1
-        if needs_semantic_merge and draft_texts:
+        if needs_semantic_merge and draft_texts and not self.controls.requested(run_id):
             merge_system = (
                 "You are a DocTology wiki semantic merge worker. Merge the existing wiki page (if provided) "
                 "and the new draft sections into a single coherent Markdown page.\n"
@@ -700,12 +744,46 @@ class WikiIngestGraph:
 
     # ---------- LangGraph Nodes & Routing ----------
 
+    def _cancelled(
+        self, lg: _IngestLGState, by_uid: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        # Preserve completed unit drafts only. Always revalidate sources and
+        # rebuild merges against live targets before offering a fresh review.
+        if by_uid is None:
+            by_uid = {m["unitId"]: m for m in lg.get("unit_mappings") or []}
+        completed = []
+        for unit in lg.get("planned_units") or []:
+            mapping = by_uid.get(unit["unitId"])
+            if mapping is None:
+                continue
+            if mapping.get("draftPath") and not mapping.get("draftSha256"):
+                path = self.workspace_root / mapping["draftPath"]
+                if path.is_symlink() or not path.is_file():
+                    continue
+                mapping = {**mapping, "draftSha256": file_digest(path)}
+            completed.append(mapping)
+        update = {
+            "status": "cancelled", "current_node": "preflight_and_plan",
+            "unit_mappings": completed, "completed_unit_ids": [m["unitId"] for m in completed],
+            "draft_manifest": {}, "base_target_hashes": {}, "conflicts": [],
+            "review_decision": None, "interrupt_payload": None,
+            # Clear LangGraph's additive channels before this thread is resumed.
+            "draft_results": Overwrite([]), "draft_errors": Overwrite([]),
+        }
+        self._checkpoint_store(self._to_ingest_state({**lg, **update}))
+        self._emit(GraphEvent("cancelled", {
+            "runId": lg["run_id"], "completedUnits": len(completed),
+            "totalUnits": len(lg.get("planned_units") or []),
+        }))
+        return update
+
     def _node_preflight_and_plan(self, lg: _IngestLGState) -> dict[str, Any]:
         t0 = time.monotonic()
         run_id = lg["run_id"]
         source_paths = list(lg.get("source_paths") or [])
         node = {"node": "preflight_and_plan", "runId": run_id,
                 "parallelism": lg.get("parallelism", self.parallelism)}
+        self._emit(GraphEvent("node_start", {**node, "activeSourceCount": len(source_paths)}))
         normalized_sources: list[str] = []
         source_hashes: dict[str, str] = {}
         skipped_sources: list[str] = []
@@ -717,16 +795,21 @@ class WikiIngestGraph:
         elif lg.get("source_hashes"):
             # Unit-boundary resumes must not draft from a now-stale extraction.
             errors = check_source_freshness(self.workspace_root, lg["source_hashes"])
-            if not errors:
-                return {"status": "running", "current_node": "plan_units"}
+            normalized_sources = source_paths
+            source_hashes = dict(lg["source_hashes"])
+            skipped_sources = list(lg.get("skipped_sources") or [])
         else:
             try:
                 for raw_src in source_paths:
+                    if self.controls.requested(run_id):
+                        return self._cancelled(lg)
                     abs_path, rel_posix = validate_source_path(self.workspace_root, raw_src)
                     if rel_posix not in source_hashes:
                         source_hashes[rel_posix] = file_digest(abs_path)
                         if error := check_extraction(self.workspace_root, rel_posix):
                             errors.append(error)
+                if self.controls.requested(run_id):
+                    return self._cancelled(lg)
                 if not errors and lg.get("incremental"):
                     certified = self._previously_certified_source_hashes(list(source_hashes))
                     skipped_sources = [p for p, digest in source_hashes.items() if certified.get(p) == digest]
@@ -741,7 +824,9 @@ class WikiIngestGraph:
                 errors = [f"preflight_failed: {exc}"]
 
         node["activeSourceCount"] = len(normalized_sources)
-        self._emit(GraphEvent("node_start", node))
+        terminal = bool(errors or (not normalized_sources and skipped_sources))
+        if self.controls.requested(run_id) or (terminal and not self.controls.seal(run_id)):
+            return self._cancelled(lg)
         if errors:
             self._checkpoint_store(self._to_ingest_state({**lg, "status": "failed", "gate_errors": errors}))
             self._emit(GraphEvent("node_end", {**node, "status": "failed", "durationMs": _elapsed_ms(t0)}))
@@ -786,7 +871,7 @@ class WikiIngestGraph:
 
     @staticmethod
     def _route_after_preflight(lg: _IngestLGState) -> str:
-        return END if lg.get("status") in {"failed", "certified"} else "plan_units"
+        return END if lg.get("status") in {"failed", "certified", "cancelled"} else "plan_units"
 
     def _node_plan_units(self, lg: _IngestLGState) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -794,8 +879,20 @@ class WikiIngestGraph:
         self._emit(GraphEvent("node_start", {"node": "plan_units", "runId": run_id}))
         planned = list(lg.get("planned_units") or [])
         update: dict[str, Any] = {"current_node": "fan_out_drafts"}
-        if not planned:
+        if planned:
+            # Redraft staging files removed or changed while the run was stopped.
+            valid = []
+            for mapping in lg.get("unit_mappings") or []:
+                if digest := mapping.get("draftSha256"):
+                    path = self.workspace_root / mapping["draftPath"]
+                    if path.is_symlink() or not path.is_file() or file_digest(path) != digest:
+                        continue
+                valid.append(mapping)
+            update.update(unit_mappings=valid, completed_unit_ids=[m["unitId"] for m in valid])
+        else:
             for src_rel in lg.get("source_paths") or []:
+                if self.controls.requested(run_id):
+                    return self._cancelled(lg)
                 units = split_source_units(
                     self.workspace_root,
                     src_rel,
@@ -829,9 +926,11 @@ class WikiIngestGraph:
         return update
 
     def _route_fan_out_drafts(self, lg: _IngestLGState) -> list[Send] | str:
+        if lg.get("status") == "cancelled":
+            return END
         completed = set(lg.get("completed_unit_ids") or [])
         pending = [u for u in (lg.get("planned_units") or []) if str(u["unitId"]) not in completed]
-        if not pending:
+        if not pending or self.controls.requested(lg["run_id"]):
             return "reconcile_conflicts"
         return [
             Send(
@@ -849,6 +948,8 @@ class WikiIngestGraph:
 
     def _node_draft_unit(self, payload: dict[str, Any]) -> dict[str, Any]:
         run_id = str(payload["run_id"])
+        if self.controls.requested(run_id):
+            return {"draft_results": [], "draft_errors": []}
         model = str(payload.get("model") or "")
         unit = SourceUnit.from_dict(payload["unit"])
         with self._slot_lock:
@@ -867,7 +968,10 @@ class WikiIngestGraph:
                    **lane}
         try:
             self._emit(GraphEvent("unit_started", started))
-            mapping, _ = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort"))
+            draft = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort"))
+            if draft is None:
+                return {"draft_results": [], "draft_errors": []}
+            mapping, _ = draft
             result = mapping.to_dict()
             event = unit_drafted_event(run_id, result, unit.heading_path)
             event.data.update(lane, durationMs=_elapsed_ms(t0))
@@ -887,6 +991,8 @@ class WikiIngestGraph:
         draft_errors = list(lg.get("draft_errors") or [])
         by_uid = {m["unitId"]: m for m in lg.get("unit_mappings") or []}
         by_uid.update((m["unitId"], m) for m in lg.get("draft_results") or [])
+        if self.controls.requested(run_id):
+            return self._cancelled(lg, by_uid)
         reused_hashes = {m["targetPath"]: m["reusedTargetSha256"] for m in by_uid.values()
                          if m.get("reusedFromRunId")}
         # A newly generated draft can select a previously untouched page. Fall
@@ -902,11 +1008,15 @@ class WikiIngestGraph:
                     break
                 for uid in collisions:
                     result = self._node_draft_unit({**lg, "unit": plans[uid]})
+                    if not result["draft_results"] and self.controls.requested(run_id):
+                        return self._cancelled(lg, by_uid)
                     if result["draft_errors"]:
                         draft_errors.extend(result["draft_errors"])
                         break
                     by_uid[uid] = result["draft_results"][0]
         if draft_errors:
+            if not self.controls.seal(run_id):
+                return self._cancelled(lg, by_uid)
             st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": draft_errors})
             self._checkpoint_store(st)
             self._emit(GraphEvent("node_end", {"node": "reconcile_conflicts", "runId": run_id,
@@ -935,6 +1045,8 @@ class WikiIngestGraph:
         model = str(lg.get("model") or "")
         reasoning_effort = lg.get("reasoning_effort")
         for target_path, group in sorted(grouped.items()):
+            if self.controls.requested(run_id):
+                return self._cancelled(lg, by_uid)
             existing_text = ""
             try:
                 target_abs, _ = validate_wiki_target_path(self.workspace_root, target_path)
@@ -967,6 +1079,8 @@ class WikiIngestGraph:
                     }
                 )
 
+        if self.controls.requested(run_id):
+            return self._cancelled(lg, by_uid)
         update = {
             "unit_mappings": ordered_mappings,
             "completed_unit_ids": completed_ids,
@@ -994,11 +1108,13 @@ class WikiIngestGraph:
 
     @staticmethod
     def _route_after_reconcile(lg: _IngestLGState) -> str:
-        return END if lg.get("status") == "failed" else "review_gate"
+        return END if lg.get("status") in {"failed", "cancelled"} else "review_gate"
 
     def _node_review_gate(self, lg: _IngestLGState) -> dict[str, Any]:
         t0 = time.monotonic()
         run_id = lg["run_id"]
+        if not self.controls.seal(run_id):
+            return self._cancelled(lg)
         self._emit(GraphEvent("node_start", {"node": "review_gate", "runId": run_id}))
         conflicts = list(lg.get("conflicts") or [])
         decision = lg.get("review_decision")
@@ -1076,10 +1192,12 @@ class WikiIngestGraph:
 
     @staticmethod
     def _route_after_review(lg: _IngestLGState) -> str:
-        return END if lg.get("status") == "rejected" else "apply_and_gate"
+        return END if lg.get("status") in {"rejected", "cancelled"} else "apply_and_gate"
 
     def _node_apply_and_gate(self, lg: _IngestLGState) -> dict[str, Any]:
         t0 = time.monotonic()
+        if not self.controls.seal(lg["run_id"]):
+            return self._cancelled(lg)
         state = self._to_ingest_state(lg)
         node = {"node": "apply_and_gate", "runId": state.run_id}
         self._emit(GraphEvent("node_start", node))
@@ -1454,7 +1572,8 @@ class WikiIngestGraph:
             "status": "pending",
             "current_node": "preflight_and_plan",
         }
-        yield from self._stream_run(initial, self._to_ingest_state(initial), effective_parallelism)
+        with self.controls.claim(rid):
+            yield from self._stream_run(initial, self._to_ingest_state(initial), effective_parallelism)
 
     def start(
         self,
@@ -1496,6 +1615,14 @@ class WikiIngestGraph:
         model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> Iterator[tuple[GraphEvent, IngestState]]:
+        # Claim before reading durable state so concurrent requests cannot
+        # replay the same stopped run or consume the same approval twice.
+        with self.controls.claim(run_id, cancellable=decision is None):
+            yield from self._resume_claimed(run_id, decision, feedback, model, reasoning_effort)
+
+    def _resume_claimed(
+        self, run_id: str, decision: str | None, feedback: str, model: str | None, reasoning_effort: str | None,
+    ) -> Iterator[tuple[GraphEvent, IngestState]]:
         saved = self.store.get_graph_run(run_id)
         if saved is None or saved.get("graphId") != "wiki_ingest":
             raise KeyError(f"Ingest run not found: {run_id}")
@@ -1504,11 +1631,15 @@ class WikiIngestGraph:
             raise ValueError(f"Ingest run {run_id} is already terminal ({state.status})")
         if decision is not None and decision not in {"approve", "reject"}:
             raise ValueError(f"Invalid review decision: {decision!r}")
+        if state.status == "cancelled" and decision is not None:
+            raise ValueError("Resume a cancelled run without a review decision")
+        if state.status == "interrupted" and decision is None:
+            raise ValueError("A review decision is required")
 
         config = {"configurable": {"thread_id": run_id}}
         snapshot = self.compiled_graph.get_state(config)
-        if snapshot is not None and snapshot.next:
-            parallelism = self._effective_parallelism(snapshot.values.get("parallelism"))
+        parallelism = self._effective_parallelism(snapshot.values.get("parallelism") if snapshot else None)
+        if state.status != "cancelled" and snapshot is not None and snapshot.next:
             # Native LangGraph Command(resume=...) from persistent StudioSqliteSaver checkpoint
             cmd = Command(
                 resume={
@@ -1521,7 +1652,7 @@ class WikiIngestGraph:
             yield from self._stream_run(cmd, state, parallelism)
             return
 
-        # Unit-boundary recovery for runs seeded directly in StudioStore without a LangGraph thread
+        # Unit-boundary recovery for stopped runs and runs seeded directly in StudioStore.
         if model is not None:
             state.model = model
         if reasoning_effort is not None:
@@ -1530,7 +1661,6 @@ class WikiIngestGraph:
             state.review_decision = decision
         if feedback:
             state.review_feedback = feedback
-        parallelism = self._effective_parallelism(None)
         seeded: _IngestLGState = {
             "run_id": state.run_id,
             "parallelism": parallelism,

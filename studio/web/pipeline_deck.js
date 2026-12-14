@@ -10,7 +10,7 @@ const columns = {
 const labels = {
   idle: "대기", running: "진행 중", done: "완료", waiting: "검토 대기", skipped: "스킵",
   queued: "대기", drafting: "초안 생성 중", review: "검토 대기", certified: "Studio 검증 완료",
-  omitted: "생략", quarantined: "격리", failed: "실패", rejected: "거절", stopped: "중단", unknown: "상태 확인 필요",
+  cancelled: "중단", omitted: "생략", quarantined: "격리", failed: "실패", rejected: "거절", stopped: "중단", unknown: "상태 확인 필요",
 };
 const stageKey = node => applySteps.includes(node) ? "apply_and_gate" : node;
 const fileName = path => path.split("/").pop().replace(/\.extracted\.md$/i, "");
@@ -86,7 +86,7 @@ function finishCards(run, status, written) {
     if (["quarantined", "failed", "skipped", "omitted"].includes(card.status)) continue;
     if (status === "certified" && targets.has(card.targetPath)) card.status = "certified";
     else if (status === "rejected") card.status = "rejected";
-    else if (status === "failed") card.status = "stopped";
+    else if (status === "failed" || (status === "cancelled" && !card.arrived)) card.status = "stopped";
   }
 }
 
@@ -145,7 +145,11 @@ function applyRecord(run, record) {
     }
   } else if (run.status === "interrupted") nodes.review_gate.status = "waiting";
   else if (run.status === "rejected") nodes.review_gate.status = "rejected";
-  else if (run.status === "failed" && nodes[run.current]) nodes[run.current].status = "failed";
+  else if (run.status === "cancelled") {
+    // The persisted cursor points at preflight for a restart. No stage is still running.
+    for (const node of Object.values(nodes)) if (node.status === "running") node.status = "stopped";
+    if (!run.unitCount) inputs.status = "stopped";
+  } else if (run.status === "failed" && nodes[run.current]) nodes[run.current].status = "failed";
   const refresh = nodes.refresh_retrieval.data.retrievalRefresh;
   if (refresh?.status) nodes.refresh_retrieval.status = refreshStatus(refresh);
 }
@@ -385,7 +389,7 @@ export function createPipelineDeck(hostElement, { onSelectPath, onOpenReview } =
   const viewport = html("div", "dag-viewport");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "인제스트 실행 그래프");
+  viewport.setAttribute("aria-label", "위키 추가 진행 그래프");
   const canvas = svg("svg", { class: "dag-canvas", role: "group", "aria-label": "단계와 병렬 워커" });
   viewport.append(canvas);
   const inspector = html("section", "node-inspector-bar"), inspectorTitle = html("h4"),
@@ -496,7 +500,7 @@ export function createPipelineDeck(hostElement, { onSelectPath, onOpenReview } =
       drawnCount = run.parallelism;
       if (selected && !diagram.nodes.has(selected)) selected = "";
     }
-    const unknownSlots = run.unitCount > 0 && ["certified", "interrupted", "failed", "rejected"].includes(run.status)
+    const unknownSlots = run.unitCount > 0 && ["certified", "interrupted", "failed", "rejected", "cancelled"].includes(run.status)
       && lanes.every(lane => !lane.units.length);
     setText(diagram.workerCaption, unknownSlots ? "병렬 초안 · 배정 기록 없음" : "병렬 초안 · " + run.parallelism + "개 워커");
     for (const [key, el] of diagram.nodes) {

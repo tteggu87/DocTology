@@ -180,6 +180,8 @@ function clearElement(el) {
 }
 
 function ingestLabel(run) {
+  if (run.status === "cancelled") return "중단됨 · 이어서 작업 가능";
+  if (run.status === "interrupted") return "검토 대기";
   if (run.status !== "certified") return run.status;
   return run.quarantined_targets?.length ? "부분 반영 · 격리 확인" : "Studio 검증 완료";
 }
@@ -192,7 +194,7 @@ function setStatusBadge(el, run) {
     el.classList.add("badge-warn");
   } else if (status === "certified" || status === "completed") {
     el.classList.add("badge-success");
-  } else if (status === "interrupted") {
+  } else if (status === "interrupted" || status === "cancelled") {
     el.classList.add("badge-warn");
   } else if (status === "failed" || status === "rejected") {
     el.classList.add("badge-danger");
@@ -294,7 +296,8 @@ function updateSelection(preview = true) {
   $("autonomous-ingest-checkbox").disabled = busy || $("require-review-checkbox").checked;
   $("ingest-parallelism-select").disabled = busy;
   $("selected-raw-count").textContent = count + "개 선택";
-  $("start-ingest-btn").disabled = !count || Boolean(state.ingestGraph) || promotingChat;
+  $("start-ingest-btn").disabled = !count || busy;
+  $("continue-ingest-btn").hidden = busy || preview || state.activeRun?.status !== "cancelled";
   for (const group of $("raw-source-list").children) {
     const folder = group.querySelector(".folder-checkbox");
     if (!folder) continue;
@@ -1666,7 +1669,7 @@ function renderRunList() {
   if (!state.runs.length) {
     const li = document.createElement("li");
     li.className = "doc-meta";
-    li.textContent = "인제스트 기록이 없습니다.";
+    li.textContent = "위키 추가 기록이 없습니다.";
     list.appendChild(li);
     return;
   }
@@ -1687,6 +1690,7 @@ function renderRunList() {
       switchTab("ingest");
       renderIngestState(run.state);
       showRunOnLoom(run.state);
+      if (run.state.status === "cancelled") $("continue-ingest-btn").focus();
     });
     li.appendChild(btn);
     list.appendChild(li);
@@ -1696,6 +1700,7 @@ function renderRunList() {
 function renderIngestState(runState) {
   if (state.activeRun?.run_id !== runState.run_id) $("review-feedback").value = "";
   state.activeRun = runState;
+  $("continue-ingest-btn").hidden = Boolean(state.ingestGraph) || runState.status !== "cancelled";
   renderRunList();
 
   const resultCard = $("ingest-result-card");
@@ -1917,6 +1922,7 @@ function runSummary(run) {
     return parts.join(" · ");
   }
   if (run.status === "interrupted") return "위키 반영 전 검토 대기";
+  if (run.status === "cancelled") return `중단됨 · 초안 ${run.completed_unit_ids?.length || 0}개 보관 · 위키 미반영`;
   if (run.status === "rejected") return "반영 거절";
   return run.gate_errors?.join(" · ") || run.status;
 }
@@ -2038,7 +2044,7 @@ async function ingestWithProgress(resume, payload, onEvent) {
   let failure = "";
   for await (const { eventType, payload: event } of readEvents(resp)) {
     onEvent(eventType, event);
-    if (eventType === "error") failure = event.error || event.errors?.join(" · ") || "인제스트 실패";
+    if (eventType === "error") failure = event.error || event.errors?.join(" · ") || "위키 추가 실패";
     if (eventType === "done") {
       const record = event.run || event;
       const run = record.state || record;
@@ -2048,6 +2054,40 @@ async function ingestWithProgress(resume, payload, onEvent) {
   throw new Error(failure || "진행 연결이 종료되었습니다. 실행 기록을 확인하세요.");
 }
 
+function updateStopButtons(live) {
+  for (const button of live.stopButtons) {
+    button.hidden = !live.canCancel;
+    button.disabled = !live.runId || live.stopping;
+    button.textContent = live.stopping ? "중단 요청 중…" : "작업 중단";
+  }
+}
+
+async function stopIngest() {
+  const live = state.ingestGraph;
+  if (!live?.runId || !live.canCancel || live.stopping) return;
+  live.stopping = true;
+  updateStopButtons(live);
+  try {
+    const result = await apiPost("/api/v2/ingest/cancel", { runId: live.runId });
+    if (state.ingestGraph !== live || !live.canCancel) return;
+    if (result.status === 409) {
+      live.canCancel = false;
+      showToast("이미 반영 단계에 들어갔거나 종료된 작업입니다.");
+    } else if (!result.ok) {
+      throw new Error(result.body.error || "중단 요청 실패");
+    } else {
+      live.setProgress("진행 중인 요청이 끝나면 중단합니다. 완료한 초안은 보관합니다.");
+    }
+  } catch (err) {
+    if (state.ingestGraph === live) {
+      live.stopping = false;
+      reportError(err);
+    }
+  } finally {
+    if (state.ingestGraph === live) updateStopButtons(live);
+  }
+}
+
 async function runIngest(options, card = null) {
   if (state.ingestGraph) return;
   const resume = Boolean(options.runId);
@@ -2055,7 +2095,16 @@ async function runIngest(options, card = null) {
   state.ingestGraph = live;
   previewSelection = false;
   let certifiedRefresh;
-  let drafted = 0;
+  let drafted = resume ? state.activeRun.completed_unit_ids?.length || 0 : 0;
+  live.canCancel = !options.decision;
+  live.stopButtons = [$("stop-ingest-btn")];
+  if (card && live.canCancel) {
+    live.chatStop = actionButton("작업 중단", stopIngest, "btn-danger");
+    card.links.append(live.chatStop);
+    live.stopButtons.push(live.chatStop);
+  }
+  live.setProgress = setProgress;
+  updateStopButtons(live);
   const strip = $("ingest-stream-status");
   function setProgress(message) {
     strip.textContent = message;
@@ -2078,18 +2127,23 @@ async function runIngest(options, card = null) {
         document.querySelector("#view-ingest .ingest-layout")?.scrollTo?.({ top: 0, behavior: reduced ? "auto" : "smooth" });
       }
     }
-    setProgress(resume ? "검토 결과 반영 중…" : "원문 확인 중…");
+    setProgress(options.decision ? "검토 결과 반영 중…" : "원문 확인 중…");
     strip.classList.remove("hidden");
     $("loom-summary").hidden = true;
     $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = true;
     updateSelection(false);
     updatePromoteButtonVisibility();
     renderRunList();
-    const run = await ingestWithProgress(resume, {
+    // Continue a stopped run with the saved model and effort, even after a reload.
+    const run = await ingestWithProgress(resume, resume && !options.decision ? options : {
       ...options,
       model: $("model-input").value.trim() || (resume ? state.activeRun.model : ""),
       reasoningEffort: state.reasoningEffort,
     }, (type, event) => {
+      if (type === "node_start" && event.runId) live.runId = event.runId;
+      if ((type === "node_start" && ["review_gate", "apply_and_gate", "refresh_retrieval"].includes(event.node))
+          || ["cancelled", "interrupted", "certified", "error", "done"].includes(type)) live.canCancel = false;
+      updateStopButtons(live);
       ingestLoom.ingestEvent(type, event);
       pipelineDeck.handleEvent(type, event);
       if (card) {
@@ -2097,6 +2151,7 @@ async function runIngest(options, card = null) {
         card.loom?.ingestEvent(type, event);
       }
       updateIngestGraph(type, event);
+      if (live.stopping && live.canCancel) return;
       if (type === "node_start" || type === "node_end") {
         setProgress((ingestStages[event.node] || event.node) + (type === "node_end" ? " 완료" : " 진행 중…"));
       } else if (type === "unit_drafted") {
@@ -2111,12 +2166,13 @@ async function runIngest(options, card = null) {
       } else if (type === "rejected") {
         setProgress("위키 반영 거절");
       } else if (type === "error") {
-        setProgress(event.error || event.errors?.join(" · ") || "인제스트 오류");
+        setProgress(event.error || event.errors?.join(" · ") || "위키 추가 오류");
       }
     });
     if (resume) $("review-feedback").value = "";
     showRunOnLoom(run);
     renderIngestState(run);
+    if (run.status === "cancelled") showToast(runSummary(run));
     if (card) {
       card.run = run;
       card.events = [];
@@ -2124,7 +2180,16 @@ async function runIngest(options, card = null) {
       card.status.textContent = runSummary(run);
       card.status.dataset.status = run.status;
       card.reviewButton?.remove();
-      if (run.status === "interrupted") {
+      if (run.status === "cancelled") {
+        card.reviewButton = actionButton("중단한 작업 보기", () => {
+          if (state.ingestGraph) return;
+          switchTab("ingest");
+          renderIngestState(run);
+          showRunOnLoom(run);
+          $("continue-ingest-btn").focus();
+        });
+        card.links.append(card.reviewButton);
+      } else if (run.status === "interrupted") {
         card.reviewButton = actionButton("초안 검토하기", () => {
           if (state.ingestGraph) return;
           switchTab("ingest");
@@ -2141,12 +2206,15 @@ async function runIngest(options, card = null) {
       }
     }
   } catch (err) {
-    const message = "인제스트 상태 확인 필요 · " + err.message;
+    const message = "위키 추가 상태 확인 필요 · " + err.message;
     pipelineDeck.handleEvent("connection_lost", { error: err.message });
     $("loom-summary").textContent = message;
     if (card) card.status.textContent = message;
     showToast(message, "error");
   } finally {
+    live.canCancel = false;
+    updateStopButtons(live);
+    live.chatStop?.remove();
     // A later refresh must win even if certification and the final record arrive together.
     await certifiedRefresh;
     await refreshIngestViews();
@@ -2170,6 +2238,7 @@ async function resumeIngest(decision) {
   if (!state.activeRun || promotingChat) return;
   const runId = state.activeRun.run_id;
   const card = [...chatLoomCards.values()].flat().find(item => item.run?.run_id === runId);
+  if (!decision && state.activeRun.status === "cancelled") return runIngest({ runId }, card);
   return runIngest({ runId, decision, feedback: $("review-feedback").value.trim() }, card);
 }
 
@@ -3750,6 +3819,8 @@ for (const [mode, stage] of [["deck", "ingest-command-deck"], ["loom", "ingest-l
 for (const id of ["autonomous-ingest-checkbox", "incremental-ingest-checkbox", "require-review-checkbox", "ingest-parallelism-select"]) {
   $(id).addEventListener("change", () => updateSelection());
 }
+$("stop-ingest-btn").addEventListener("click", stopIngest);
+$("continue-ingest-btn").addEventListener("click", () => resumeIngest().catch(reportError));
 $("start-ingest-btn").addEventListener("click", startIngest);
 $("approve-ingest-btn").addEventListener("click", () => resumeIngest("approve").catch(reportError));
 $("reject-ingest-btn").addEventListener("click", () => resumeIngest("reject").catch(reportError));

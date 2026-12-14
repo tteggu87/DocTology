@@ -10,7 +10,7 @@ const phases = {
   single_writer_apply: "위키 반영", run_loop_gates: "품질 검증", repair_node: "자율 수선",
   quarantined: "문서 격리", seal_and_certify: "검증 기록", certified: "Studio 검증 완료",
   refresh_retrieval: "검색 색인 갱신", interrupted: "검토 대기", interrupt: "검토 대기",
-  failed: "수집 실패", error: "수집 실패", rejected: "검토 반려",
+  cancelled: "중단 · 초안 보관", failed: "수집 실패", error: "수집 실패", rejected: "검토 반려",
 };
 const names = {draft: "초안", applied: "반영", repair: "수선", isolated: "격리", passed: "검증"};
 const leaf = path => path.split("/").pop();

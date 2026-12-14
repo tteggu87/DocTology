@@ -160,6 +160,12 @@ assert.equal(snap().convergence.arrived,0);
 deck.applyFinalState({run_id:"older",status:"rejected",current_node:"review_gate",
   source_paths:[sourcePath],planned_units:units,unit_mappings:drafts});
 assert.ok(snap().columns.final.every(c=>c.status==="rejected"));
+deck.applyFinalState({run_id:"cancelled-test",status:"cancelled",current_node:"preflight_and_plan",
+  source_paths:[sourcePath],planned_units:units,unit_mappings:drafts.slice(0,2)});
+assert.equal(snap().columns.review.length,2);
+assert.equal(snap().columns.final.length,4);
+assert.ok(snap().columns.final.every(c=>c.status==="stopped"));
+assert.ok(snap().lanes.every(l=>l.status!=="running"));
 deck.setIdlePreview({selectedSources:Array.from({length:105}, (_,i)=>"raw/"+i+".md"),parallelism:2});
 assert.equal(snap().columns.queued.length,105);
 assert.equal(all().filter(e=>e.className==="kanban-card").length,60);

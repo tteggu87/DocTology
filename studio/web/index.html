@@ -88,7 +88,7 @@
 
       <section id="runs-section" class="sidebar-section">
         <div class="section-header">
-          <h2>인제스트 실행</h2>
+          <h2>위키 추가 기록</h2>
           <button id="refresh-runs-btn" class="btn-icon" type="button" aria-label="새로고침" title="새로고침">↻</button>
         </div>
         <ul id="run-list" class="item-list"></ul>
@@ -99,7 +99,7 @@
     <section id="workspace-main" class="panel panel-center">
       <nav class="tab-bar" role="tablist" aria-label="작업 모드">
         <button id="tab-chat" class="tab-btn active" type="button" role="tab" aria-selected="true">문서 대화</button>
-        <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">인제스트</button>
+        <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">위키 파일 추가</button>
       </nav>
 
       <!-- Wiki Q&A View -->
@@ -116,7 +116,7 @@
         </template>
         <div id="chat-messages" class="chat-messages"></div>
 
-        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button" title="원문 작업 보드의 검토·무인·증분 설정을 적용합니다.">대화로 위키 만들기</button></div>
+        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button" title="위키 파일 추가 탭에서 선택한 검토 및 자동 처리 설정을 사용합니다.">대화로 위키 만들기</button></div>
         <div id="stream-status" class="stream-status hidden">
           <div id="node-pills" class="node-pills" aria-label="답변 생성 단계"></div>
         </div>
@@ -147,11 +147,13 @@
         <div class="ingest-layout">
           <header class="deck-header">
             <div class="deck-heading">
-              <h2>인제스트 파이프라인</h2>
+              <h2>위키 추가 진행 상황</h2>
               <div id="ingest-stream-status" class="ingest-progress hidden" role="status"></div>
               <span id="loom-summary" role="status">원문 선택 대기</span>
             </div>
-            <div class="deck-view-toggle" role="group" aria-label="인제스트 보기">
+            <button id="stop-ingest-btn" type="button" class="btn-danger" hidden>작업 중단</button>
+            <button id="continue-ingest-btn" type="button" class="btn-primary" hidden>이어서 작업</button>
+            <div class="deck-view-toggle" role="group" aria-label="진행 상황 보기">
               <button id="deck-mode-btn" type="button" aria-pressed="true" aria-controls="ingest-command-deck">관제 데크 <span>(DAG + 칸반)</span></button>
               <button id="loom-mode-btn" type="button" aria-pressed="false" aria-controls="ingest-loom-stage">Loom</button>
             </div>
@@ -167,7 +169,7 @@
           </section>
           <div class="card">
             <div class="card-header">
-              <h3>원문 작업 보드</h3>
+              <h3>원문 선택</h3>
               <div class="board-controls">
                 <label class="parallel-control">병렬
                   <select id="ingest-parallelism-select" aria-label="병렬 워커 수">
@@ -175,13 +177,13 @@
                   </select>
                 </label>
                 <button id="refresh-board-btn" class="btn-sm" type="button">변경 감지</button>
-                <label class="checkbox-label" title="충돌 자동 병합 및 복구 불가 타깃 부분 격리로 무인 완주">
+                <label class="checkbox-label" title="충돌을 자동으로 병합하고 복구할 수 없는 문서는 제외합니다.">
                   <input id="autonomous-ingest-checkbox" type="checkbox" checked />
-                  무인 자율
+                  자동 처리
                 </label>
-                <label class="checkbox-label" title="이미 검증된 미변경 원문은 LLM 호출 없이 건너뛰기">
+                <label class="checkbox-label" title="위키에 반영한 뒤 바뀌지 않은 원문은 건너뜁니다.">
                   <input id="incremental-ingest-checkbox" type="checkbox" checked />
-                  증분 스킵
+                  완료한 원문 건너뛰기
                 </label>
                 <label class="checkbox-label" title="위키 반영 전 초안을 수동 검토 후 승인">
                   <input id="require-review-checkbox" type="checkbox" />
@@ -189,6 +191,7 @@
                 </label>
               </div>
             </div>
+            <p class="doc-meta" id="raw-next-step">파일을 올린 뒤 원문을 선택하세요. ‘반영 전 검토’를 켜면 초안을 승인한 후에만 위키에 저장됩니다.</p>
             <section id="raw-dropzone" aria-labelledby="raw-drop-label" hidden>
               <svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 14V8l3-3h9l3 3h8v6M11 12h11M2.5 15h10l2.5 3h14l-3 9h-21z"/>
@@ -198,7 +201,7 @@
                 <p class="drop-formats">MD · TXT · PDF · PPTX · DOCX · CSV · HTML · DOC · RTF · JSON · YAML</p>
                 <p id="optional-formats" class="drop-formats">HWP · HWPX · HML · HWPML · XLS · XLSX (kordoc) · PNG · JPG · WebP (OCR)</p>
                 <div class="dropzone-actions">
-                  <button id="upload-raw-btn" class="btn-sm" type="button">파일 추가</button>
+                  <button id="upload-raw-btn" class="btn-sm" type="button">원문 파일 추가</button>
                   <button id="upload-folder-btn" class="btn-sm" type="button">폴더 올리기</button>
                   <button id="import-folder-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="import-folder-dialog">로컬 폴더 가져오기</button>
                 </div>
@@ -229,7 +232,7 @@
             </div>
             <div id="raw-source-list" class="source-checklist"></div>
             <div id="ingest-actions" class="card-actions">
-              <button id="start-ingest-btn" class="btn-primary" type="button">선택 원문 인제스트</button>
+              <button id="start-ingest-btn" class="btn-primary" type="button">선택한 원문으로 위키 만들기</button>
             </div>
           </div>
 
