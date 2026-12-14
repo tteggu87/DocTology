@@ -3669,8 +3669,29 @@ async function bootstrap() {
   updatePromoteButtonVisibility();
 }
 
+const LAYOUT_STORAGE_PREFIX = "doctology.v2.layout.";
+const PANEL_RESIZE_BOUNDS = {
+  left: { min: 180, max: 420, varName: "--left-custom-width", suffix: "left-width" },
+  right: { min: 260, max: 640, varName: "--right-custom-width", suffix: "right-width" },
+};
+const PANEL_CENTER_MIN = 360;
+const PANEL_RESIZER_PX = 6;
+
+function clampPanelWidth(side, width, totalWidth, otherWidth = 0, resizerCount = 2) {
+  const spec = PANEL_RESIZE_BOUNDS[side];
+  const parsed = Number(width);
+  if (!spec || !Number.isFinite(parsed)) return null;
+  let upper = spec.max;
+  if (Number.isFinite(totalWidth) && totalWidth > 0) {
+    const available = totalWidth - Math.max(0, otherWidth) - resizerCount * PANEL_RESIZER_PX - PANEL_CENTER_MIN;
+    upper = Math.min(upper, Math.max(spec.min, Math.floor(available)));
+  }
+  return Math.round(Math.min(upper, Math.max(spec.min, parsed)));
+}
+
 /* ---------- Event Listeners ---------- */
 
+const panelToggleSetters = {};
 for (const [id, className, inverted] of [
   ["toggle-left-panel-btn", "left-collapsed", true],
   ["toggle-right-panel-btn", "right-collapsed", true],
@@ -3678,18 +3699,193 @@ for (const [id, className, inverted] of [
 ]) {
   const button = $(id);
   const shell = $("studio-shell");
-  const key = "doctology.v2.layout." + className;
+  const prefName = LAYOUT_STORAGE_PREFIX + className;
   function setPanel(active) {
     shell.classList.toggle(className, active);
     button.setAttribute("aria-pressed", String(inverted ? !active : active));
   }
-  try { setPanel(localStorage.getItem(key) === "true"); } catch { setPanel(false); }
+  panelToggleSetters[className] = (active, persist = true) => {
+    setPanel(active);
+    if (persist) {
+      try { localStorage.setItem(prefName, String(active)); } catch { /* Session layout remains available. */ }
+    }
+  };
+  try { setPanel(localStorage.getItem(prefName) === "true"); } catch { setPanel(false); }
   button.addEventListener("click", () => {
     const active = !shell.classList.contains(className);
-    setPanel(active);
-    try { localStorage.setItem(key, String(active)); } catch { /* Session layout remains available. */ }
+    if (className === "wide-panels") resetCustomPanelWidths({ persist: true });
+    panelToggleSetters[className](active, true);
+    if (className === "right-collapsed" || className === "wide-panels") {
+      requestAnimationFrame(() => refreshGraphAfterResize());
+    }
   });
 }
+
+const customPanelWidths = { left: null, right: null };
+const panelHandles = { left: $("resize-left-handle"), right: $("resize-right-handle") };
+const panelNodes = { left: $("library"), right: $("inspector") };
+
+let customWidthRuleIndex = -1;
+
+function layoutStyleSheet() {
+  for (const sheet of document.styleSheets || []) {
+    try {
+      if (sheet.href && new URL(sheet.href, location.href).pathname.endsWith("/styles.css")) {
+        void sheet.cssRules;
+        return sheet;
+      }
+    } catch { /* Ignore unreadable stylesheets. */ }
+  }
+  return null;
+}
+
+function syncCustomPanelWidthRule() {
+  const sheet = layoutStyleSheet();
+  if (!sheet) return;
+  if (customWidthRuleIndex >= 0 && customWidthRuleIndex < sheet.cssRules.length) {
+    sheet.deleteRule(customWidthRuleIndex);
+    customWidthRuleIndex = -1;
+  }
+  const declarations = [];
+  if (customPanelWidths.left !== null) declarations.push(`--left-custom-width:${customPanelWidths.left}px`);
+  if (customPanelWidths.right !== null) declarations.push(`--right-custom-width:${customPanelWidths.right}px`);
+  if (declarations.length) {
+    customWidthRuleIndex = sheet.insertRule(`#studio-shell{${declarations.join(";")}}`, sheet.cssRules.length);
+  }
+}
+
+function refreshGraphAfterResize() {
+  if ($("inspector-graph-view")?.classList.contains("active") && (state.knowledgeGraph.nodes.length || state.ingestGraph)) {
+    renderGraphPanel();
+  }
+}
+
+function activePanelWidth(side) {
+  const shell = $("studio-shell");
+  if (shell.classList.contains(`${side}-collapsed`)) return 0;
+  if (customPanelWidths[side] !== null) return customPanelWidths[side];
+  return panelNodes[side]?.getBoundingClientRect().width || PANEL_RESIZE_BOUNDS[side].min;
+}
+
+function activeResizerCount() {
+  const shell = $("studio-shell");
+  return (shell.classList.contains("left-collapsed") ? 0 : 1) + (shell.classList.contains("right-collapsed") ? 0 : 1);
+}
+
+function applyCustomPanelWidth(side, width, { persist = false } = {}) {
+  const shell = $("studio-shell");
+  const spec = PANEL_RESIZE_BOUNDS[side];
+  const handle = panelHandles[side];
+  const prefName = LAYOUT_STORAGE_PREFIX + spec.suffix;
+  if (width === null || width === undefined) {
+    customPanelWidths[side] = null;
+    syncCustomPanelWidthRule();
+    handle?.removeAttribute("aria-valuenow");
+    if (persist) {
+      try { localStorage.removeItem(prefName); } catch { /* Ignore storage errors. */ }
+    }
+    return null;
+  }
+  const other = side === "left" ? "right" : "left";
+  const clamped = clampPanelWidth(side, width, shell.clientWidth || window.innerWidth, activePanelWidth(other), activeResizerCount());
+  if (clamped === null) return null;
+  customPanelWidths[side] = clamped;
+  syncCustomPanelWidthRule();
+  handle?.setAttribute("aria-valuenow", String(clamped));
+  if (persist) {
+    try { localStorage.setItem(prefName, String(clamped)); } catch { /* Ignore storage errors. */ }
+  }
+  return clamped;
+}
+
+function resetCustomPanelWidths({ persist = false } = {}) {
+  applyCustomPanelWidth("left", null, { persist });
+  applyCustomPanelWidth("right", null, { persist });
+}
+
+for (const side of ["left", "right"]) {
+  const spec = PANEL_RESIZE_BOUNDS[side];
+  let saved = null;
+  try { saved = localStorage.getItem(LAYOUT_STORAGE_PREFIX + spec.suffix); } catch { saved = null; }
+  if (saved !== null && saved !== "") {
+    applyCustomPanelWidth(side, Number(saved), { persist: false });
+  }
+  const handle = panelHandles[side];
+  if (!handle) continue;
+
+  handle.addEventListener("pointerdown", event => {
+    const shell = $("studio-shell");
+    if (event.button !== 0 || !matchMedia("(min-width: 901px)").matches || shell.classList.contains(`${side}-collapsed`)) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = panelNodes[side].getBoundingClientRect().width;
+    let moved = false;
+    shell.classList.add("is-resizing");
+    handle.classList.add("dragging");
+    try { handle.setPointerCapture?.(event.pointerId); } catch { /* Fallback to window listeners. */ }
+
+    function onMove(moveEvent) {
+      const delta = side === "left" ? moveEvent.clientX - startX : startX - moveEvent.clientX;
+      if (Math.abs(delta) > 1 && shell.classList.contains("wide-panels")) {
+        panelToggleSetters["wide-panels"]?.(false, true);
+      }
+      moved = true;
+      applyCustomPanelWidth(side, startWidth + delta, { persist: false });
+    }
+
+    function onFinish(endEvent) {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onFinish);
+      window.removeEventListener("pointercancel", onFinish);
+      shell.classList.remove("is-resizing");
+      handle.classList.remove("dragging");
+      try { handle.releasePointerCapture?.(endEvent.pointerId); } catch { /* Ignore capture release errors. */ }
+      if (moved && customPanelWidths[side] !== null) {
+        applyCustomPanelWidth(side, customPanelWidths[side], { persist: true });
+        if (side === "right") refreshGraphAfterResize();
+      }
+    }
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onFinish);
+    window.addEventListener("pointercancel", onFinish);
+  });
+
+  handle.addEventListener("dblclick", () => {
+    applyCustomPanelWidth(side, null, { persist: true });
+    if (side === "right") requestAnimationFrame(() => refreshGraphAfterResize());
+  });
+
+  handle.addEventListener("keydown", event => {
+    const shell = $("studio-shell");
+    if (!matchMedia("(min-width: 901px)").matches || shell.classList.contains(`${side}-collapsed`)) return;
+    if (event.key === "Home" || event.key === "Enter") {
+      event.preventDefault();
+      applyCustomPanelWidth(side, null, { persist: true });
+      if (side === "right") requestAnimationFrame(() => refreshGraphAfterResize());
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const step = event.shiftKey ? 48 : 16;
+    const grow = (side === "left" && event.key === "ArrowRight") || (side === "right" && event.key === "ArrowLeft");
+    if (shell.classList.contains("wide-panels")) panelToggleSetters["wide-panels"]?.(false, true);
+    const current = panelNodes[side].getBoundingClientRect().width;
+    applyCustomPanelWidth(side, current + (grow ? step : -step), { persist: true });
+    if (side === "right") refreshGraphAfterResize();
+  });
+}
+
+let resizeClampFrame = 0;
+window.addEventListener("resize", () => {
+  if (resizeClampFrame) return;
+  resizeClampFrame = requestAnimationFrame(() => {
+    resizeClampFrame = 0;
+    if (!matchMedia("(min-width: 901px)").matches) return;
+    if (customPanelWidths.left !== null) applyCustomPanelWidth("left", customPanelWidths.left, { persist: false });
+    if (customPanelWidths.right !== null) applyCustomPanelWidth("right", customPanelWidths.right, { persist: false });
+  });
+});
 
 for (const button of $("lint-filter-bar").children) {
   button.addEventListener("click", () => {

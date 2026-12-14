@@ -77,7 +77,12 @@ const source = fs.readFileSync("studio/web/app.js", "utf8").split("/* ----------
   .replace(/^import .*;$/gm, "");
 const app = Function("markdown", "createKnowledgeLoom", "createPipelineDeck", source +
   "\nrunIngest = (options, card) => ({options, card});" +
-  "\nreturn {state, startIngest, buildFromChatSource, refreshFiles, ingestLabel}")({}, () => ({}), () => ({}));
+  "\nreturn {state, startIngest, buildFromChatSource, refreshFiles, ingestLabel, clampPanelWidth}")({}, () => ({}), () => ({}));
+assert.equal(app.clampPanelWidth("left", 100, 1280, 320, 2), 180);
+assert.equal(app.clampPanelWidth("left", 500, 1280, 320, 2), 420);
+assert.equal(app.clampPanelWidth("right", 700, 1280, 230, 2), 640);
+assert.equal(app.clampPanelWidth("right", 500, 920, 210, 2), 338);
+assert.equal(app.clampPanelWidth("left", "bad", 1280, 320, 2), null);
 assert.equal(app.ingestLabel({status:"certified"}), "Studio 검증 완료");
 assert.match(app.ingestLabel({status:"certified", quarantined_targets:[{}]}), /부분 반영/);
 app.state.selectedRaw.add("raw/selected.md");
@@ -178,7 +183,8 @@ assert.equal(get("file-pager").hidden, true);
                             self.assertIn('src="/app.js"', body)
                             self.assertNotIn("onclick=", body)
                             self.assertIn(">위키 파일 추가</button>", body)
-                            for control in ("stop-ingest-btn", "continue-ingest-btn", "lint-select-btn"):
+                            for control in ("stop-ingest-btn", "continue-ingest-btn", "lint-select-btn",
+                                            "resize-left-handle", "resize-right-handle"):
                                 self.assertEqual(body.count(f'id="{control}"'), 1)
                         elif path == "/app.js":
                             self.assertNotIn("innerHTML", body)
