@@ -35,3 +35,36 @@ jobs:
       - run: python -m unittest discover -s tests -p test_wiki_sqlite_semantic.py
       - run: python -m unittest discover -s tests -p test_studio_v2_real_onnx.py
       - run: python -m unittest discover -s tests -p test_studio_v2_vector_search.py
+
+  windows-fingerprints:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - run: python -m pip install numpy onnx onnxruntime tokenizers -r requirements-studio.txt
+      - name: Compare path and handle timestamps on this Python build
+        shell: python
+        run: |
+          import os, sys, tempfile, time
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as tmp:
+              path = Path(tmp) / "probe"
+              path.write_bytes(b"before")
+              time.sleep(0.05)
+              path.write_bytes(b"after!")
+              with path.open("rb") as handle:
+                  a, b = path.stat(), os.fstat(handle.fileno())
+              print(sys.version, "ctime equal:", a.st_ctime_ns == b.st_ctime_ns,
+                    "birthtime equal:", a.st_birthtime_ns == b.st_birthtime_ns)
+      - run: python -m unittest discover -s tests -p test_wiki_sqlite_semantic.py -k windows_artifact -v
+      - run: python -m unittest discover -s tests -p test_wiki_dashboard_fingerprints.py -v
+      - run: python -m unittest discover -s tests -p test_wiki_raw_retrieval.py -k same_stat -v
+      - run: python -m unittest discover -s tests -p test_studio_v2_index_compat.py -v
+      - run: python -m unittest discover -s tests -p test_studio_v2_passages.py -k same_stat -v
+      - run: python -m unittest discover -s tests -p test_studio_v2_real_onnx.py -v

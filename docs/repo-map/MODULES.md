@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Document stamps](../../runtime/wiki_dashboard_index.py) retain the five metadata fields and append a Windows-only SHA-256 digest. [Studio v2](../../studio/core/retrieval.py) checks the same format. [Raw indexing](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py) compares source checksums on Windows and verifies the final manifest before commit.
+
 - [Native compilation](../../packaging/compile_core.py) builds the search modules selected in [the sidecar builder](../../packaging/build_backend.py). [Smoke checks](../../packaging/smoke_backend.py) run local ONNX retrieval and verify an answer citation in a disposable wiki.
 
 - [Reasoning controls](../../studio/core/reasoning.py) normalize advertised levels and translate Studio choices for [model requests](../../studio/core/llm.py). [ONNX settings](../../studio/core/onnx_config.py) validate the active artifacts and initialize missing search schemas.

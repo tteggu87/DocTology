@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+On Windows, [model verification](../.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py) compares consistent path and handle metadata and retains content verification. Wiki query readiness checks the existing corpus digest. [Studio discovery](../runtime/wiki_dashboard_index.py), raw indexing, document caches and [supplemental vectors](../studio/core/extra_index.py) detect same-size edits with restored modification times. Older discovery stamps refresh on the next index update. The passive dashboard SQLite indicator still reports stat-level freshness.
+
 The [Windows source launcher](../Studio-v2.bat) opens its own dynamically assigned loopback port unless overridden. Each server holds its launch-time UI files to avoid mixing API and browser versions during an update. [Browser startup](../studio/web/app.js) reads workspace identity and graph availability with the session token. Optional lint actions, engine probes and panel refreshes run separately. Essential startup failures offer a reload link. The [Windows browser check](../packaging/smoke_windows_launcher.py) exercises the BAT handoff to Edge.
 
 [Studio v2](../studio/README.md) uses gateway metadata and model-specific reasoning controls for chat and drafting. Health findings can select unchanged, eligible sources on the wiki file tab. Drafting can stop before review and resume from validated unit drafts. Re-embedding with a configured local model prepares missing SQLite schema files and distinguishes an empty wiki from an inference failure.
