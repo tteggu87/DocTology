@@ -3097,6 +3097,10 @@ function updateOnnxControls() {
   $("onnx-reindex-btn").title = dirty ? "변경한 설정을 먼저 저장하세요." : "";
   $("onnx-draft-status").textContent = !onnxConfig ? "" :
     dirty ? "편집 중인 설정은 아직 적용되지 않았습니다. 모델을 변경한 후에는 벡터를 재임베딩하세요." :
+    !off && !onnxConfig.configured && onnxConfig.profiles?.length ?
+      "저장한 프로필을 선택하고 ‘적용’을 누르면 재임베딩할 수 있습니다." :
+    !off && onnxConfig.configured && onnxConfig.sqliteConfigured === false ?
+      "처음 재임베딩할 때 이 위키의 검색 색인을 자동으로 준비합니다." :
     !off && onnxConfig.status?.state === "stale" ? "현재 모델에 맞춰 벡터를 재임베딩하세요." : "";
   for (const card of $("onnx-model-list").children) {
     const selected = card.dataset.modelPath === $("onnx-model-path").value &&
@@ -3132,6 +3136,7 @@ function renderOnnxConfig(config) {
   const name = onnxModelName({...status, activeProfile: config.activeProfile, modelPath: config.modelPath});
   let label = "미설정";
   if (config.disabled) label = "임베딩 꺼짐";
+  else if (status.state === "empty") label = "검색 색인 준비됨 · 문서 추가 대기";
   else if (status.available) label = [
     "준비 완료",
     status.vectors != null && `기본 위키 벡터 ${documentCount(status.vectors)}`,
@@ -3362,7 +3367,7 @@ async function reindexOnnx() {
     const ready = res.ok && result.status === "ready";
     if (ready) pendingPassages = undefined;
     const counts = [
-      "벡터 생성 완료",
+      result.schemaCreated ? "검색 색인 준비 및 벡터 생성 완료" : "벡터 생성 완료",
       result.vectors != null && `기본 위키 ${documentCount(result.vectors)}`,
       result.extra?.documents != null && `원문·추가 위키 ${documentCount(result.extra.documents)}`,
       result.passages?.windows != null && `추가 구간 ${documentCount(result.passages.windows)}`,

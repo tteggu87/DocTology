@@ -86,7 +86,10 @@ def smoke(bundle: Path) -> None:
             request("onnx/config", tiny_model(work / "외부 모델"))
             result = request("onnx/reindex", {"passages": True})
             assert result.get("status") == "ready" and result["dimensions"] == 2, result
+            assert result["schemaCreated"], "The fresh wiki should prepare SQLite automatically"
             assert request("retrieval/status")["onnx"]["available"]
+            repeat = request("onnx/reindex", {"passages": True})
+            assert repeat["status"] == "ready" and not repeat["schemaCreated"], repeat
         finally:
             process.stdin.close()
             try:

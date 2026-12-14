@@ -17,7 +17,8 @@ from unittest.mock import Mock, patch
 from studio.api.server import StudioServerApp, create_server
 from studio.core.llm import CallableLLMClient
 from studio.core.onnx_config import (
-    clear_onnx_config, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
+    _SCHEMA, _ensure_schema, clear_onnx_config, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config,
+    scan_onnx_folder,
 )
 from studio.core.retrieval import WikiBootstrapBinding
 
@@ -180,8 +181,9 @@ class StudioOnnxTests(unittest.TestCase):
     def test_http_reindex_auth_root_and_missing_schema(self):
         self.server()
         body = {"expectedRoot": str(self.root)}
-        status, skipped = self.request("onnx/reindex", body)
-        self.assertEqual((status, skipped["status"], skipped["reason"]), (200, "skipped", "sqlite_not_configured"))
+        status, result = self.request("onnx/reindex", body)
+        self.assertEqual((status, result["status"], result["reason"]), (200, "error", "onnx_not_configured"))
+        self.assertFalse((self.root / "templates").exists())
         result = {"status": "ready", "vectors": 2}
         with patch("studio.api.server.rebuild_onnx_vectors", return_value=result) as rebuild:
             self.assertEqual(self.request("onnx/reindex", body, token=False)[0], 403)
@@ -201,6 +203,59 @@ class StudioOnnxTests(unittest.TestCase):
             self.assertEqual(self.request(route, body)[0], 403)
         self.assertEqual(self.request("onnx/config")[0], 200)
         self.assertFalse(self.config_path.exists())
+
+    def test_reindex_bootstraps_empty_wiki_only_for_an_active_model(self):
+        self.server()
+        (self.root / "wiki").mkdir(exist_ok=True)
+        body = {"expectedRoot": str(self.root)}
+        schema = self.root / _SCHEMA
+        self.request("onnx/config", {**body, **self.artifacts(), "profileName": "업무", "saveOnly": True})
+        self.assertEqual(self.request("onnx/reindex", body)[1]["reason"], "onnx_not_configured")
+        self.request("onnx/config", {**body, "activateProfile": "업무"})
+        self.request("onnx/config", {**body, "disabled": True})
+        self.assertEqual(self.request("onnx/reindex", body)[1]["reason"], "embeddings_disabled")
+        self.request("onnx/config", {**body, "disabled": False})
+        self.assertFalse(schema.exists())
+        mod = WikiBootstrapBinding._load_module(self.root)
+        provider = Mock(spec=["embed", "close", "model_identity", "tokenizer_identity", "preprocessing_identity"],
+                        model_identity="demo", tokenizer_identity="tokenizer", preprocessing_identity="mean")
+        with (patch.object(WikiBootstrapBinding, "_probe_packages", return_value={"allReady": True}),
+              patch.object(mod, "provider_from_config", return_value=provider)):
+            status, result = self.request("onnx/reindex", body)
+            self.assertEqual((status, result["status"]), (200, "skipped"), result)
+            self.assertEqual(result["reason"], "no_indexable_documents")
+            self.assertTrue(result["schemaCreated"])
+            self.assertTrue((self.root / "state/wiki_index.sqlite").is_file())
+            self.assertEqual(self.request("onnx/config")[1]["status"]["state"], "empty")
+            page = self.file("wiki/concepts/page.md", "# Doc\nSample text")
+            provider.embed.side_effect = lambda texts: [[1., 0.] for _ in texts]
+            result = self.request("onnx/reindex", body)[1]
+            self.assertEqual(result["status"], "ready", result)
+            self.assertFalse(result["schemaCreated"])
+            self.assertEqual(result["vectors"], 1)
+            self.assertEqual(page.read_text(), "# Doc\nSample text")
+
+    def test_first_schema_publication_is_safe_and_retryable(self):
+        (self.root / "wiki").mkdir()
+        schema = self.root / _SCHEMA
+        with patch("studio.core.onnx_config.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                _ensure_schema(self.root)
+        self.assertFalse(schema.exists())
+        self.assertEqual(list(schema.parent.iterdir()), [])
+        self.assertTrue(_ensure_schema(self.root))
+        schema.write_text("-- custom schema")
+        self.assertFalse(_ensure_schema(self.root))
+        self.assertEqual(schema.read_text(), "-- custom schema")
+        schema.unlink()
+        target = self.file("other.sql", "-- keep")
+        for path in (self.root / "state/wiki_index.sqlite", schema):
+            path.symlink_to(target)
+            with self.assertRaises(ValueError):
+                _ensure_schema(self.root)
+            path.unlink()
+            self.assertFalse(schema.exists())
+        self.assertEqual(target.read_text(), "-- keep")
 
     def test_rebuild_persists_vectors_and_semantic_query_reads_them(self):
         mod = WikiBootstrapBinding._load_module(self.root)

@@ -2,7 +2,6 @@
 import importlib.util
 import os
 from pathlib import Path
-import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -27,10 +26,7 @@ class StudioCpuOnnxTests(unittest.TestCase):
             if name.startswith("WIKI_ONNX_") or name == "WIKI_TOKENIZER":
                 del os.environ[name]
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        bootstrap = Path(__file__).resolve().parents[1] / ".agents/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py"
         schema = root / "templates/llm-wiki-three-layer/sqlite_operational.schema.sql"
-        schema.parent.mkdir(parents=True)
-        schema.write_text(runpy.run_path(str(bootstrap))["sqlite_operational_schema_sql"](), encoding="utf-8")
         pages = root / "wiki/concepts"
         pages.mkdir(parents=True)
         for title in ("Alpha", "Beta"):
@@ -54,9 +50,21 @@ class StudioCpuOnnxTests(unittest.TestCase):
             save_model(model, root / "model.onnx")
 
         write_model([1, 0])
+        # An environment-only connection was visible as configured in the UI,
+        # but the server used to reject it before trying to prepare SQLite.
+        with patch.dict(os.environ, WIKI_ONNX_MODEL=str(root / "model.onnx"),
+                        WIKI_TOKENIZER=str(root / "tokenizer.json")):
+            result = rebuild_onnx_vectors(root)
+            self.assertEqual(result["status"], "ready", result)
+            self.assertTrue(result["schemaCreated"])
+            self.assertTrue(result["onnx"]["sqliteConfigured"])
+            self.assertFalse((root / "state/retrieval_config.json").exists())
+            self.assertEqual(UnifiedRetrieval(root).search("alias").candidates[0].title, "Alpha")
+        schema.unlink()  # A copied wiki can retain the database without the template.
         save_onnx_config(root, {"modelPath": "model.onnx", "tokenizerPath": "tokenizer.json"})
         result = rebuild_onnx_vectors(root)
         self.assertEqual(result["status"], "ready", result)
+        self.assertTrue(result["schemaCreated"])
         self.assertEqual((result["vectors"], result["dimensions"]), (2, 2))
         self.assertTrue(result["onnx"]["status"]["available"])
         retrieval = UnifiedRetrieval(root)
@@ -72,6 +80,7 @@ class StudioCpuOnnxTests(unittest.TestCase):
         self.assertTrue(fallback.warnings)
         rebuilt = rebuild_onnx_vectors(root)
         self.assertEqual(rebuilt["status"], "ready", rebuilt)
+        self.assertFalse(rebuilt["schemaCreated"])
         self.assertEqual(retrieval.search("alias").candidates[0].title, "Beta")
 
         questions = root / "questions.jsonl"

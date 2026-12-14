@@ -55,6 +55,8 @@ def refresh_wiki_retrieval_index(workspace_root: Path, *, passages: bool | None 
             extra = refresh_extra(root, overflow=passages)
             if empty and extra.get("documents"):
                 info.update(semantic_status="ready", semantic_reason=None, dimensions=extra["dimensions"])
+            elif empty and extra.get("documents") == 0 and info["semantic_status"] == "pending":
+                info.update(semantic_status="empty", semantic_reason="no_indexable_documents")
         return {
             "status": "refreshed",
             "extra": extra,

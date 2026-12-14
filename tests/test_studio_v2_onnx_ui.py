@@ -107,6 +107,11 @@ globalThis.fetch = async (url, options) => {
 };
 await app.apiPost("/api/v2/onnx/config", payload);
 
+app.renderOnnxConfig({...payload, configured: true, sqliteConfigured: false, status: {}});
+app.updateOnnxControls();
+assert.match(get("onnx-draft-status").textContent, /자동으로 준비/);
+app.renderOnnxConfig({...payload, configured: true, sqliteConfigured: true, status: {state:"empty"}});
+assert.match(get("onnx-status-summary").children[0].children[0].textContent, /문서 추가 대기/);
 const render = passages => app.renderOnnxConfig({...payload, configured: true, status: {passages}});
 const option = get("onnx-passages-input");
 const label = get("onnx-passages-status");

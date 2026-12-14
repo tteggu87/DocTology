@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import tempfile
 import threading
 import runpy
 import time
@@ -133,9 +134,13 @@ def scan_onnx_folder(folder_path: str | Path, *, max_depth: int = 3, max_models:
     return {"folderPath": str(root), "models": models, "truncated": truncated}
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def _config_path(workspace_root: Path) -> Path:
     path = workspace_root / "state" / "retrieval_config.json"
-    if path.parent.is_symlink() or path.is_symlink():
+    if _linked(path.parent) or _linked(path):
         raise ValueError("검색 설정 경로에 심볼릭 링크를 사용할 수 없습니다.")
     if path.exists() and not path.is_file():
         raise ValueError("검색 설정 경로는 일반 파일이어야 합니다.")
@@ -299,42 +304,76 @@ def clear_onnx_config(workspace_root: Path) -> dict[str, Any]:
     return save_onnx_config(workspace_root, {"clear": True})
 
 
-def _ensure_schema(root: Path) -> None:
-    """Initialize an explicitly requested wiki index from the packaged product only."""
-    folder = root
-    for part in _SCHEMA.parts:
-        folder /= part
-        if folder.is_symlink():
-            raise ValueError("색인 경로에 심볼릭 링크를 사용할 수 없습니다.")
-    if folder.exists():
-        return
-    if not (root / "wiki").is_dir() or (root / "wiki").is_symlink():
+def _check_index_paths(root: Path) -> Path:
+    """Reject redirected inputs and outputs before touching a previously unindexed vault."""
+    if _linked(root / "wiki") or not (root / "wiki").is_dir():
         raise ValueError("위키 작업 폴더가 필요합니다.")
-    script = Path(__file__).resolve().parents[2] / ".agents/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py"
-    sql = runpy.run_path(str(script))["sqlite_operational_schema_sql"]()
-    folder.parent.mkdir(parents=True, exist_ok=True)
-    with folder.open("x", encoding="utf-8") as stream:
-        stream.write(sql)
+    schema = root
+    for part in _SCHEMA.parts:
+        schema /= part
+        if _linked(schema):
+            raise ValueError("색인 경로에 심볼릭 링크를 사용할 수 없습니다.")
+    if schema.exists() and (not schema.is_file() or not schema.stat().st_size):
+        raise ValueError(f"기존 검색 스키마 파일을 확인하세요. {_SCHEMA}")
+    state = root / "state"
+    if _linked(state) or any(_linked(state / name) for name in (
+        "retrieval.lock", "wiki_index.sqlite", "wiki_index.sqlite-wal", "wiki_index.sqlite-shm",
+        "wiki_index.sqlite-journal",
+    )):
+        raise ValueError("검색 색인에 연결된 경로를 사용할 수 없습니다.")
+    return schema
+
+
+def _ensure_schema(root: Path) -> bool:
+    """Initialize only a missing schema, coordinating with CLI mode changes and other first runs."""
+    schema = _check_index_paths(root)
+    if schema.is_file():
+        return False
+    scripts = Path(__file__).resolve().parents[2] / ".agents/skills/llm-wiki-bootstrap/scripts"
+    lock = runpy.run_path(str(scripts / "vault_config_lock.py"))["retrieval_lock"]
+    with lock(root):
+        if _check_index_paths(root).is_file():
+            return False
+        sql = runpy.run_path(str(scripts / "bootstrap_llm_wiki.py"))["sqlite_operational_schema_sql"]()
+        schema.parent.mkdir(parents=True, exist_ok=True)
+        # Publish a complete SQL file even if Studio exits during the first write.
+        fd, name = tempfile.mkstemp(dir=schema.parent, prefix=".schema-")
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(sql)
+            if _check_index_paths(root).is_file():
+                return False
+            os.replace(temp, schema)
+        finally:
+            temp.unlink(missing_ok=True)
+        return True
 
 
 def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
     try:
-        if not _config_path(workspace_root).is_file() and not (workspace_root / _SCHEMA).is_file():
-            return {"status": "skipped", "reason": "sqlite_not_configured",
-                    "error": "이 워크스페이스에는 SQLite 검색 스키마가 구성되어 있지 않습니다."}
+        _config_path(workspace_root)
+        # Environment-provided models have no saved retrieval_config.json.
+        # Probe the effective settings before deciding whether to initialize SQLite.
         status = WikiBootstrapBinding.probe_onnx_status(workspace_root)
         if status["state"] == "disabled":
             return {"status": "skipped", "reason": "embeddings_disabled", "error": "임베딩이 꺼져 있습니다."}
+        if status["reason"] == "onnx_not_configured":
+            return {"status": "error", "reason": "onnx_not_configured",
+                    "error": "모델과 토크나이저를 선택해 ‘저장 및 적용’을 누르거나 저장된 프로필을 적용하세요."}
         if not status["packages"]["allReady"]:
             missing = [k for k in ("onnx", "onnxruntime", "tokenizers", "numpy") if not status["packages"].get(k)]
             return {"status": "error", "error": "필요한 패키지: " + ", ".join(missing)}
         if not status["modelPresent"]:
             return {"status": "error", "error": f"ONNX 모델과 토크나이저 설정을 확인하세요. ({status['reason']})"}
-        _ensure_schema(workspace_root)
+        created = _ensure_schema(workspace_root)
         t0 = time.monotonic()
         refresh = refresh_wiki_retrieval_index(workspace_root, passages=passages)
         if refresh["status"] != "refreshed":
             return {"status": "error", "error": refresh.get("error") or refresh["reason"]}
+        if refresh["semanticStatus"] == "empty":
+            return {"status": "skipped", "reason": "no_indexable_documents", "schemaCreated": created,
+                    "error": "검색 색인을 준비했습니다. 위키 파일 추가에서 원문을 추가하세요."}
         if refresh["semanticStatus"] != "ready":
             return {"status": "error", "error": refresh["semanticReason"] or "semantic_index_not_ready"}
         details = refresh.get("passages")
@@ -344,7 +383,8 @@ def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) 
         if extra.get("overflow"):
             details = dict(details or {}, windows=(details or {}).get("windows", 0) +
                            extra["windows"] - extra["documents"])
-        return {"status": "ready", "passages": details, "extra": extra, "pages": refresh["pages"], "chunks": refresh["chunks"],
+        return {"status": "ready", "schemaCreated": created, "passages": details, "extra": extra,
+                "pages": refresh["pages"], "chunks": refresh["chunks"],
                 "vectors": refresh["embedded"] + refresh["reused"], "dimensions": refresh["dimensions"],
                 "model": status["model"], "durationMs": round((time.monotonic() - t0) * 1000),
                 "onnx": load_onnx_config_state(workspace_root)}

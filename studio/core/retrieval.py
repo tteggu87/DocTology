@@ -339,6 +339,8 @@ class WikiBootstrapBinding:
                     }
             if only_extra and extra.get("documents"):
                 return {**status, "available": True, "state": "ready", "reason": None}
+            if only_extra and extra.get("state") in {"off", "indexed"}:
+                return {**status, "state": "empty", "reason": "no_indexable_documents"}
             if expected not in cohorts:
                 return {**status, "state": "stale", "reason": "onnx_vector_identity_mismatch"}
         except Exception as exc:
