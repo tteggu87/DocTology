@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -491,7 +492,7 @@ class WikiRawRetrievalTests(unittest.TestCase):
         self.assertEqual(removed["documents"], 1)
         self.assertEqual(removed_first_nodes, 0)
 
-    def test_status_is_stat_only_and_doctor_detects_same_stat_drift(self) -> None:
+    def test_status_and_doctor_same_stat_drift(self) -> None:
         source = self.raw_path("drift.md")
         source.write_text("# Drift\n\nold-token\n", encoding="utf-8")
         self.payload("rebuild")
@@ -499,12 +500,13 @@ class WikiRawRetrievalTests(unittest.TestCase):
         source.write_text("# Drift\n\nnew-token\n", encoding="utf-8")
         os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
 
-        status = self.payload("status")
+        windows = os.name == "nt"
+        status = json.loads(self.run_cli("status", expected_returncode=int(windows)).stdout)
         stale_candidate = self.payload("search", "old-token")
         doctor = json.loads(self.run_cli("doctor", expected_returncode=1).stdout)
 
-        self.assertEqual(status["state"], "ready")
-        self.assertEqual(status["freshness"], "stat")
+        self.assertEqual(status["state"], "stale" if windows else "ready")
+        self.assertEqual(status["freshness"], "content" if windows else "stat")
         self.assertEqual(
             stale_candidate["results"][0]["candidate_status"], "stale_candidate"
         )
@@ -522,20 +524,27 @@ class WikiRawRetrievalTests(unittest.TestCase):
         source.write_text("# Drift\n\n## Child\nnew-token\n", encoding="utf-8")
         os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
 
-        stat_only = self.payload("rebuild")
         stale = json.loads(
             self.run_cli(
                 "tree", "raw/inbox/exact-drift.md", expected_returncode=1
             ).stdout
         )
+        incremental = self.payload("rebuild")
+        self.assertFalse(incremental["exact"])
+        self.assertEqual(incremental["changed_files"], int(os.name == "nt"))
+        if os.name == "nt":
+            self.assertEqual(self.payload("status")["state"], "ready")
+            self.assertEqual(self.payload("search", "old-token")["results"], [])
+            self.assertTrue(self.payload("search", "new-token")["results"])
+            # Make a second same-stat edit so --exact still has to repair it.
+            source.write_text("# Drift\n\n## Other\nnew-token\n", encoding="utf-8")
+            os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
         repaired = self.payload("rebuild", "--exact")
         tree = self.payload("tree", "raw/inbox/exact-drift.md")
         new_hit = self.payload("search", "new-token")
         old_hit = self.payload("search", "old-token")
         doctor = self.payload("doctor")
 
-        self.assertFalse(stat_only["exact"])
-        self.assertEqual(stat_only["changed_files"], 0)
         self.assertEqual(stale["state"], "stale")
         self.assertIn("rebuild --exact", stale["guidance"])
         self.assertTrue(repaired["exact"])
@@ -545,6 +554,49 @@ class WikiRawRetrievalTests(unittest.TestCase):
         self.assertEqual(new_hit["results"][0]["candidate_status"], "source_candidate")
         self.assertEqual(old_hit["results"], [])
         self.assertEqual(doctor["state"], "ready")
+
+    def test_windows_same_stat_content_fingerprint_and_publish_check(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "raw_for_windows_test", self.root / "scripts" / "raw_retrieval.py"
+        )
+        assert spec and spec.loader
+        raw = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"reindex_sqlite_operational": self.reindex}):
+            spec.loader.exec_module(raw)
+        raw._WINDOWS = True
+        database = self.root / raw.DEFAULT_DB
+        path = self.raw_path("source.md")
+        path.write_bytes(b"# Old\nOld-token\n")
+        initial = path.stat()
+
+        def overwrite(data):
+            with path.open("r+b") as handle:
+                handle.write(data)
+            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+
+        raw.rebuild(self.root, database, raw.DEFAULT_CHUNK_BYTES)
+        rows = raw.stat_rows(self.root)
+        self.assertEqual(set(rows[0]), {"path", "byte_size", "mtime_ns"})
+        before = raw.stat_fingerprint(self.root)
+        overwrite(b"# New\nNew-token\n")
+        self.assertEqual(raw.stat_rows(self.root), rows)
+        self.assertNotEqual(raw.stat_fingerprint(self.root), before)
+        self.assertEqual(raw.status(self.root, database)["state"], "stale")
+        original = raw.stat_fingerprint
+
+        def race(root):
+            overwrite(b"# Yet\nYet-token\n")
+            return original(root)
+
+        with patch.object(raw, "stat_fingerprint", side_effect=race):
+            with self.assertRaisesRegex(raw.RawRetrievalError, "changed during indexing"):
+                raw.rebuild(self.root, database, raw.DEFAULT_CHUNK_BYTES)
+        self.assertEqual(raw.status(self.root, database)["stored_stat_fingerprint"], before)
+        repaired = raw.rebuild(self.root, database, raw.DEFAULT_CHUNK_BYTES)
+        self.assertEqual(repaired["changed_files"], 1)
+        self.assertFalse(repaired["exact"])
+        self.assertEqual(raw.status(self.root, database)["state"], "ready")
+        self.assertEqual(raw.rebuild(self.root, database, raw.DEFAULT_CHUNK_BYTES)["changed_files"], 0)
 
     def test_missing_index_and_invalid_limits_fail_without_creation(self) -> None:
         database = self.root / "state" / "raw_index.sqlite"

@@ -62,6 +62,7 @@ REQUIRED_METADATA = {
     "rebuildable",
 }
 SQLITE_HEADER = b"SQLite format 3\x00"
+_WINDOWS = os.name == "nt"
 
 
 class IndexStateError(RuntimeError):
@@ -77,7 +78,11 @@ class Embedder(Protocol):
 
 
 def _artifact_stat_key(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # On Windows 3.12 a path stat can report creation time in st_ctime_ns
+    # while fstat reports ChangeTime. Keep the five integer slots and use
+    # creation time consistently (a neutral slot on older interpreters).
+    timestamp = getattr(info, "st_birthtime_ns", 0) if _WINDOWS else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, timestamp
 
 
 def _artifact_digest(
@@ -225,7 +230,7 @@ class OnnxSemanticProvider:
             try:
                 changed = _artifact_stat_key(path.stat()) != key
                 # Windows ctime may mean creation time, even for an in-place write.
-                if not changed and before_use and os.name == "nt":
+                if not changed and before_use and _WINDOWS:
                     changed = _artifact_digest(path, key) != digest
             except OSError as exc:
                 raise SemanticLaneUnavailable(
@@ -834,6 +839,12 @@ def lightweight_health(
                 repo_root
             ):
                 stale_reasons.append("source_stat_fingerprint")
+            elif _WINDOWS and values.get("corpus_fingerprint") != indexer.corpus_fingerprint_from_disk(
+                repo_root, threshold
+            ):
+                # Keep the shared stat-only key for passive dashboard readers.
+                # The existing corpus key covers the exact bytes, even on an old DB.
+                stale_reasons.append("corpus_fingerprint")
             if values.get("truth_source") != "markdown":
                 stale_reasons.append("truth_source")
             if values.get("rebuildable") != "true":
@@ -875,7 +886,9 @@ def lightweight_health(
         "semantic_vectors": semantic_vectors,
         "semantic_reasons": semantic_reasons,
         "semantic_cohort_fingerprint": values.get("semantic_cohort_fingerprint"),
-        "readiness_check": "metadata_and_markdown_path_stat",
+        "readiness_check": (
+            "metadata_and_markdown_content" if _WINDOWS else "metadata_and_markdown_path_stat"
+        ),
     }
 
 

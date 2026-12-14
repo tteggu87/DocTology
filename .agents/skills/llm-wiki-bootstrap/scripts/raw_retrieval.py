@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -22,6 +23,7 @@ DEFAULT_DB = "state/raw_index.sqlite"
 DEFAULT_CHUNK_BYTES = 64 * 1024
 MAX_RESULTS = 100
 SQLITE_HEADER = b"SQLite format 3\x00"
+_WINDOWS = os.name == "nt"
 
 
 class RawRetrievalError(RuntimeError):
@@ -160,7 +162,13 @@ def stat_rows(repo_root: Path) -> list[dict[str, int | str]]:
 
 
 def stat_fingerprint(repo_root: Path) -> str:
-    return canonical_digest(stat_rows(repo_root))
+    rows = stat_rows(repo_root)
+    if _WINDOWS:
+        # An in-place rewrite can preserve the creation time, size and mtime.
+        # Enrich only the fingerprint input, keeping stat_rows' public shape.
+        for row in rows:
+            row["checksum"] = chunker.file_checksum(repo_root / str(row["path"]))
+    return canonical_digest(rows)
 
 
 def document_id(relative: str) -> str:
@@ -409,8 +417,8 @@ def _rebuild(
                 or int(row["byte_size"]) != stat.st_size
                 or int(row["mtime_ns"]) != stat.st_mtime_ns
             )
-            if not is_changed and exact:
-                is_changed = sha256(path.read_bytes()) != str(row["checksum"])
+            if not is_changed and (exact or _WINDOWS):
+                is_changed = chunker.file_checksum(path) != str(row["checksum"])
             if not is_changed:
                 unchanged += 1
                 continue
@@ -429,12 +437,19 @@ def _rebuild(
         fts_count = connection.execute("SELECT count(*) FROM raw_chunk_fts").fetchone()[0]
         if chunk_count != fts_count:
             raise RawRetrievalError("raw chunk and FTS row counts diverged")
+        fingerprint = stat_fingerprint(repo_root)
+        if _WINDOWS:
+            indexed = connection.execute(
+                "SELECT path, byte_size, mtime_ns, checksum FROM raw_documents ORDER BY path"
+            )
+            if canonical_digest([dict(row) for row in indexed]) != fingerprint:
+                raise RawRetrievalError("raw documents changed during indexing; retry")
         values = {
             "schema_version": SCHEMA_VERSION,
             "truth_source": "raw/**/*.md",
             "chunk_bytes": str(threshold),
             "structure_schema_version": chunker.STRUCTURE_SCHEMA_VERSION,
-            "stat_fingerprint": stat_fingerprint(repo_root),
+            "stat_fingerprint": fingerprint,
             "document_count": str(document_count),
             "chunk_count": str(chunk_count),
             "structure_node_count": str(structure_node_count),
@@ -475,7 +490,7 @@ def status(repo_root: Path, database: Path) -> dict[str, Any]:
         ready = values.get("stat_fingerprint") == current
         return {
             "state": "ready" if ready else "stale",
-            "freshness": "stat",
+            "freshness": "content" if _WINDOWS else "stat",
             "documents": connection.execute(
                 "SELECT count(*) FROM raw_documents"
             ).fetchone()[0],
@@ -878,7 +893,7 @@ def parser() -> argparse.ArgumentParser:
     rebuild_parser.add_argument(
         "--exact",
         action="store_true",
-        help="hash unchanged-stat raw Markdown files to repair checksum-stale structure",
+        help="hash unchanged-stat raw Markdown files (automatic on Windows)",
     )
     commands.add_parser("status")
     search_parser = commands.add_parser("search")

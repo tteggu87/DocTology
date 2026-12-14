@@ -202,7 +202,7 @@ def retrieval_contract(sqlite_enabled: bool = True) -> str:
 - Workflow completion reports `wiki_complete` separately from derived `retrieval_ready` and semantic status; optional retrieval failure never reverses canonical Markdown completion.
 - The runtime uses no reciprocal-rank fusion (RRF), never compares BM25 with cosine, and never requires ONNX for ingest or query completion.
 - Lexical search and wikilink traversal reuse one structurally compatible SQLite connection and return `freshness: unchecked` candidates; reopen the listed Markdown paths before relying on their content as evidence.
-- `status` performs fast Markdown path/size/mtime readiness checks. `doctor` performs exhaustive content and vector validation, including same-size edits with preserved mtimes. The semantic lane runs only from a stat-current index.
+- `status` checks Markdown paths, sizes and mtimes. Windows also compares content fingerprints to catch edits with restored timestamps. `doctor` performs exhaustive content and vector validation. The semantic lane requires a current index.
 - This wiki-only profile has no `warehouse/jsonl/`; Markdown remains its complete truth surface.
 """
 
@@ -264,7 +264,7 @@ Raw fallback runs only when all requested wiki lanes are empty.
 
 `state/wiki_index.sqlite` and `state/raw_index.sqlite` are separate disposable
 derived indexes. Raw rebuilds update only added, changed, or removed Markdown
-files by stat identity; raw search returns labeled source candidates after
+files using stat identity and, on Windows, content checksums. Raw search returns labeled source candidates after
 reopening the canonical byte range. Raw retrieval is lexical-only: it adds no
 ONNX vectors, RRF, ANN, or daemon. Run `refresh` once after the final canonical
 wiki writer: it atomically rebuilds lexical state, reuses compatible vectors,
@@ -274,9 +274,9 @@ ONNX uses zero API tokens and remains optional. Workflow output keeps
 64 KiB remain one chunk; larger files split at headings and then paragraphs.
 Wiki lane ranks stay separate, and BM25 is never compared with cosine. Wiki and
 raw lexical results return `freshness: unchecked`; reopen their listed Markdown
-paths before treating them as evidence. Run `status` for fast path/size/mtime
-readiness and `doctor` for exhaustive content validation, including same-size
-changes whose mtimes were preserved. The `wiki-only` profile intentionally contains no `warehouse/jsonl/`.
+paths before treating them as evidence. Run `status` for path/size/mtime
+readiness and `doctor` for exhaustive content validation. On Windows, `status`
+also checks content digests for same-size changes with restored mtimes. The `wiki-only` profile intentionally contains no `warehouse/jsonl/`.
 
 The raw `tree <raw-path>`, `ancestors <node-id>`, and `subtree <node-id>`
 commands are optional planning aids, not evidence or coverage units. Use their

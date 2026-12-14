@@ -17,6 +17,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Event
+from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
@@ -746,6 +747,46 @@ class WikiSqliteSemanticTests(unittest.TestCase):
         self.assertEqual(len(vectors), 5)
         self.assertEqual(tokenizer.batch_sizes, [2, 2, 1])
         self.assertEqual(session.input_shapes, [(2, 5), (2, 5), (1, 5)])
+
+    def test_windows_artifact_key_stable_across_stat_and_fstat(self) -> None:
+        key = self.retrieval._artifact_stat_key
+        values = dict(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4)
+        path_info = SimpleNamespace(**values, st_birthtime_ns=5, st_ctime_ns=5)
+        file_info = SimpleNamespace(**values, st_birthtime_ns=5, st_ctime_ns=9)
+        with mock.patch.object(self.retrieval, "_WINDOWS", True):
+            self.assertEqual(key(path_info), (1, 2, 3, 4, 5))
+            self.assertEqual(key(path_info), key(file_info))
+            self.assertEqual(key(SimpleNamespace(**values, st_ctime_ns=9)), (1, 2, 3, 4, 0))
+            for field in (*values, "st_birthtime_ns"):
+                replacement = SimpleNamespace(**{**vars(file_info), field: 42})
+                self.assertNotEqual(key(path_info), key(replacement))
+        with mock.patch.object(self.retrieval, "_WINDOWS", False):
+            self.assertNotEqual(key(path_info), key(file_info))
+
+    def test_windows_artifact_restored_mtime_requires_content_recheck(self) -> None:
+        tokenizer = self.root / "tokenizer.json"
+        tokenizer.write_bytes(b"ABCD")
+        # Make creation time and ChangeTime diverge even on a fast NTFS volume.
+        os.utime(tokenizer, (1_700_000_000, 1_700_000_000))
+        before = tokenizer.stat()
+        provider = self.retrieval.OnnxSemanticProvider(Path("model"), tokenizer)
+        self.addCleanup(provider.close)
+        with mock.patch.object(self.retrieval, "_WINDOWS", True):
+            with tokenizer.open("rb") as handle:
+                opened = os.fstat(handle.fileno())
+                self.assertEqual(self.retrieval._artifact_stat_key(before),
+                                 self.retrieval._artifact_stat_key(opened))
+            self.assertTrue(provider.tokenizer_identity.endswith(hashlib.sha256(b"ABCD").hexdigest()))
+            provider.verify_artifacts(before_use=True)
+            with tokenizer.open("r+b") as handle:
+                handle.write(b"EFGH")
+            os.utime(tokenizer, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(self.retrieval._artifact_stat_key(before),
+                             self.retrieval._artifact_stat_key(tokenizer.stat()))
+            with self.assertRaises(self.retrieval.SemanticLaneUnavailable):
+                provider.verify_artifacts(before_use=True)
+            with self.assertRaises(self.retrieval.SemanticLaneUnavailable):
+                provider._stage_artifact(tokenizer, self.root / "staged.json")
 
     def test_streamed_identity_detects_same_stat_rewrite_on_next_operation(self) -> None:
         tokenizer = self.root / "tokenizer.json"

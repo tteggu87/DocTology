@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-04
+last_updated: 2026-12-14
 superseded_by: N/A
 ---
 
@@ -67,6 +67,8 @@ Markdown index state. The search command exercises the configured runtime.
 Auto mode can return lexical results on its own, and deduplication can leave
 a successful semantic lane with no additional candidates. The loop's final
 refresh uses the same vault settings.
+
+On Windows the ONNX artifact key uses creation time when available to compare the path and its open handle. The selected model files are still verified by SHA-256 before use. Wiki query readiness also checks the stored corpus fingerprint. The separate passive dashboard indicator remains a bounded metadata check. Windows raw status and incremental rebuilds use content checksums even when size and modification time match. Rebuild an older raw index once after upgrading. Other platforms retain the fast stat check and support `rebuild --exact`.
 
 Raw fallback requires a separate index of the source Markdown under `raw/`.
 Rebuild it after adding source files.
