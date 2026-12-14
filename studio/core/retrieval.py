@@ -437,7 +437,7 @@ class UnifiedRetrieval:
             config = load_profile(self.workspace_root)
         return {**config, "label": PROFILES[config["id"]].label, "rerank": self.rerank}
 
-    def _safe_location(self, path: Path, *, wiki_only: bool = False) -> bool:
+    def _safe_location(self, path: Path) -> bool:
         root = self.workspace_root
         wiki = root / "wiki"
         if not path.is_relative_to(root) or ".." in path.parts:
@@ -454,15 +454,13 @@ class UnifiedRetrieval:
             # The workspace root is already resolved. Reject a redirected wiki
             # itself, including on Python versions without Path.is_junction().
             if path == wiki:
-                return not wiki_only and resolved == wiki
+                return resolved == wiki
             return wiki.resolve(strict=True) == wiki and wiki in resolved.parents
-        return not wiki_only and resolved.is_relative_to(root)
+        return resolved.is_relative_to(root)
 
-    def _is_safe_regular_file(
-        self, path: Path, *, max_bytes: int | None = MAX_FILE_BYTES, wiki_only: bool = False,
-    ) -> bool:
+    def _is_safe_regular_file(self, path: Path, *, max_bytes: int | None = MAX_FILE_BYTES) -> bool:
         try:
-            if not self._safe_location(path, wiki_only=wiki_only):
+            if not self._safe_location(path):
                 return False
             info = path.stat(follow_symlinks=False)
             return stat.S_ISREG(info.st_mode) and (max_bytes is None or info.st_size <= max_bytes)
@@ -689,7 +687,7 @@ class UnifiedRetrieval:
         self,
         query: str,
         *,
-        semantic_query: str | None = None,
+        lexical_only: bool = False,
         limit: int = 12,
         scope: str = "all",
         max_scan_files: int = 400,
@@ -710,11 +708,13 @@ class UnifiedRetrieval:
         mixed = profile["id"] == "ko_mixed"
         extra_hits: set[str] = set()
         passages: dict[str, PassageRef] = {}
-        semantic_hits, sem_warnings = self._probe_semantic_candidates(
-            semantic_query if semantic_query is not None else query,
-            inv, max(limit, 20) if use_fields or mixed else limit, passages,
-            "wiki" if self.mode == "project" else scope, extra_hits
-        )
+        if lexical_only:
+            semantic_hits, sem_warnings = {}, []
+        else:
+            semantic_hits, sem_warnings = self._probe_semantic_candidates(
+                query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
+                "wiki" if self.mode == "project" else scope, extra_hits,
+            )
         if mixed:
             # Choose the lexical policy from the leading source types. Both
             # source types remain eligible throughout the single ranking pass.

@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Studio v2 ingest](../../studio/graphs/ingest_graph.py) now sends pending units straight to parallel drafts and uses lexical wiki candidates only. This supersedes the [Phase 1–2.5 preflight design](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md). Chat, manual reindex progress and post-apply vector refresh remain available. See [current state](../../docs/CURRENT_STATE.md) and the [module map](../../docs/repo-map/MODULES.md).
+
 - 2026-12-14 — [Studio v2 이메일 tab](../../studio/README.md) moved the Classic Outlook exporter into `studio/core/outlook_mail.py` (with `scripts/outlook_to_markdown.py` as CLI shim), added `/api/v2/outlook/{status,folders,messages,export}` routes, and added the **이메일** tab next to **위키 파일 추가** with folder/period browsing, per-mail selection, `assets/` image + optional OCR export, and one-click handoff to ingest.
 
 - 2026-12-14 — [Classic Outlook export](../../studio/README.md) added standalone per-message Markdown output, linked images, store-specific deduplication and error reporting. Studio now checks raw image references, orders ingest controls for keyboard navigation and guards the API settings dialog while saving.

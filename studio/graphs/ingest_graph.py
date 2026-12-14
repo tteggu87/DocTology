@@ -12,7 +12,7 @@ import queue
 import re
 import threading
 import time
-from typing import Annotated, Any, Callable, Iterator, TypedDict
+from typing import Annotated, Any, Iterator, TypedDict
 import uuid
 import weakref
 
@@ -41,77 +41,15 @@ from studio.core.incremental import manifest_units, reusable_units
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
 from studio.core.meta_sync import sync_wiki_meta
 from studio.core.retrieval import UnifiedRetrieval
-from studio.core.retrieval_refresh import (
-    _IngestResources, inspect_ingest_wiki_retrieval,
-    refresh_wiki_only_retrieval_index, refresh_wiki_retrieval_index,
-)
+from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
 from studio.core.units import SourceUnit, read_unit_with_context, split_source_units
-from studio.core.vector_search import prepare_ingest_semantic_candidates
 from studio.graphs.state import GraphEvent, IngestState, InterruptRequest, UnitMapping
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9가-힣_-]+")
-_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-_PART = re.compile(r"\s*\(part (\d+)/(\d+)\)$")
-_SEMANTIC_WARNING = "ONNX 의미 검색 폴백: 위키 검색 결과가 제한될 수 있습니다. 모델 설정과 위키 재임베딩을 확인하세요."
-_DEGRADED_SEARCH = {"stale", "missing", "unavailable", "partial"}
-
-
-def _semantic_prose(text: str, continuation: bool) -> str:
-    """Drop fenced examples, including a leading fragment ending in a bare fence."""
-    lines = text.splitlines()
-    prose = []
-    fence = ""
-    for i, line in enumerate(lines):
-        marker = _FENCE.match(line)
-        if marker:
-            token, info = marker.groups()
-            if fence:
-                if token.startswith(fence) and not info.strip():
-                    fence = ""
-            elif continuation and not info.strip() and not any(
-                tail.strip().startswith(token) for tail in lines[i + 1:]
-            ):
-                # A split unit can start inside a fence. Keep prose after its close.
-                prose.clear()
-            else:
-                fence = token
-            continuation = False
-        elif not fence:
-            prose.append(line)
-    return "\n".join(prose)
-
-
-def _clean_semantic_text(text: str) -> str:
-    text = re.sub(r"(?i)<?(?:https?://|www\.)[^\s)<>]+>?", " ", text)
-    text = re.sub(r"(?m)^[ \t]*(?:#{1,6}|>+|[-+*])[ \t]+", "", text)
-    text = re.sub(r"[`*|]+|~{2,}|-{3,}|={3,}|(?<!\w)_{2,}(?!\w)", " ", text)
-    return " ".join(text.split())
-
-
-def _build_candidate_semantic_query(
-    unit: SourceUnit, unit_text: str, context: str = "", *, max_chars: int = 420,
-) -> str:
-    """Build a bounded ONNX hint without changing the lexical or source identity."""
-    if max_chars <= 0:
-        return ""
-    stem = Path(unit.source_path).stem
-    part = _PART.search(unit.heading_path)
-    heading = _PART.sub("", unit.heading_path).strip()
-    if heading in {"(root)", "(empty)"}:
-        heading = ""
-    # Context ranges arrive outermost first, ending with the nearest parent
-    # and, for table continuations, the caption and column names.
-    refs = [_clean_semantic_text(line) for line in context.strip().splitlines()[-3:]]
-    title = _clean_semantic_text(heading.replace(" > ", " "))
-    body = _clean_semantic_text(_semantic_prose(unit_text, bool(part and part[1] != "1")))
-    fields = [title[:max_chars // 4], _clean_semantic_text(stem)[:max_chars // 6],
-              *(line[:max_chars // 6] for line in refs), body]
-    hint = " ".join(filter(None, fields)) or f"{unit.heading_path} {stem}".strip()
-    return hint[:max_chars].rstrip()
 
 
 def _slugify(text: str) -> str:
@@ -270,11 +208,6 @@ class _IngestLGState(TypedDict, total=False):
     current_node: str
 
 
-def _pending_draft_units(lg: _IngestLGState) -> list[dict[str, Any]]:
-    completed = set(lg.get("completed_unit_ids") or [])
-    return [u for u in (lg.get("planned_units") or []) if str(u["unitId"]) not in completed]
-
-
 class IngestControls:
     """Coordinate requests from different HTTP threads within one Studio workspace."""
 
@@ -333,7 +266,6 @@ class WikiIngestGraph:
         max_retries: int = 2,
         autonomous: bool = False,
         incremental: bool = False,
-        preflight_refresh_wiki: bool = True,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.llm = llm
@@ -344,13 +276,9 @@ class WikiIngestGraph:
         self.parallelism = max(1, min(8, int(parallelism)))
         self._slot_pools: dict[str, queue.Queue[int]] = {}
         self._slot_lock = threading.Lock()
-        # None forces lexical search for this run, including cache misses.
-        self._run_semantic_cache: dict[str, dict[str, list[dict]] | None] = {}
-        self._semantic_fallbacks: set[str] = set()
         self.max_retries = max(0, int(max_retries))
         self.autonomous = bool(autonomous)
         self.incremental = bool(incremental)
-        self.preflight_refresh_wiki = preflight_refresh_wiki
         self._owns_checkpointer = checkpointer is None
         self.checkpointer = checkpointer or create_checkpointer(self.workspace_root, mode=mode)
         self.controls = controls or IngestControls()
@@ -490,40 +418,13 @@ class WikiIngestGraph:
         )
         existing_candidates: list[str] = []
         try:
-            lexical_query = f"{unit.heading_path} {Path(unit.source_path).stem}".strip()
-            semantic_query = _build_candidate_semantic_query(unit, unit_text, context)
-            cached = self._run_semantic_cache.get(run_id)
-            if not cached or semantic_query in cached:
-                def lookup(query: str, limit: int) -> list[dict]:
-                    if not cached:
-                        return []
-                    current = []
-                    for row in cached[query][:limit]:
-                        try:
-                            if engine._document_digest(self.workspace_root / row["path"]) == row["wiki_sha256"]:
-                                current.append(row)
-                        except (OSError, ValueError):
-                            continue
-                    return current
-
-                engine = UnifiedRetrieval(self.workspace_root, mode="wiki", semantic_search_fn=lookup)
-            else:
-                # A collision can force a previously reused unit to draft for the first time.
-                engine = UnifiedRetrieval(self.workspace_root, mode="wiki")
-            search_res = engine.search(lexical_query, semantic_query=semantic_query, limit=5, scope="wiki")
-            warnings = getattr(search_res, "warnings", None)
-            if isinstance(warnings, (list, tuple)) and any(
-                str(w).startswith("ONNX 의미 검색 폴백") for w in warnings
-            ):
-                # Never copy raw exception messages into checkpointed warnings.
-                with self._slot_lock:
-                    if run_id in self._slot_pools:
-                        self._semantic_fallbacks.add(run_id)
+            query_hint = f"{unit.heading_path} {Path(unit.source_path).stem}".strip()
+            search_res = UnifiedRetrieval(self.workspace_root, mode="wiki").search(
+                query_hint, limit=3, scope="wiki", lexical_only=True,
+            )
             for cand in search_res.candidates:
                 if cand.path.startswith("wiki/") and not cand.path.startswith("wiki/_meta/"):
                     existing_candidates.append(f"- {cand.path} ({cand.title})")
-                    if len(existing_candidates) == 3:
-                        break
         except Exception:
             existing_candidates = []
 
@@ -845,13 +746,6 @@ class WikiIngestGraph:
 
     # ---------- LangGraph Nodes & Routing ----------
 
-    def _draft_warnings(self, lg: _IngestLGState) -> list[str]:
-        warnings = list(lg.get("warnings") or [])
-        with self._slot_lock:
-            if lg["run_id"] in self._semantic_fallbacks and _SEMANTIC_WARNING not in warnings:
-                warnings.append(_SEMANTIC_WARNING)
-        return warnings
-
     def _cancelled(
         self, lg: _IngestLGState, by_uid: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -872,7 +766,6 @@ class WikiIngestGraph:
             completed.append(mapping)
         update = {
             "status": "cancelled", "current_node": "preflight_and_plan",
-            "warnings": self._draft_warnings(lg),
             "unit_mappings": completed, "completed_unit_ids": [m["unitId"] for m in completed],
             "draft_manifest": {}, "base_target_hashes": {}, "conflicts": [],
             "review_decision": None, "interrupt_payload": None,
@@ -982,104 +875,6 @@ class WikiIngestGraph:
     def _route_after_preflight(lg: _IngestLGState) -> str:
         return END if lg.get("status") in {"failed", "certified", "cancelled"} else "plan_units"
 
-    def _refresh_draft_search(self, cancelled: Callable[[], bool]) -> dict:
-        try:
-            result = refresh_wiki_only_retrieval_index(
-                self.workspace_root, cancelled=cancelled, lock_timeout_s=0.0,
-            )
-        except Exception:
-            # A refresh error is not a failed source read. Keep exception text private.
-            result = {"status": "error", "reason": "refresh_failed"}
-        refresh = dict(status=result["status"], reason=result.get("reason"),
-                       primaryRefreshed=bool(result.get("primaryRefreshed")),
-                       extraRefreshed=bool(result.get("extraRefreshed")),
-                       profileFallback=bool(result.get("profileFallback")))
-        if refresh["profileFallback"]:
-            refresh.update(profileBefore=result.get("profileBefore"), profileAfter=result.get("profileAfter"))
-        return refresh
-
-    def _prepare_draft_search(self, run_id: str, pending: list[dict]) -> dict:
-        def cancelled() -> bool:
-            return self.controls.requested(run_id)
-
-        summary = dict(status="skipped", reason="no_pending_units", onnxReady=False,
-                       wikiEligible=0, wikiIndexed=0, pendingUnits=len(pending), prefetchedQueries=0)
-        if not pending:
-            return summary
-        # Enable live misses only after a successful batch covering all pending queries.
-        self._run_semantic_cache[run_id] = None
-        if cancelled():
-            return {**summary, "reason": "cancelled"}
-        with _IngestResources() as resources:
-            summary.update(inspect_ingest_wiki_retrieval(self.workspace_root, resources=resources))
-            if (self.preflight_refresh_wiki and summary["status"] in _DEGRADED_SEARCH
-                    and summary.get("refreshNeeded", True) and summary["wikiEligible"] > 0
-                    and all(summary.get(flag) for flag in (
-                        "onnxConfigured", "modelPresent", "packagesReady", "sqliteSchemaPresent"))):
-                # Never carry a provider or snapshot across an index replacement.
-                resources.close()
-                resources.prepared = None
-                if cancelled():
-                    return {**summary, "status": "skipped", "reason": "cancelled"}
-                refresh = summary["refresh"] = self._refresh_draft_search(cancelled)
-                if refresh["status"] == "cancelled" or cancelled():
-                    return {**summary, "status": "skipped", "reason": "cancelled"}
-                if refresh["status"] in {"refreshed", "partial"} or refresh["reason"] == "already_current":
-                    summary.update(inspect_ingest_wiki_retrieval(self.workspace_root, resources=resources))
-                else:
-                    return summary
-            if not summary["onnxReady"]:
-                return summary
-            queries = []
-            for item in pending:
-                if cancelled():
-                    return {**summary, "status": "skipped", "reason": "cancelled"}
-                unit = SourceUnit.from_dict(item)
-                text, context = read_unit_with_context(self.workspace_root, unit)
-                queries.append(_build_candidate_semantic_query(unit, text, context))
-            if cancelled():
-                return {**summary, "status": "skipped", "reason": "cancelled"}
-            # Mixed and large precision searches request 40 rows. Drafts slice
-            # these results to the active policy's actual callback budget.
-            results, warning = prepare_ingest_semantic_candidates(
-                self.workspace_root, queries, scope="wiki", limit=40,
-                cancelled=cancelled, prepared=resources.prepared,
-            )
-        if cancelled():
-            return {**summary, "status": "skipped", "reason": "cancelled"}
-        if warning:
-            summary.update(status="unavailable", reason="prefetch_failed", onnxReady=False)
-            return summary
-        if not results:
-            return summary
-        summary["prefetchedQueries"] = len(results)
-        if summary["reason"] != "extra_full_reindex_required" and any(
-            rows and (rows[0].get("passage_unavailable") or rows[0].get("extra_unavailable"))
-            for rows in results.values()
-        ):
-            summary.update(status="partial", reason="wiki_extension_unavailable")
-
-        # Bind scores to one safe, live title and content hash per distinct wiki page.
-        engine = UnifiedRetrieval(self.workspace_root, mode="wiki")
-        inventory = engine.inventory()
-        versions = {}
-        for path in {row.get("path") for rows in results.values() for row in rows}:
-            if cancelled():
-                return {**summary, "status": "skipped", "reason": "cancelled"}
-            if path not in inventory or not path.startswith("wiki/"):
-                continue
-            try:
-                doc = engine.read_document(path, limit=1, inventory=inventory)
-                versions[path] = dict(title=doc.title, wiki_sha256=doc.sha256)
-            except (OSError, ValueError):
-                continue
-        self._run_semantic_cache[run_id] = {
-            query: [{**row, **versions[row["path"]]} for row in results.get(query, [])
-                    if row.get("path") in versions]
-            for query in dict.fromkeys(queries)
-        }
-        return summary
-
     def _plan_failed(self, lg: _IngestLGState, start: float) -> dict:
         run_id = lg["run_id"]
         if not self.controls.seal(run_id):
@@ -1089,9 +884,6 @@ class WikiIngestGraph:
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
         self._emit(GraphEvent("node_end", {
             "node": "plan_units", "runId": run_id, "status": "failed", "durationMs": _elapsed_ms(start),
-            "retrievalPreflight": {"status": "skipped", "reason": "stale_source", "pendingUnits": 0,
-                                   "onnxReady": False, "wikiEligible": 0, "wikiIndexed": 0,
-                                   "prefetchedQueries": 0, "durationMs": 0},
         }))
         self._emit(GraphEvent("error", {"runId": run_id, "errors": errors}))
         return update
@@ -1130,36 +922,6 @@ class WikiIngestGraph:
                 update.update(unit_mappings=mappings, completed_unit_ids=[m["unitId"] for m in mappings],
                               warnings=[*(lg.get("warnings") or []), *warnings])
         update["planned_units"] = planned
-        pending = _pending_draft_units({**lg, **update})
-        started = time.monotonic()
-        try:
-            preflight = self._prepare_draft_search(run_id, pending)
-        except (OSError, ValueError):
-            return self._plan_failed(lg, t0)
-        preflight["durationMs"] = _elapsed_ms(started)
-        refresh = preflight.get("refresh", {})
-        warnings = list(update.get("warnings", lg.get("warnings")) or [])
-        if refresh.get("profileFallback"):
-            warning = f"preflight_search_profile_fallback: {refresh['profileBefore']} → {refresh['profileAfter']}"
-            if warning not in warnings:
-                warnings.append(warning)
-        update["warnings"] = warnings
-        if preflight["reason"] == "cancelled" or self.controls.requested(run_id):
-            self._emit(GraphEvent("node_end", {
-                "node": "plan_units", "runId": run_id, "status": "cancelled", "durationMs": _elapsed_ms(t0),
-                "retrievalPreflight": preflight,
-            }))
-            return self._cancelled({**lg, **update})
-        if refresh.get("status") in {"skipped", "error", "partial"} and refresh["reason"] != "already_current":
-            warning = f"preflight_wiki_refresh_{refresh['status']}: {refresh['reason'] or 'refresh_failed'}"
-            if warning not in warnings:
-                warnings.append(warning)
-        if preflight["reason"] == "extra_full_reindex_required":
-            warning = "ONNX 의미 검색 폴백: 원문·추가 위키 전체 재임베딩이 필요합니다. (extra_full_reindex_required)"
-            if warning not in warnings:
-                warnings.append(warning)
-        elif preflight["status"] in _DEGRADED_SEARCH and _SEMANTIC_WARNING not in warnings:
-            warnings.append(_SEMANTIC_WARNING)
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
         counts = dict.fromkeys(lg.get("source_paths") or [], 0)
         for unit in planned:
@@ -1168,7 +930,6 @@ class WikiIngestGraph:
         self._emit(
             GraphEvent("node_end", {
                 "node": "plan_units", "runId": run_id,
-                "retrievalPreflight": preflight,
                 "unitCount": len(planned), "unitCountsBySource": counts,
                 "parallelism": lg.get("parallelism", self.parallelism),
                 "units": [
@@ -1185,7 +946,8 @@ class WikiIngestGraph:
     def _route_fan_out_drafts(self, lg: _IngestLGState) -> list[Send] | str:
         if lg.get("status") in {"cancelled", "failed"}:
             return END
-        pending = _pending_draft_units(lg)
+        completed = set(lg.get("completed_unit_ids") or [])
+        pending = [u for u in (lg.get("planned_units") or []) if str(u["unitId"]) not in completed]
         if not pending or self.controls.requested(lg["run_id"]):
             return "reconcile_conflicts"
         return [
@@ -1273,13 +1035,12 @@ class WikiIngestGraph:
         if draft_errors:
             if not self.controls.seal(run_id):
                 return self._cancelled(lg, by_uid)
-            failure = {"status": "failed", "gate_errors": draft_errors, "warnings": self._draft_warnings(lg)}
-            st = self._to_ingest_state({**lg, **failure})
+            st = self._to_ingest_state({**lg, "status": "failed", "gate_errors": draft_errors})
             self._checkpoint_store(st)
             self._emit(GraphEvent("node_end", {"node": "reconcile_conflicts", "runId": run_id,
                                                "status": "failed", "durationMs": _elapsed_ms(t0)}))
             self._emit(GraphEvent("error", {"runId": run_id, "errors": draft_errors}))
-            return failure
+            return {"status": "failed", "gate_errors": draft_errors}
 
         ordered_mappings: list[dict[str, Any]] = []
         completed_ids: list[str] = []
@@ -1340,7 +1101,6 @@ class WikiIngestGraph:
             return self._cancelled(lg, by_uid)
         update = {
             "unit_mappings": ordered_mappings,
-            "warnings": self._draft_warnings(lg),
             "completed_unit_ids": completed_ids,
             "draft_manifest": draft_manifest,
             "base_target_hashes": base_target_hashes,
@@ -1774,8 +1534,6 @@ class WikiIngestGraph:
                         yield event, self._latest_store_state(rid, fallback)
         finally:
             with self._slot_lock:
-                self._run_semantic_cache.pop(rid, None)
-                self._semantic_fallbacks.discard(rid)
                 self._slot_pools.pop(rid)
 
     def start_stream(
