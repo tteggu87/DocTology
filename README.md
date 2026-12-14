@@ -58,6 +58,12 @@ LangGraph와 OpenAI 호환 API 기반으로 동작하는 로컬 웹·데스크�
   <sub>Studio v2 실제 작동 화면 — 좌우 패널 드래그 리사이즈, 위키 파일 추가 원문 보드, Classic Outlook 이메일 탭, 문서 대화 및 실시간 지식 그래프</sub>
 </p>
 
+<p align="center">
+  <img src="branding/studio-v2-kanban.webp" alt="DocTology Studio v2 관제 데크 (DAG + 병렬 칸반 보드)" width="100%" />
+  <br />
+  <sub>Studio v2 위키 생성 관제 데크 (DAG + 칸반) — 사전 점검·유닛 분할·병렬 워커(1–4)·충돌 병합·검토 게이트·위키 반영 진행 상태와 작업 중단 제어를 실시간 추적</sub>
+</p>
+
 <details>
 <summary><strong>고해상도 정지 스크린샷 보기 (문서 대화 · 위키 파일 추가)</strong></summary>
 
