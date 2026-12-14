@@ -15,7 +15,7 @@ import uuid
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
-from studio.core.extractors import companion_extracted_relpath
+from studio.core.extractors import ALL_INTAKE_EXTS, CONVERTIBLE_SOURCE_EXTS, companion_extracted_relpath
 from studio.core.gates import check_extraction, file_digest
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
@@ -26,7 +26,6 @@ _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _H1_RE = re.compile(r"^#\s+\S+", re.MULTILINE)
-_RAW_EXTS = {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv"}
 _INDEX_CANDIDATES = ("wiki/index.md", "wiki/_meta/index.md")
 _META_FILES = frozenset({"wiki/index.md", "wiki/log.md", "wiki/_meta/index.md", "wiki/_meta/log.md"})
 
@@ -42,6 +41,7 @@ class LintIssue:
     path: str
     detail: str
     target: str = ""
+    source_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -52,6 +52,8 @@ class LintIssue:
         }
         if self.target:
             payload["target"] = self.target
+        if self.source_sha256:
+            payload["sourceSha256"] = self.source_sha256
         return payload
 
 
@@ -153,7 +155,7 @@ class WikiLintGraph:
                 if fname.startswith(".") or not fname.endswith(".md"):
                     continue
                 fpath = cur / fname
-                if fpath.is_symlink():
+                if fpath.is_symlink() or not fpath.is_file():
                     continue
                 rel = fpath.relative_to(self.workspace_root).as_posix()
                 try:
@@ -291,6 +293,7 @@ class WikiLintGraph:
                             code="unindexed_page",
                             severity="warning",
                             path=rel,
+                            target=index_path,
                             detail=f"{index_path} 색인에 등록되어 있지 않습니다.",
                         )
                     )
@@ -340,13 +343,13 @@ class WikiLintGraph:
                 if fname.startswith("."):
                     continue
                 fpath = cur / fname
-                if fpath.is_symlink() or fpath.suffix.lower() not in _RAW_EXTS:
+                if fpath.suffix.lower() not in ALL_INTAKE_EXTS or fpath.is_symlink() or not fpath.is_file():
                     continue
                 rel = fpath.relative_to(self.workspace_root).as_posix()
-                if fpath.suffix.lower() == ".csv":
+                if fpath.suffix.lower() in CONVERTIBLE_SOURCE_EXTS:
                     companion = self.workspace_root / companion_extracted_relpath(rel)
                     if not companion.is_symlink() and companion.is_file():
-                        # A converted CSV and its Markdown represent one source.
+                        # An original and its extracted Markdown represent one source.
                         continue
                 if error := check_extraction(self.workspace_root, rel):
                     issues.append(LintIssue(
@@ -367,7 +370,8 @@ class WikiLintGraph:
                             code="source_needs_review",
                             severity="warning",
                             path=rel,
-                            detail="원문 반영이 완료되지 않았거나 반영된 문서가 없습니다. 원문 작업 보드에서 확인하세요.",
+                            detail="이전 작업에서 원문을 모두 반영하지 못했거나 반영된 문서가 바뀌었습니다.",
+                            source_sha256=live_sha,
                         )
                     )
                 elif outcome is None:
@@ -376,7 +380,8 @@ class WikiLintGraph:
                             code="unprocessed_source",
                             severity="info",
                             path=rel,
-                            detail="아직 위키에 인증 반영되지 않은 신규 원문입니다.",
+                            detail="위키에 아직 추가하지 않은 새 원문입니다.",
+                            source_sha256=live_sha,
                         )
                     )
                 elif outcome.sha256 != live_sha:
@@ -385,7 +390,8 @@ class WikiLintGraph:
                             code="stale_source",
                             severity="warning",
                             path=rel,
-                            detail="마지막 인제스트 인증 이후 원문 내용이 변경되었습니다.",
+                            detail="위키에 마지막으로 반영한 뒤 원문 내용이 바뀌었습니다.",
+                            source_sha256=live_sha,
                         )
                     )
         return issues

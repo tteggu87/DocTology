@@ -59,6 +59,7 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/markdown.js": ("markdown.js", "application/javascript; charset=utf-8"),
     "/graph.js": ("graph.js", "application/javascript; charset=utf-8"),
     "/loom.js": ("loom.js", "application/javascript; charset=utf-8"),
+    "/lint_actions.js": ("lint_actions.js", "application/javascript; charset=utf-8"),
     "/pipeline_deck.js": ("pipeline_deck.js", "application/javascript; charset=utf-8"),
 }
 _IGNORED_DIRS = frozenset({".git", "state", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})

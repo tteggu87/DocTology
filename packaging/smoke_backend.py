@@ -69,6 +69,9 @@ def smoke(bundle: Path) -> None:
                 with urlopen(req, timeout=60) as response:
                     return json.load(response)
 
+            with urlopen(base + "/lint_actions.js", timeout=15) as response:
+                assert b"lintSelection" in response.read()
+            assert request("llm/reasoning", {"model": "Qwen3-8B"})["reasoningFormat"] == "qwen"
             start = request("onnx/config")
             assert not start["configured"], "Fresh vault unexpectedly has an embedding model"
             assert start["status"]["packages"]["allReady"], start["status"]["packages"]

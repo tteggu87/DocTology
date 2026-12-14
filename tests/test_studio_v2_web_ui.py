@@ -128,6 +128,7 @@ assert.equal(get("file-pager").hidden, true);
                     ("/", "text/html"),
                     ("/styles.css", "text/css"),
                     ("/app.js", "application/javascript"),
+                    ("/lint_actions.js", "application/javascript"),
                 ):
                     with urlopen(f"{base}{path}") as resp:
                         self.assertEqual(resp.status, 200)
@@ -141,12 +142,17 @@ assert.equal(get("file-pager").hidden, true);
                             self.assertIn("DocTology Studio", body)
                             self.assertIn('src="/app.js"', body)
                             self.assertNotIn("onclick=", body)
+                            self.assertIn(">위키 파일 추가</button>", body)
+                            for control in ("stop-ingest-btn", "continue-ingest-btn", "lint-select-btn"):
+                                self.assertEqual(body.count(f'id="{control}"'), 1)
                         elif path == "/app.js":
                             self.assertNotIn("innerHTML", body)
                             self.assertNotIn("outerHTML", body)
                             self.assertIn("/api/v2/chat/stream", body)
                             self.assertIn("/api/v2/ingest/start", body)
                             self.assertIn("/api/v2/ingest/resume", body)
+                            self.assertIn("/api/v2/ingest/cancel", body)
+                            self.assertIn('from "/lint_actions.js"', body)
             finally:
                 server.shutdown()
                 server.server_close()

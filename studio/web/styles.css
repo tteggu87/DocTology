@@ -581,6 +581,10 @@ body {
 #inspector-lint-view { overflow-y: auto; }
 #inspector-lint-view > * { flex: none; }
 #lint-pipeline-stage { margin: 16px; }
+#lint-next { margin: 0 16px; }
+#lint-next-note, .lint-hint, #raw-next-step { margin: 5px 0 8px; font-size: var(--meta); color: var(--muted); overflow-wrap: anywhere; }
+#lint-select-btn { color: var(--blue); border: 1px solid var(--wire); white-space: normal; }
+#stop-ingest-btn, #continue-ingest-btn { flex: none; }
 #lint-score-card { background: var(--paper); padding: 16px; border: 1px solid var(--rule); border-radius: 8px; color: var(--slate); }
 #lint-score-card h3, #lint-counts { font-size: var(--meta); }
 #lint-score-value { font-size: 36px; line-height: 1.35; letter-spacing: -.055em; color: var(--ink); }

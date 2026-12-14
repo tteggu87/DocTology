@@ -6,6 +6,7 @@
 import { renderKnowledgeGraph } from "/graph.js";
 import { createKnowledgeLoom } from "/loom.js";
 import { createPipelineDeck } from "/pipeline_deck.js";
+import { lintAction, lintSelection } from "/lint_actions.js";
 import * as markdown from "/markdown.js";
 const { renderMarkdownDom } = markdown;
 
@@ -298,6 +299,7 @@ function updateSelection(preview = true) {
   $("selected-raw-count").textContent = count + "개 선택";
   $("start-ingest-btn").disabled = !count || busy;
   $("continue-ingest-btn").hidden = busy || preview || state.activeRun?.status !== "cancelled";
+  updateLintButtons();
   for (const group of $("raw-source-list").children) {
     const folder = group.querySelector(".folder-checkbox");
     if (!folder) continue;
@@ -513,11 +515,57 @@ function completeLintReport(report) {
   renderLintReport(report);
 }
 
+let handingOff = false;
+function updateLintButtons() {
+  const busy = handingOff || Boolean(state.ingestGraph) || promotingChat;
+  $("lint-select-btn").disabled = busy;
+  for (const button of $("lint-issue-list").querySelectorAll(".lint-source-action")) button.disabled = busy;
+}
+
+async function takeLintAction(report, issues, review = false) {
+  if (handingOff || state.ingestGraph || promotingChat || state.mode !== "wiki" ||
+      report.mode !== "wiki" || report !== state.latestLint || $("tab-ingest").disabled) return;
+  handingOff = true;
+  updateLintButtons();
+  const root = state.workspaceRoot;
+  try {
+    // Read without the board's usual auto-selection of newly discovered files.
+    const data = await apiGet("/api/v2/ingest/sources");
+    if (state.workspaceRoot !== root || state.latestLint !== report || state.ingestGraph || promotingChat) return;
+    const sources = data.sources || [];
+    const { paths, skipped } = lintSelection(issues, sources, state.mode);
+    const notice = skipped ? ` · 상태 변경 또는 확인 필요 ${skipped}개 제외` : "";
+    if (!review && !paths.length) {
+      $("lint-next-note").textContent = "선택 가능한 원문이 없습니다. 다시 점검하세요." + notice;
+      $("lint-next").hidden = false;
+      return;
+    }
+    state.rawBoard = { sources, summary: data.summary || {} };
+    state.selectedRaw = new Set(review ? [] : paths);
+    previewSelection = true;
+    switchTab("ingest");
+    document.querySelector('.filter-btn[data-filter="attention"]').click();
+    const message = review ? issues[0].path + " · " + lintAction(issues[0], report.mode).hint
+      : `점검한 원문 ${paths.length}개 선택${notice}. 확인 후 ‘선택한 원문으로 위키 만들기’를 누르세요.`;
+    $("lint-next-note").textContent = message;
+    showToast(message);
+    const focus = review ? $("upload-raw-btn") : $("raw-source-list").querySelector(".source-row input:checked");
+    focus?.focus({ preventScroll: true });
+    (focus || $("raw-next-step")).scrollIntoView({ block: "center" });
+  } finally {
+    handingOff = false;
+    updateLintButtons();
+  }
+}
+
 function renderLintReport(report) {
   const badge = $("lint-summary-badge");
   const meta = $("lint-meta");
   const list = $("lint-issue-list");
   clearElement(list);
+  $("lint-next").hidden = true;
+  $("lint-select-btn").hidden = true;
+  $("lint-next-note").textContent = "";
   $("lint-score-card").hidden = !report;
   $("lint-filter-bar").hidden = !report;
 
@@ -551,6 +599,16 @@ function renderLintReport(report) {
     return;
   }
 
+  const mode = state.mode === "wiki" && !$("tab-ingest").disabled ? report.mode : "project";
+  const candidates = issues.filter(issue => lintAction(issue, mode).kind === "ingest");
+  if (candidates.length) {
+    $("lint-next").hidden = false;
+    const button = $("lint-select-btn");
+    button.hidden = false;
+    button.textContent = `위키 파일 추가에서 원문 ${candidates.length}개 선택`;
+    button.onclick = () => takeLintAction(report, issues).catch(reportError);
+    $("lint-next-note").textContent = "현재 필터의 원문으로 선택을 바꿉니다. 위키 작업은 직접 시작하세요.";
+  }
   for (const issue of issues) {
     const li = document.createElement("li");
     li.className = "lint-issue-item";
@@ -566,6 +624,8 @@ function renderLintReport(report) {
       if (issue.path) openDocument(issue.path);
     });
 
+    const action = lintAction(issue, mode);
+    if (action.kind === "review" || issue.code === "missing_index") pathBtn.disabled = true;
     const [sevText, sevClass] = LINT_SEV_LABELS[issue.severity] || [issue.severity || "참고", ""];
     const sevBadge = document.createElement("span");
     sevBadge.className = `badge ${sevClass}`;
@@ -580,8 +640,18 @@ function renderLintReport(report) {
 
     li.appendChild(head);
     li.appendChild(detail);
+    li.append(element("p", action.hint, "lint-hint"));
+    if (action.kind === "document") {
+      li.append(actionButton(action.label, () => openDocument(action.path)));
+    } else if (["ingest", "review"].includes(action.kind)) {
+      const button = actionButton(action.label, () =>
+        takeLintAction(report, [issue], action.kind === "review").catch(reportError));
+      button.classList.add("lint-source-action");
+      li.append(button);
+    }
     list.appendChild(li);
   }
+  updateLintButtons();
 }
 
 let lintRequest = 0;
@@ -598,6 +668,7 @@ async function runWikiLint() {
   if (btn.disabled) return;
   btn.disabled = true;
   ++lintRequest;
+  state.latestLint = null;
   btn.textContent = "점검 중...";
   renderLintReport(null);
   $("lint-summary-badge").textContent = "점검 중";
@@ -2172,6 +2243,7 @@ async function runIngest(options, card = null) {
     if (resume) $("review-feedback").value = "";
     showRunOnLoom(run);
     renderIngestState(run);
+    if (run.status === "certified" && state.latestLint) void runWikiLint().catch(reportError);
     if (run.status === "cancelled") showToast(runSummary(run));
     if (card) {
       card.run = run;
