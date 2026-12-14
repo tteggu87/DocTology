@@ -673,6 +673,7 @@ class UnifiedRetrieval:
         self,
         query: str,
         *,
+        semantic_query: str | None = None,
         limit: int = 12,
         scope: str = "all",
         max_scan_files: int = 400,
@@ -694,7 +695,8 @@ class UnifiedRetrieval:
         extra_hits: set[str] = set()
         passages: dict[str, PassageRef] = {}
         semantic_hits, sem_warnings = self._probe_semantic_candidates(
-            query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
+            semantic_query if semantic_query is not None else query,
+            inv, max(limit, 20) if use_fields or mixed else limit, passages,
             "wiki" if self.mode == "project" else scope, extra_hits
         )
         if mixed:

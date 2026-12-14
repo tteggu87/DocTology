@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Studio v2 ingest](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md) separated lexical and semantic queries, batched pending drafts in one ONNX session and added a read-only wiki coverage check with warnings before drafting.
+
 - 2026-12-14 — [Studio v2](../../studio/README.md) added generic manual reasoning levels, explicit source IDs, raw citation location checks and per-answer read history with direct scan counts.
 
 - 2026-12-14 — [Windows retrieval](../../docs/SKILLS_INTEGRATION.md) now compares ONNX file identities consistently across path and handle checks and verifies document digests when file size and modification time are unchanged.

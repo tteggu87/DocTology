@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+[Ingest](../studio/graphs/ingest_graph.py) keeps heading and filename terms for lexical ranking. Only the ONNX query includes source text and structural context. When drafts remain and ONNX is enabled and configured, Studio checks wiki vector coverage without rebuilding indexes or embedding raw documents. It batches distinct queries in one ONNX session and caches candidates for the run. Incomplete coverage or a failed semantic lookup produces a warning. Lexical search remains available. See the [retrieval review](reviews/2026-12-14-ingest-onnx-retrieval.md).
+
 [Studio v2 chat](../studio/graphs/chat_graph.py) accepts manual reasoning levels for private model aliases. Read documents have turn-local source IDs. An explicit citation still needs a matching excerpt and current file hash. Raw-only wiki workspaces can show direct scan coverage and unverified reads separately from verified citations. Newly saved answers retain that distinction on reopen.
 
 On Windows, [model verification](../.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py) compares consistent path and handle metadata and retains content verification. Wiki query readiness checks the existing corpus digest. [Studio discovery](../runtime/wiki_dashboard_index.py), raw indexing, document caches and [supplemental vectors](../studio/core/extra_index.py) detect same-size edits with restored modification times. Older discovery stamps refresh on the next index update. The passive dashboard SQLite indicator still reports stat-level freshness.

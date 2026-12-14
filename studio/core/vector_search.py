@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from collections.abc import Callable, Iterable
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import math
+from pathlib import Path
 import sqlite3
 
+from studio.core.model_preferences import disabled
 from studio.core.passage_index import passage_blocks
 from studio.core.extra_index import extra_blocks
 
@@ -16,6 +19,15 @@ _BLOCK_ROWS = 4096
 # An extra window has many more chances to match by accident than the
 # original document input. Keep the latter unless a tail is clearly stronger.
 _PASSAGE_MARGIN = .065
+
+
+class _BatchCancelled(Exception):
+    pass
+
+
+def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise _BatchCancelled
 
 
 class _Rows:
@@ -102,16 +114,21 @@ def _merge_block(previous: list[dict], rows: list[sqlite3.Row], scores, query: l
     return list(best.values())
 
 
-def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit: int, mod, *, scope: str = "all") -> dict[str, list[dict]]:
+def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit: int, mod, *,
+                   scope: str = "all", cancelled: Callable[[], bool] | None = None) -> dict[str, list[dict]]:
     """Share one checked vector scan across unique questions in the caller's snapshot."""
     # Singleton inference preserves the live prefix, padding and query embedding.
-    vectors = {q: mod.query_embedding(provider, q) for q in dict.fromkeys(queries)}
+    vectors = {}
+    for q in dict.fromkeys(queries):
+        _check_cancelled(cancelled)
+        vectors[q] = mod.query_embedding(provider, q)
+    _check_cancelled(cancelled)
     if not vectors:
         return {}
     reads = _SemanticReads(conn)
     count = mod.count_semantic_chunks(reads)
     if count == 0 or scope == "raw":
-        hits = _include_passages(conn, provider, mod, vectors, {q: [] for q in vectors}, limit, scope)
+        hits = _include_passages(conn, provider, mod, vectors, {q: [] for q in vectors}, limit, scope, cancelled)
         if not count and not any(hits.values()):
             raise mod.SemanticLaneUnavailable("no current vectors match this search scope")
         return hits
@@ -122,12 +139,12 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
         except ImportError:
             pass
     if np is None:
-        results = {
-            q: mod.semantic_rows(reads, vector, provider.model_identity, provider.tokenizer_identity,
-                                 limit, provider.preprocessing_identity)
-            for q, vector in vectors.items()
-        }
-        return _include_passages(conn, provider, mod, vectors, results, limit, scope)
+        results = {}
+        for q, vector in vectors.items():
+            _check_cancelled(cancelled)
+            results[q] = mod.semantic_rows(reads, vector, provider.model_identity, provider.tokenizer_identity,
+                                           limit, provider.preprocessing_identity)
+        return _include_passages(conn, provider, mod, vectors, results, limit, scope, cancelled)
 
     normalized = {q: mod.normalize_vector(vector) for q, vector in vectors.items()}
     dimensions = len(next(iter(normalized.values())))
@@ -154,22 +171,24 @@ def semantic_batch(conn: sqlite3.Connection, queries: list[str], provider, limit
     covered = 0
     block_size = min(_BLOCK_ROWS, max(1, (8 << 20) // (4 * dimensions)))
     while rows := cursor.fetchmany(block_size):
+        _check_cancelled(cancelled)
         matrix = _validated_block(rows, dimensions, mod, np)
         covered += sum(bool(row["embeds_text"]) for row in rows)
         # Both accumulation orders have O(d * eps) error times sum(abs(x*y)).
         # The latter is bounded by sqrt(d) * max(abs(x)) for a unit query.
         tolerance = 8 * dimensions * math.ulp(1.) * math.sqrt(dimensions) * float(np.abs(matrix).max())
         for q, query in normalized.items():
+            _check_cancelled(cancelled)
             scores = np.einsum("ij,j->i", matrix, query, dtype=np.float64)
             results[q] = _merge_block(results[q], rows, scores, query, tolerance, limit, mod)
     if not covered:
         raise mod.SemanticLaneUnavailable("no current vectors match the model, tokenizer, and query dimensions")
     if covered != count:
         raise mod.SemanticLaneUnavailable(f"semantic vector cohort is incomplete ({covered}/{count} chunks)")
-    return _include_passages(conn, provider, mod, vectors, results, limit, scope)
+    return _include_passages(conn, provider, mod, vectors, results, limit, scope, cancelled)
 
 
-def _include_passages(conn, provider, mod, vectors, primary, limit, scope):
+def _include_passages(conn, provider, mod, vectors, primary, limit, scope, cancelled):
     """Validate each optional index in isolation before using its candidates."""
     if limit <= 0:
         return primary
@@ -180,9 +199,11 @@ def _include_passages(conn, provider, mod, vectors, primary, limit, scope):
     sources.append(("extra", extra_blocks(conn, provider, dimensions, _BLOCK_ROWS, scope)))
     unavailable = []
     for name, blocks in sources:
+        _check_cancelled(cancelled)
         merged = None
         try:
             for rows in blocks:
+                _check_cancelled(cancelled)
                 import numpy as np
                 if merged is None:
                     merged = {q: list(items) for q, items in primary.items()}
@@ -196,6 +217,7 @@ def _include_passages(conn, provider, mod, vectors, primary, limit, scope):
                     matrix = _validated_block(group, dimensions, mod, np)
                     tolerance = 8 * dimensions * math.ulp(1.) * math.sqrt(dimensions) * float(np.abs(matrix).max())
                     for q, query in normalized.items():
+                        _check_cancelled(cancelled)
                         scores = np.einsum("ij,j->i", matrix, query, dtype=np.float64)
                         merged[q] = _merge_block(merged[q], group, scores, query, tolerance, limit, mod)
         except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError, ImportError,
@@ -213,13 +235,72 @@ def _include_passages(conn, provider, mod, vectors, primary, limit, scope):
     return primary
 
 
+@contextmanager
+def _semantic_snapshot(conn):
+    # The coverage count and vector scan must see the same SQLite snapshot.
+    # A savepoint also preserves a transaction already owned by the caller.
+    conn.execute("SAVEPOINT studio_semantic")
+    try:
+        yield
+    finally:
+        conn.execute("RELEASE studio_semantic")
+
+
 def semantic_candidates(conn: sqlite3.Connection, args: argparse.Namespace, config, mod) -> list[dict]:
     """Live search over the binding's current index, using one provider per call."""
-    with closing(mod.provider_from_config(config)) as provider:
-        # The coverage count and vector scan must see the same SQLite snapshot.
-        # A savepoint also preserves a transaction already owned by the caller.
-        conn.execute("SAVEPOINT studio_semantic")
-        try:
-            return semantic_batch(conn, [args.query], provider, args.limit, mod, scope=getattr(args, "scope", "all"))[args.query]
-        finally:
-            conn.execute("RELEASE studio_semantic")
+    with closing(mod.provider_from_config(config)) as provider, _semantic_snapshot(conn):
+        return semantic_batch(conn, [args.query], provider, args.limit, mod, scope=getattr(args, "scope", "all"))[args.query]
+
+
+def prepare_ingest_semantic_candidates(
+    workspace_root: Path,
+    queries: Iterable[str],
+    *,
+    scope: str = "wiki",
+    limit: int = 12,
+    cancelled: Callable[[], bool] | None = None,
+    prepared: tuple | None = None,
+) -> tuple[dict[str, list[dict]], str | None]:
+    """Prepare one run's unique queries. Limit is the semantic callback's row budget.
+
+    Preflight can lend its (binding, config, provider) and remains responsible for closing it.
+    """
+    from studio.core.retrieval import WikiBootstrapBinding
+
+    try:
+        _check_cancelled(cancelled)
+        if disabled(workspace_root):
+            return {}, None
+        unique = {}
+        for query in queries:
+            _check_cancelled(cancelled)
+            if query.strip():
+                unique[query] = None
+        if not unique:
+            return {}, None
+        borrowed = None
+        if prepared is None:
+            mod = WikiBootstrapBinding._load_module(workspace_root)
+            if mod is None:
+                return {}, "ONNX 의미 검색 폴백 (검색 모듈을 불러올 수 없습니다.)"
+            config = mod.resolve_onnx_config(workspace_root, argparse.Namespace())
+        else:
+            mod, config, borrowed = prepared
+        if not (config.model_path and config.tokenizer_path):
+            return {}, None
+        _check_cancelled(cancelled)
+        with closing(mod.open_current_index(workspace_root)) as conn:
+            _check_cancelled(cancelled)
+            session = nullcontext(borrowed) if borrowed is not None else closing(mod.provider_from_config(config))
+            with session as provider, _semantic_snapshot(conn):
+                results = semantic_batch(conn, list(unique), provider, max(limit, 12), mod,
+                                         scope=scope, cancelled=cancelled)
+                _check_cancelled(cancelled)
+                provider.verify_artifacts(before_use=True)
+        _check_cancelled(cancelled)
+        return results, None
+    except _BatchCancelled:
+        return {}, None
+    except Exception:
+        # Provider errors may contain absolute paths, source text or model details.
+        return {}, "ONNX 의미 검색 폴백 (위키 후보를 일괄 준비하지 못했습니다.)"

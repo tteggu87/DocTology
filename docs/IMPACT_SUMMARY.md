@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-04
+last_updated: 2026-12-14
 superseded_by: N/A
 ---
 
@@ -9,69 +9,36 @@ superseded_by: N/A
 
 ## Changed
 
-The generated vault keeps blank Markdown chunks in the lexical index. Semantic
-coverage and ranking use nonblank chunks. Refresh checks the model's input
-bounds and runtime dependencies before reporting reusable vectors ready.
-Inference uses verified temporary copies of the model, tokenizer and external
-inference weights.
-Token-level CLS pooling uses the first attended token and refreshes older
-CLS vectors once.
+Studio v2 prepares existing wiki candidates once for the remaining drafts. Body text and structural context reach only the semantic lookup. The search preflight reports wiki coverage and leaves raw documents and indexes unchanged.
 
-SQLite mode changes and vault retrieval writers share a persistent lock.
-Existing Markdown, wiki metadata and saved ONNX settings survive mode switches.
-CI installs the ONNX dependencies in a separate job for synthetic regression tests.
-
-- `.agents/skills/llm-wiki-bootstrap/SKILL.md`
-- `.agents/skills/llm-wiki-bootstrap/references/scaffold-spec.md`
-- `.agents/skills/llm-wiki-bootstrap/scripts/bootstrap_llm_wiki.py`
-- `.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py`
-- `.agents/skills/llm-wiki-bootstrap/scripts/reindex_sqlite_operational.py`
-- `.agents/skills/llm-wiki-bootstrap/scripts/vault_config_lock.py`
-- `.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py`
-- `.agents/skills/llm-wiki-loop/SKILL.md`
-- `.github/workflows/ci.yml`
-- `README.md`
 - `docs/CURRENT_STATE.md`
 - `docs/IMPACT_SUMMARY.md`
-- `docs/SKILLS_INTEGRATION.md`
-- `docs/repo-map/SYMBOL_GRAPH.md`
-- `docs/reviews/2026-12-04-onnx-remediation-followup.md`
+- `docs/repo-map/MODULES.md`
+- `docs/reviews/2026-12-14-ingest-onnx-retrieval.md`
 - `docs/reviews/README.md`
-- `tests/test_wiki_sqlite_index.py`
-- `tests/test_wiki_sqlite_retrieval.py`
-- `tests/test_wiki_sqlite_semantic.py`
-- `tests/test_wiki_workflow_gate.py`
+- `studio/README.md`
+- `studio/core/retrieval.py`
+- `studio/core/vector_search.py`
+- `studio/graphs/ingest_graph.py`
+- `tests/test_studio_v2_ingest_onnx_retrieval.py`
 - `wiki/_meta/log.md`
 
 ## Checked Not Changed
 
-The installer still distributes three skills. Existing SQLite schemas remain
-compatible with the four updated helpers. Studio and wiki certification retain
-their current entrypoints. Schema-free raw collections can still build a
-standalone raw index.
+[Source units](../studio/core/units.py), [reuse keys](../studio/core/incremental.py), [supplemental vectors](../studio/core/extra_index.py) and [post-publication refresh](../studio/core/retrieval_refresh.py) keep their existing contracts. The three reusable skills, command entrypoints, checkpoint schema and intelligence registrations are unchanged.
 
 ## Legacy split
 
-An existing vault can upgrade its retrieval helpers without overwriting
-scaffold documents. Complete writes from older helpers before a mode switch.
-External-data models rebuild their vectors once under the new artifact
-identity. The stable lock file remains in place across on/off transitions.
+Existing callers can still supply one search string and a two-argument semantic callback. A draft with no cached result uses the live lookup. The [previous ONNX review](reviews/2026-12-04-onnx-remediation-followup.md) retains the earlier vault and deployment findings.
 
 ## Wiki memory
 
-The [maintenance log](../wiki/_meta/log.md) links to the
-[follow-up review and patch verification](reviews/2026-12-04-onnx-remediation-followup.md).
+The [maintenance log](../wiki/_meta/log.md) points to the [ingest review](reviews/2026-12-14-ingest-onnx-retrieval.md). The [portal](README.md), [current state](CURRENT_STATE.md) and [memory index](../wiki/_meta/index.md) remain the reading route.
 
 ## Remaining Drift
 
-The transition and model checks ran on macOS. Windows concurrency and the
-new job's remote CI execution remain unverified. Model and weight snapshots
-consume local disk space during inference. A tokenizer that discards all the
-tokens of nonblank Markdown still reports a semantic refresh error.
+Full discovery encounters the same loopback and process inspection restrictions as the baseline in this sandbox. Local CPU fixtures cover provider and session reuse. Live model quality, merge accuracy and Windows concurrency remain unmeasured.
 
 ## Validator Summary
 
-The isolated change set passed the Repo Docs final and receipt verification
-checks. The full Python 3.12 suite with the local E5 model passed all 491 tests.
-See the [patch verification](reviews/2026-12-04-onnx-remediation-followup.md#patch-verification)
-for independent CLI results.
+The [ingest regression suite](../tests/test_studio_v2_ingest_onnx_retrieval.py) passed all 23 tests on Python 3.12. The three-skill check passed. Repo Docs reported zero errors and zero warnings for the changed paths. The [verification notes](reviews/2026-12-14-ingest-onnx-retrieval.md#verification) record the full-suite restriction and the baseline comparison.
