@@ -16,7 +16,7 @@ from time import monotonic
 
 from studio.core.model_preferences import disabled
 from studio.core.passage_windows import token_windows
-from studio.core.retrieval_lock import studio_write_lock
+from studio.core.retrieval_lock import preflight_publish_lock, studio_write_lock
 
 INDEX = "studio_passages.sqlite"
 _VERSION = "studio-passages-v1:relative:overlap48"
@@ -115,8 +115,8 @@ def _existing(db, path, identity, dimensions, retain=None):
             raise ValueError("Missing retained passages")
         return digest, counts
     except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, OverflowError) as exc:
-        if retain is not None and isinstance(exc, (sqlite3.Error, OSError)):
-            raise  # Read I/O and destination failures must not publish a truncated snapshot.
+        if retain or (retain is not None and isinstance(exc, (sqlite3.Error, OSError))):
+            raise  # Never replace a retained cohort with a partial or empty copy.
         # A partial scan, including a digest mismatch on the final row,
         # must invalidate all earlier rows in this refresh.
         db.execute("DELETE FROM memo")
@@ -265,21 +265,22 @@ def build_passages(root: Path) -> dict:
             try:
                 with closing(sqlite3.connect(name)) as out, out:
                     info = _build(conn, out, provider, mod, path)
-                status = mod.lightweight_health(root, conn)
-                # Windows already checked the exact corpus in lightweight_health.
-                # Preserve the specific failure and avoid hashing every page twice.
-                if "corpus_fingerprint" in status.get("stale_reasons", ()):
-                    raise ValueError("Source contents changed during passage generation")
-                if status["state"] != "ready" or status["semantic_lane"] != "ready":
-                    raise ValueError("Index changed during passage generation")
-                if status.get("readiness_check") != "metadata_and_markdown_content":
-                    threshold = int(mod.metadata(conn)["chunk_threshold_bytes"])
-                    if mod.indexer.corpus_fingerprint_from_disk(root, threshold) != status["corpus_fingerprint"]:
-                        raise ValueError("Source contents changed during passage generation")
                 provider.verify_artifacts(before_use=True)
-                if path.is_symlink() or path.parent.is_symlink():
-                    raise ValueError("Unsafe passage destination")
-                os.replace(name, path)
+                with preflight_publish_lock(root):
+                    status = mod.lightweight_health(root, conn)
+                    # Windows already checked the exact corpus in lightweight_health.
+                    # Preserve the specific failure and avoid hashing every page twice.
+                    if "corpus_fingerprint" in status.get("stale_reasons", ()):
+                        raise ValueError("Source contents changed during passage generation")
+                    if status["state"] != "ready" or status["semantic_lane"] != "ready":
+                        raise ValueError("Index changed during passage generation")
+                    if status.get("readiness_check") != "metadata_and_markdown_content":
+                        threshold = int(mod.metadata(conn)["chunk_threshold_bytes"])
+                        if mod.indexer.corpus_fingerprint_from_disk(root, threshold) != status["corpus_fingerprint"]:
+                            raise ValueError("Source contents changed during passage generation")
+                    if path.is_symlink() or path.parent.is_symlink():
+                        raise ValueError("Unsafe passage destination")
+                    os.replace(name, path)
             finally:
                 Path(name).unlink(missing_ok=True)
     return dict(info, durationMs=round((monotonic()-started)*1000))

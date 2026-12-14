@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from studio.core import extra_index, retrieval, retrieval_refresh
+from studio.core import extra_index, passage_index, retrieval, retrieval_refresh
 from studio.core.gates import WriterLock
 from studio.core.llm import CallableLLMClient
 from studio.core.onnx_config import _ensure_schema
@@ -426,11 +426,11 @@ class IngestWikiRefreshTests(WikiIndexFixture):
         self.assertEqual(extra_index.extra_status(self.root, self.provider, only_extra=True)["state"], "indexed")
         self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
 
-    def test_incompatible_or_corrupt_raw_cache_never_reembedded(self):
+    def test_incompatible_raw_cache_never_reembedded(self):
         self.write("wiki/concepts/main.md", "# Main")
         self.write("raw/secret.md", "SECRET")
         self.write("wiki/decisions/page.md", "wiki")
-        for key in ("identity", "dimensions", "manifest", "digest"):
+        for key in ("identity", "dimensions"):
             with self.subTest(key=key):
                 self.index()
                 with closing(sqlite3.connect(self.root / "state" / extra_index.INDEX)) as db, db:
@@ -441,6 +441,102 @@ class IngestWikiRefreshTests(WikiIndexFixture):
                 self.assertNotIn("SECRET", repr(self.provider.embed_documents.call_args_list))
                 self.assertEqual(extra_index.extra_status(self.root, self.provider, only_extra=True)["state"],
                                  "indexed")
+
+    def test_corrupt_retained_rows_require_full_reindex_and_prevent_publication(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.write("wiki/decisions/page.md", "wiki")
+        self.write("raw/secret.md", "SECRET")
+        path = self.root / "state" / extra_index.INDEX
+        for damage in ("vector", "manifest", "digest"):
+            with self.subTest(damage=damage):
+                self.index()
+                with closing(sqlite3.connect(path)) as db, db:
+                    if damage == "vector":
+                        db.execute("UPDATE passages SET vector=zeroblob(length(vector)) WHERE chunk_id LIKE 'raw/%'")
+                    else:
+                        db.execute("UPDATE metadata SET value='99' WHERE key=?", (damage,))
+                before = index_identity(self.root), path.read_bytes()
+                check = inspect_ingest_wiki_retrieval(self.root)
+                self.assertEqual((check["status"], check["wikiIndexed"], check["refreshNeeded"]),
+                                 ("partial", 1, False))
+                self.assertEqual(check["reason"], "extra_full_reindex_required")
+                result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+                self.assertEqual(result["reason"], check["reason"])
+                with self.assertRaises(ValueError):
+                    extra_index.refresh_extra(self.root, wiki_only=True)
+                self.assertEqual((index_identity(self.root), path.read_bytes()), before)
+                self.provider.embed_documents.assert_not_called()
+        extra_index.refresh_extra(self.root)
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
+
+    def test_wiki_only_corruption_without_raw_can_be_repaired(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.write("wiki/decisions/page.md", "wiki")
+        self.index()
+        with closing(sqlite3.connect(self.root / "state" / extra_index.INDEX)) as db, db:
+            db.execute("UPDATE passages SET vector=NULL")
+        self.assertTrue(inspect_ingest_wiki_retrieval(self.root)["refreshNeeded"])
+        result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertTrue(result["extraRefreshed"])
+        self.assertFalse(result["primaryRefreshed"])
+        self.provider.embed_documents.assert_called_once_with(["wiki"])
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
+
+    def test_existing_must_propagate_retention_scan_errors(self):
+        for error in (ValueError, KeyError, TypeError, OverflowError, sqlite3.Error, OSError):
+            with (self.subTest(error=error), closing(sqlite3.connect(":memory:")) as db,
+                  patch.object(passage_index, "_previous_windows", side_effect=error("bad record")),
+                  self.assertRaisesRegex(error, "bad record")):
+                passage_index._existing(db, Path("old"), "identity", 2, retain={"raw/keep.md": "hash"})
+
+    def test_stale_passages_rebuild_alone_only_when_enabled(self):
+        self.write("wiki/concepts/main.md", "# Main\nBody")
+        self.write("wiki/decisions/page.md", "wiki")
+        self.index(overflow=True)
+        passage_index.build_passages(self.root)
+        state = self.root / "state"
+        with closing(sqlite3.connect(state / passage_index.INDEX)) as db, db:
+            db.execute("UPDATE metadata SET value='old' WHERE key='cohort'")
+        unchanged = [state / name for name in ("wiki_index.sqlite", extra_index.INDEX)]
+        before = list(map(extra_index._stamp, unchanged))
+        with retrieval_refresh._IngestResources() as plan:
+            check = inspect_ingest_wiki_retrieval(self.root, resources=plan)
+            self.assertTrue(check["refreshNeeded"])
+            self.assertTrue(plan.passages_needed)
+            self.assertFalse(plan.primary_needed or plan.extra_needed)
+        with patch.object(retrieval_refresh, "build_passages", wraps=passage_index.build_passages) as build:
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual(result["status"], "refreshed", result)
+        build.assert_called_once_with(self.root)
+        self.assertEqual(list(map(extra_index._stamp, unchanged)), before)
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
+        with patch.object(retrieval_refresh, "passage_status", return_value={"state": "stale"}):
+            with retrieval_refresh._IngestResources() as plan:
+                inspect_ingest_wiki_retrieval(self.root, resources=plan, passages=False)
+                self.assertFalse(plan.passages_needed)
+
+    def test_lazy_load_failure_leaves_all_three_indexes_and_profile_intact(self):
+        main = self.write("wiki/concepts/main.md", "# Main\nBody")
+        self.write("wiki/decisions/extra.md", "extra")
+        self.index(overflow=True)
+        passage_index.build_passages(self.root)
+        self.provider.reset_mock()
+        validation = dict(queries=1, falseVerifications=0, baselineTop1=0, top1=1, baselineRecall=0, recall=1)
+        save_profile(self.root, "ko_mixed", validation, index_identity(self.root))
+        main.write_text("# New")
+        files = [self.root / "state" / name for name in ("wiki_index.sqlite", extra_index.INDEX, passage_index.INDEX)]
+        before = [(extra_index._stamp(p), p.read_bytes()) for p in files]
+        self.provider._load.side_effect = self.mod.SemanticLaneUnavailable("/private/model")
+        with patch.object(self.mod.indexer, "rebuild_locked") as rebuild:
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual((result["status"], result["reason"]), ("error", "onnx_load_failed"))
+        self.assertNotIn("/private", repr(result))
+        self.assertFalse(result["profileFallback"])
+        self.assertEqual(load_profile(self.root)["source"], "validated")
+        self.assertEqual([(extra_index._stamp(p), p.read_bytes()) for p in files], before)
+        rebuild.assert_not_called()
+        self.provider._load.assert_called_once()
+        self.provider.embed_documents.assert_not_called()
 
     def test_provider_initialization_failure_cannot_replace_a_current_or_stale_primary(self):
         page = self.write("wiki/concepts/main.md", "# Main")
@@ -468,6 +564,48 @@ class IngestWikiRefreshTests(WikiIndexFixture):
         self.assertEqual(result["reason"], "unsafe_wiki_path")
         self.assertFalse((self.root / "state/wiki_index.sqlite").exists())
         self.provider.embed_documents.assert_not_called()
+
+    def test_junction_ancestor_blocks_canonical_rebuild(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        alias = self.write("wiki/concepts/alias/nested/private.md", "RAW_SECRET")
+        _ensure_schema(self.root)
+        with patch.object(Path, "is_junction", lambda path: path == alias.parents[1], create=True):
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual(result["reason"], "unsafe_wiki_path")
+        self.assertFalse((self.root / "state/wiki_index.sqlite").exists())
+        self.provider.embed_documents.assert_not_called()
+
+    def test_junction_is_excluded_from_discovery_and_rechecked_after_discovery(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.index()
+        alias = self.write("wiki/decisions/alias/nested/private.md", "RAW_SECRET")
+        engine = UnifiedRetrieval(self.root)
+        previous = engine.inventory()
+        rel = alias.relative_to(self.root).as_posix()
+        with patch.object(Path, "is_junction", lambda path: path == alias.parents[1], create=True):
+            self.assertNotIn(rel, engine.inventory())
+            with self.assertRaises(ValueError):
+                list(extra_index._inputs(engine, self.mod, previous, wiki_only=True))
+            self.assertEqual(extra_index.refresh_extra(self.root, wiki_only=True)["status"], "empty")
+        self.provider.embed_documents.assert_not_called()
+
+    def test_wiki_resolved_path_cannot_escape_to_raw_even_without_link_detection(self):
+        alias = self.write("wiki/decisions/alias/private.md", "RAW_SECRET")
+        raw = self.write("raw/private.md", "RAW_SECRET")
+        engine = UnifiedRetrieval(self.root)
+        resolve = Path.resolve
+
+        def redirect(path, *, strict=False):
+            if path.is_relative_to(alias.parent):
+                return raw.parent / path.relative_to(alias.parent)
+            return resolve(path, strict=strict)
+
+        with patch.object(Path, "resolve", redirect):
+            self.assertNotIn("wiki/decisions/alias/private.md", engine.inventory())
+            self.assertFalse(engine._is_safe_regular_file(alias))
+            self.assertTrue(engine._is_safe_regular_file(raw))
+            with self.assertRaises(ValueError):
+                extra_index._read(engine, "wiki/decisions/alias/private.md", raw)
 
     def test_temporary_extra_read_failure_cannot_discard_raw_rows(self):
         self.write("wiki/concepts/main.md", "# Main")
@@ -530,6 +668,51 @@ class IngestWikiRefreshTests(WikiIndexFixture):
                     self.assertEqual((result["status"], result["reason"]), ("skipped", reason))
         self.assertEqual(index_identity(self.root), before)
         self.provider.embed_documents.assert_not_called()
+
+    def test_writer_entering_during_load_or_embedding_blocks_publication_without_wait(self):
+        main = self.write("wiki/concepts/main.md", "# Main")
+        extra = self.write("wiki/decisions/extra.md", "original")
+        self.index()
+        for primary in (False, True):
+            with self.subTest(primary=primary), ThreadPoolExecutor(max_workers=1) as pool:
+                writer = WriterLock(self.root)
+                before = index_identity(self.root)
+                if primary:
+                    main.write_text("# Updated")
+                    self.provider._load.side_effect = writer.acquire
+                else:
+                    extra.write_text("changed")
+
+                    def embed(texts):
+                        writer.acquire()
+                        return [[1., 0.] for _ in texts]
+
+                    self.provider.embed_documents.side_effect = embed
+                try:
+                    result = pool.submit(retrieval_refresh.refresh_wiki_only_retrieval_index,
+                                         self.root).result(timeout=3)
+                finally:
+                    writer.release()
+                self.assertEqual((result["status"], result["reason"]), ("skipped", "writer_lock_contended"))
+                self.assertEqual(index_identity(self.root), before)
+                self.assertFalse(list((self.root / "state").glob(".extra-vectors-*")))
+
+    def test_primary_embedding_does_not_hold_writer_lock(self):
+        from studio.core.retrieval_lock import _try_lock
+
+        self.write("wiki/concepts/main.md", "# Main")
+        _ensure_schema(self.root)
+        acquired = []
+
+        def embed(texts):
+            with _try_lock(WriterLock(self.root).lock_path, create=False) as available:
+                acquired.append(available)
+            return [[1., 0.] for _ in texts]
+
+        self.provider.embed_documents.side_effect = embed
+        result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual(result["status"], "refreshed", result)
+        self.assertEqual(acquired, [True])
 
     def test_cancel_while_waiting_for_retrieval_lock_stops_before_retry(self):
         self.write("wiki/concepts/topic.md", "# Topic")
@@ -675,7 +858,7 @@ class IngestRunTests(unittest.TestCase):
         self.prepare = self.enterContext(patch.object(ingest, "prepare_ingest_semantic_candidates",
                                                     side_effect=lambda root, qs, **kw: ({q: [] for q in qs}, None)))
 
-    def test_meta_candidates_do_not_take_prompt_slots_and_cache_miss_uses_live_search(self):
+    def test_meta_candidates_do_not_take_prompt_slots_and_unprepared_run_stays_lexical(self):
         paths = ["AGENTS.md", "wiki/_meta/index.md", "wiki/a.md", "wiki/b.md", "wiki/c.md", "wiki/d.md"]
         rows = [SimpleNamespace(path=p, title=p[-4]) for p in paths]
         unit = split_source_units(self.root, self.src)[0]
@@ -689,9 +872,45 @@ class IngestRunTests(unittest.TestCase):
             self.assertEqual(path in self.prompts[0], 2 <= i < 5)
         (self.root / "wiki/First.md").write_text("# First")
         with patch.object(WikiBootstrapBinding, "query_semantic", return_value=([], None)) as single:
-            self.graph._draft_single_unit("collision", "", unit)
-        single.assert_called_once()
-        self.assertIn("Body A", single.call_args.args[1])
+            self.graph._draft_single_unit("unprepared", "", unit)
+        single.assert_not_called()
+
+    def test_empty_wiki_and_empty_batch_never_retry_per_unit(self):
+        (self.root / "AGENTS.md").write_text("# Rules")
+        self.prepare.side_effect = None
+        self.prepare.return_value = ({}, None)
+        for status in ("empty", "ready"):
+            with self.subTest(status=status), patch.object(WikiBootstrapBinding, "query_semantic") as single:
+                self.inspect.return_value = dict(status=status, onnxReady=status == "ready")
+                self.prepare.reset_mock()
+                self.prompts.clear()
+                state = self.graph.start([self.src], require_review=True)
+                self.assertEqual(state.status, "interrupted")
+                self.assertEqual(len(self.prompts), 2)
+                self.assertEqual(self.prepare.call_count, int(status == "ready"))
+                single.assert_not_called()
+
+    def test_cached_candidates_require_unchanged_content_and_use_live_title(self):
+        changed, deleted, kept = ("wiki/change.md", "wiki/gone.md", "wiki/stable.md")
+        for path in (changed, deleted, kept):
+            (self.root / path).write_text("# Original\nold")
+        self.prepare.side_effect = lambda root, qs, **kw: ({
+            q: [dict(path=p, title="Obsolete", semantic_score=.9) for p in (changed, deleted, kept)]
+            for q in qs
+        }, None)
+        unit = split_source_units(self.root, self.src)[0]
+        self.graph._prepare_draft_search("cached", [unit.to_dict()])
+        page = self.root / changed
+        stamp = page.stat()
+        page.write_text("# Original\nnew")
+        os.utime(page, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        (self.root / deleted).unlink()
+        with patch.object(WikiBootstrapBinding, "query_semantic") as single:
+            self.graph._draft_single_unit("cached", "", unit)
+        single.assert_not_called()
+        self.assertIn(f"{kept} (Original)", self.prompts[0])
+        for stale in (changed, deleted, "Obsolete"):
+            self.assertNotIn(stale, self.prompts[0])
 
     def test_noop_full_reuse_and_review_approval_skip_all_preparation(self):
         paused = self.graph.start([self.src], require_review=True)
@@ -768,20 +987,26 @@ class IngestRunTests(unittest.TestCase):
         self.inspect.assert_not_called()
         self.prepare.assert_not_called()
 
-    def test_single_lookup_failure_after_cache_miss_is_sanitized_once(self):
-        (self.root / "wiki/First.md").write_text("# First")
-        self.prepare.side_effect = None
-        self.prepare.return_value = ({"different query": []}, None)
+    def test_only_collision_redraft_uses_single_lookup_and_sanitizes_failure(self):
+        self.assertEqual(self.graph.start([self.src]).status, "certified")
+        self.path.write_text("# First\nBody A\n# Second\nChanged\n")
+        self.prepare.reset_mock()
+        self.graph.llm = CallableLLMClient(lambda request: json.dumps(
+            dict(action="project", target_path="wiki/First.md", markdown="# First")
+        ))
         with patch.object(WikiBootstrapBinding, "query_semantic",
                           return_value=([], "ONNX 의미 검색 폴백: /secret/model Body A")) as single:
-            state = self.graph.start([self.src], require_review=True)
-        self.assertEqual(single.call_count, 2)
+            state = self.graph.start([self.src], incremental=True, require_review=True)
+        self.prepare.assert_called_once()
+        query, = self.prepare.call_args.args[1]
+        self.assertIn("Changed", query)
+        single.assert_called_once()
+        self.assertIn("Body A", single.call_args.args[1])
         self.assertEqual(state.status, "interrupted")
         self.assertEqual(len(state.warnings), 1)
         self.assertIn("ONNX 의미 검색 폴백", state.warnings[0])
         self.assertNotIn("/secret", repr(state))
         self.assertNotIn("Body A", repr(state))
-        self.assertIn("wiki/First.md", self.prompts[0])
 
     def test_unusable_passages_leave_primary_hits_available_with_one_warning(self):
         path = "wiki/target.md"
@@ -795,6 +1020,21 @@ class IngestRunTests(unittest.TestCase):
         self.assertEqual(len(events[-1][1].warnings), 1)
         self.assertIn(path, self.prompts[0])
 
+    def test_corrupt_extra_reason_survives_primary_only_prefetch(self):
+        path = "wiki/target.md"
+        (self.root / path).write_text("# Target")
+        self.inspect.return_value = dict(status="partial", onnxReady=True, refreshNeeded=False,
+                                         reason="extra_full_reindex_required")
+        self.prepare.side_effect = lambda root, qs, **kw: ({
+            q: [dict(path=path, semantic_score=.9, extra_unavailable=True)] for q in qs
+        }, None)
+        events = list(self.graph.start_stream([self.src], require_review=True))
+        summary = next(e.data["retrievalPreflight"] for e, _ in events if "retrievalPreflight" in e.data)
+        self.assertEqual(summary["reason"], "extra_full_reindex_required")
+        warning, = events[-1][1].warnings
+        self.assertIn("extra_full_reindex_required", warning)
+        self.assertIn(path, self.prompts[0])
+
     def test_degraded_or_failed_search_warns_once_and_keeps_other_warnings(self):
         (self.root / "wiki/page.md").write_text("# First")
         self.prepare.side_effect = None
@@ -803,9 +1043,9 @@ class IngestRunTests(unittest.TestCase):
             self.inspect.return_value = dict(status=status, onnxReady=status in ("partial", "ready"))
             with (self.subTest(status=status),
                   patch.object(ingest, "reusable_units", return_value=([], ["removed_sections: earlier"])),
-                  patch.object(WikiBootstrapBinding, "query_semantic",
-                               return_value=([], "ONNX 의미 검색 폴백: /secret/path Body A"))):
+                  patch.object(WikiBootstrapBinding, "query_semantic") as single):
                 events = list(self.graph.start_stream([self.src], require_review=True, incremental=True))
+                single.assert_not_called()
                 state = events[-1][1]
                 self.assertEqual(state.status, "interrupted")
                 self.assertIn("removed_sections: earlier", state.warnings)
@@ -817,8 +1057,7 @@ class IngestRunTests(unittest.TestCase):
 
 @unittest.skipUnless(WikiBootstrapBinding._probe_packages()["allReady"], "requires optional CPU ONNX packages")
 class IngestCpuSessionTests(unittest.TestCase):
-    def test_one_real_session_for_twenty_parallel_drafts(self):
-        import onnxruntime
+    def indexed_root(self):
         from onnx import TensorProto, helper, save_model
         from tokenizers import Tokenizer, models, pre_tokenizers
         from studio.core.onnx_config import rebuild_onnx_vectors, save_onnx_config
@@ -843,6 +1082,35 @@ class IngestCpuSessionTests(unittest.TestCase):
                    root / "model.onnx")
         save_onnx_config(root, {"modelPath": "model.onnx", "tokenizerPath": "tokenizer.json"})
         self.assertEqual(rebuild_onnx_vectors(root)["status"], "ready")
+        return root
+
+    def test_lazy_session_and_tokenizer_errors_precede_primary_replacement(self):
+        import onnxruntime
+
+        root = self.indexed_root()
+        (root / "wiki/concepts/alpha.md").write_text("# Alpha alias")
+        before = index_identity(root)
+        with patch.object(onnxruntime, "InferenceSession", side_effect=RuntimeError("session failed")) as session:
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(root)
+        session.assert_called_once()
+        self.assertEqual((result["status"], result["reason"]), ("error", "onnx_load_failed"))
+        self.assertEqual(index_identity(root), before)
+        tokenizer = root / "tokenizer.json"
+        original = tokenizer.read_bytes()
+        tokenizer.write_text("{")
+        result = retrieval_refresh.refresh_wiki_only_retrieval_index(root)
+        self.assertEqual((result["status"], result["reason"]), ("error", "onnx_load_failed"))
+        self.assertEqual(index_identity(root), before)
+        tokenizer.write_bytes(original)
+        with patch.object(onnxruntime, "InferenceSession", wraps=onnxruntime.InferenceSession) as session:
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(root)
+        self.assertEqual(result["status"], "refreshed", result)
+        session.assert_called_once()
+
+    def test_one_real_session_for_twenty_parallel_drafts(self):
+        import onnxruntime
+
+        root = self.indexed_root()
         (root / "raw").mkdir()
         (root / "raw/test.md").write_text("".join(f"# Part {i}\nalias\n" for i in range(20)))
         store = StudioStore(None, workspace_root=root)

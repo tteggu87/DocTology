@@ -53,6 +53,10 @@ _INDEX_SPECS = (
 )
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
 def _fts_query(conn: sqlite3.Connection) -> tuple[str, str] | None:
     """Resolve only supported FTS5 layouts. Raw paths live in the document table."""
     tables = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
@@ -433,24 +437,36 @@ class UnifiedRetrieval:
             config = load_profile(self.workspace_root)
         return {**config, "label": PROFILES[config["id"]].label, "rerank": self.rerank}
 
-    def _is_safe_regular_file(self, path: Path, *, max_bytes: int | None = MAX_FILE_BYTES) -> bool:
+    def _safe_location(self, path: Path, *, wiki_only: bool = False) -> bool:
+        root = self.workspace_root
+        wiki = root / "wiki"
+        if not path.is_relative_to(root) or ".." in path.parts:
+            return False
+        current = path
+        while True:
+            if _linked(current):
+                return False
+            if current == root:
+                break
+            current = current.parent
+        resolved = path.resolve(strict=True)
+        if path.is_relative_to(wiki):
+            # The workspace root is already resolved. Reject a redirected wiki
+            # itself, including on Python versions without Path.is_junction().
+            if path == wiki:
+                return not wiki_only and resolved == wiki
+            return wiki.resolve(strict=True) == wiki and wiki in resolved.parents
+        return not wiki_only and resolved.is_relative_to(root)
+
+    def _is_safe_regular_file(
+        self, path: Path, *, max_bytes: int | None = MAX_FILE_BYTES, wiki_only: bool = False,
+    ) -> bool:
         try:
-            if path.is_symlink():
+            if not self._safe_location(path, wiki_only=wiki_only):
                 return False
-            for parent in path.parents:
-                if parent == self.workspace_root:
-                    break
-                if parent.is_symlink():
-                    return False
-            resolved = path.resolve(strict=True)
-            if not resolved.is_relative_to(self.workspace_root):
-                return False
-            if not resolved.is_file():
-                return False
-            if max_bytes is not None and resolved.stat().st_size > max_bytes:
-                return False
-            return True
-        except OSError:
+            info = path.stat(follow_symlinks=False)
+            return stat.S_ISREG(info.st_mode) and (max_bytes is None or info.st_size <= max_bytes)
+        except (OSError, RuntimeError):
             return False
 
     def _admitted_relatives_for_path(self, relative: str) -> bool:
@@ -497,9 +513,7 @@ class UnifiedRetrieval:
         while pending:
             base = pending.pop()
             try:
-                if base.is_symlink() or not base.resolve(strict=True).is_relative_to(self.workspace_root):
-                    continue
-                if any(p.is_symlink() for p in base.parents if p.is_relative_to(self.workspace_root)):
+                if not self._safe_location(base):
                     continue
                 with os.scandir(base) as entries:
                     for entry in entries:
@@ -514,9 +528,11 @@ class UnifiedRetrieval:
                                 continue
                             path = Path(entry.path)
                             rel = path.relative_to(self.workspace_root).as_posix()
+                            if rel.startswith("wiki/") and path.resolve(strict=True).parent != base:
+                                continue
                             if self._admitted_relatives_for_path(rel):
                                 found[rel] = path
-                        except OSError:
+                        except (OSError, RuntimeError):
                             continue
             except (OSError, RuntimeError):
                 continue

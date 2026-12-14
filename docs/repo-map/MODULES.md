@@ -7,7 +7,7 @@ superseded_by: N/A
 
 # Modules
 
-- [Ingest planning](../../studio/graphs/ingest_graph.py) validates unit hashes, excludes completed drafts and checks wiki coverage before fan-out. [Wiki preflight](../../studio/core/retrieval_refresh.py) decides separately whether to refresh primary and supplemental vectors. [Lock coordination](../../studio/core/retrieval_lock.py) probes the ingest writer and bounds retrieval lock waits across all preflight writes. [Vector search](../../studio/core/vector_search.py) prepares distinct queries in one read snapshot. [Retrieval](../../studio/core/retrieval.py) uses the cached candidates for the semantic lane while ranking lexical matches with the original heading and filename.
+- [Ingest planning](../../studio/graphs/ingest_graph.py) validates unit hashes, excludes completed drafts and checks wiki coverage before fan-out. [Wiki preflight](../../studio/core/retrieval_refresh.py) plans primary, supplemental and passage repairs independently. [Lock coordination](../../studio/core/retrieval_lock.py) bounds retrieval lock waits and rechecks the document writer at publication. [Vector search](../../studio/core/vector_search.py) prepares distinct queries in one read snapshot. Drafts recheck the hashes of cached candidates before [retrieval](../../studio/core/retrieval.py) combines them with lexical results.
 
 - [Document stamps](../../runtime/wiki_dashboard_index.py) retain the five metadata fields and append a Windows-only SHA-256 digest. [Studio v2](../../studio/core/retrieval.py) checks the same format. [Raw indexing](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py) compares source checksums on Windows and verifies the final manifest before commit.
 

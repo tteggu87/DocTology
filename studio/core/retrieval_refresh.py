@@ -10,7 +10,7 @@ from typing import Any, Callable
 from studio.core import extra_index, search_profiles
 from studio.core.model_preferences import disabled
 from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
-from studio.core.retrieval_lock import preflight_write_lock
+from studio.core.retrieval_lock import WriterBusy, preflight_publish_lock, preflight_write_lock
 from studio.core.passage_index import INDEX, _invalid_cache, build_passages, passage_status
 from studio.core.extra_index import refresh_extra, overflow_enabled
 
@@ -82,6 +82,7 @@ class _IngestResources(ExitStack):
     prepared: tuple[Any, Any, Any] | None = None
     primary_needed = False
     extra_needed = False
+    passages_needed: bool = False
 
 
 def _schema_ready(root):
@@ -118,7 +119,8 @@ def inspect_ingest_wiki_retrieval(
         with _IngestResources() as owned:
             return inspect_ingest_wiki_retrieval(workspace_root, resources=owned, passages=passages)
 
-    resources.primary_needed = resources.extra_needed = False
+    resources.prepared = None
+    resources.primary_needed = resources.extra_needed = resources.passages_needed = False
     inventory = {}
     indexed = set()
     checks = dict(onnxConfigured=False, modelPresent=False, packagesReady=False, sqliteSchemaPresent=False)
@@ -142,9 +144,9 @@ def inspect_ingest_wiki_retrieval(
         if inventory and not eligible:
             status, reason = "empty", "no_eligible_wiki"
         if reason == "wiki_inspection_failed":
-            resources.primary_needed = resources.extra_needed = False
+            resources.primary_needed = resources.extra_needed = resources.passages_needed = False
         return dict(status=status, reason=reason, onnxReady=bool(indexed),
-                    refreshNeeded=resources.primary_needed or resources.extra_needed,
+                    refreshNeeded=resources.primary_needed or resources.extra_needed or resources.passages_needed,
                     wikiEligible=eligible, wikiIndexed=len(indexed), **checks)
 
     try:
@@ -172,6 +174,7 @@ def inspect_ingest_wiki_retrieval(
             identity = provider.model_identity, provider.tokenizer_identity, provider.preprocessing_identity
         except Exception:
             return summary("unavailable", "onnx_provider_unavailable")
+        resources.prepared = mod, config, provider
         resources.primary_needed = True
         if not engine._is_safe_regular_file(path, max_bytes=None):
             return summary("missing", "wiki_index_missing")
@@ -191,30 +194,35 @@ def inspect_ingest_wiki_retrieval(
                 if health["semantic_vectors"] and not rows:
                     return summary("stale", "onnx_vector_identity_mismatch")
                 resources.primary_needed = False
-                stale = passage_status(conn, provider)["state"] == "stale"
+                # A stale passage file itself indicates opt-in unless explicitly disabled.
+                resources.passages_needed = (passages is not False and bool(rows)
+                                             and passage_status(conn, provider)["state"] == "stale")
         except (mod.IndexStateError, sqlite3.DatabaseError) as exc:
             cause = exc.__cause__ or exc
             if isinstance(cause, (OSError, sqlite3.Error)) and not _invalid_cache(cause):
                 return summary("unavailable", "wiki_inspection_failed")
             return summary("unavailable", "wiki_index_invalid")
-        extra, extra_stale = extra_index.indexed_extra_wiki(
-            engine, inventory, provider, overflow=passages, dimensions=rows[0][1] if rows else None)
+        indexed = {row[0] for row in rows} & inventory.keys()
+        try:
+            extra, extra_stale = extra_index.indexed_extra_wiki(
+                engine, inventory, provider, overflow=passages, dimensions=rows[0][1] if rows else None)
+        except extra_index.ExtraReindexRequired:
+            return summary("partial" if indexed else "unavailable", "extra_full_reindex_required")
         resources.extra_needed = extra_stale
-        indexed = ({row[0] for row in rows} | extra) & inventory.keys()
-        resources.prepared = mod, config, provider
-        if stale or extra_stale:
+        indexed.update(extra)
+        if resources.passages_needed or extra_stale:
             return summary("partial" if indexed else "stale", "wiki_extension_stale")
         return summary("ready", "index_current")
     except Exception:
         return summary("unavailable", "wiki_inspection_failed")
 
 
-def _wiki_plan(root, passages):
-    with _IngestResources() as resources:
-        check = inspect_ingest_wiki_retrieval(root, resources=resources, passages=passages)
-        if not check["wikiEligible"] or not check["refreshNeeded"]:
-            return False, False, "already_current" if check["status"] == "ready" else check["reason"]
-        return resources.primary_needed, resources.extra_needed, None
+def _wiki_plan(root, passages, resources):
+    """Populate the repair flags and return a reason to skip, if any."""
+    check = inspect_ingest_wiki_retrieval(root, resources=resources, passages=passages)
+    if not check["wikiEligible"] or not check["refreshNeeded"]:
+        return "already_current" if check["status"] == "ready" else check["reason"]
+    return None
 
 
 def refresh_wiki_only_retrieval_index(
@@ -241,20 +249,24 @@ def refresh_wiki_only_retrieval_index(
         if (root / "state/retrieval.lock").exists():
             _, _, reason = _preflight_config(root, {})
         else:
-            _, _, reason = _wiki_plan(root, passages)
+            with _IngestResources() as probe:
+                reason = _wiki_plan(root, passages, probe)
         if reason:
             return finish("skipped", reason)
-        with preflight_write_lock(root, lock_timeout_s, stopped) as busy:
+        with preflight_write_lock(root, lock_timeout_s, stopped) as busy, _IngestResources() as plan:
             if busy:
                 return finish("cancelled" if busy == "cancelled" else "skipped", busy)
             if stopped():
                 return finish("cancelled", "cancelled")
-            primary, extra, reason = _wiki_plan(root, passages)
+            reason = _wiki_plan(root, passages, plan)
             if reason:
                 return finish("skipped", reason)
             before = search_profiles.load_profile(root)
             try:
-                status, reason = _refresh_wiki_locked(root, primary, extra, passages, stopped, result)
+                status, reason = _refresh_wiki_locked(root, plan, passages, stopped, result)
+            except WriterBusy:
+                status = "partial" if result["primaryRefreshed"] else "skipped"
+                reason = "writer_lock_contended"
             finally:
                 after = search_profiles.load_profile(root)
                 if before.get("source") == "validated" and before["id"] != after["id"]:
@@ -264,51 +276,79 @@ def refresh_wiki_only_retrieval_index(
         return finish("error", "refresh_failed")
 
 
-def _refresh_wiki_locked(root, primary, extra, passages, stopped, result):
-    if stopped():
-        return "cancelled", "cancelled"
-    overflow = overflow_enabled(root, strict=True) if passages is None else passages
-    warning = None
-    if primary:
-        mod = WikiBootstrapBinding._load_module(root)
-        # The vault indexer follows file links. Never let a wiki alias pull in raw data.
+def _refresh_primary(root, plan, overflow, stopped, result):
+    mod, _, provider = plan.prepared
+    try:
+        # Identities alone do not parse the tokenizer or create the CPU session.
+        provider._load()
+    except Exception:
+        return "error", "onnx_load_failed"
+
+    # The bootstrap wrapper publishes lexical SQLite before embedding. Split its
+    # two steps so the document writer is excluded only through lexical publication.
+    with preflight_publish_lock(root):
         engine = UnifiedRetrieval(root)
         for path in mod.indexer.wiki_page_paths(root):
             if stopped():
                 return "cancelled", "cancelled"
-            if not engine._is_safe_regular_file(path, max_bytes=None):
+            if not engine._is_safe_regular_file(path, max_bytes=None, wiki_only=True):
                 return "skipped", "unsafe_wiki_path"
-        args = argparse.Namespace(chunk_threshold=mod.indexer.DEFAULT_CHUNK_THRESHOLD)
-        # refresh_retrieval is a blocking lock wrapper around this implementation.
-        # We already own the very same retrieval.lock through the bounded lease.
-        info = mod._refresh_retrieval(root, args, None)
-        result["primaryRefreshed"] = bool(info["retrieval_ready"])
         if stopped():
             return "cancelled", "cancelled"
-        if not info["retrieval_ready"]:
+        mod.indexer.rebuild_locked(root, mod.indexer.DEFAULT_CHUNK_THRESHOLD)
+        result["primaryRefreshed"] = True
+
+    with closing(mod.open_writable_index(root)) as conn:
+        mod.metadata(conn)
+        try:
+            mod.persist_embeddings(conn, provider, provider.model_identity, provider.tokenizer_identity,
+                                   provider.preprocessing_identity)
+        except mod.SemanticLaneUnavailable:
+            return "partial", "wiki_vectors_unavailable"
+        health = mod.lightweight_health(root, conn)
+        if health["state"] != "ready":
             return "error", "index_not_current"
-        if info["semantic_status"] != "ready":
-            with closing(mod.open_index(root)) as conn:
-                if mod.count_semantic_chunks(conn):
-                    return "partial", "wiki_vectors_unavailable"
-        elif overflow:
-            try:
-                build_passages(root)
-            except Exception:
-                warning = "passages_failed"
-        if stopped():
-            return "cancelled", "cancelled"
+        if health["semantic_lane"] != "ready" and mod.count_semantic_chunks(conn):
+            return "partial", "wiki_vectors_unavailable"
+        plan.passages_needed = overflow and health["semantic_lane"] == "ready"
+    return None
+
+
+def _refresh_wiki_locked(root, plan, passages, stopped, result):
+    if stopped():
+        return "cancelled", "cancelled"
+    overflow = overflow_enabled(root, strict=True) if passages is None else passages
+    warning = None
+    if plan.primary_needed:
+        failure = _refresh_primary(root, plan, overflow, stopped, result)
+        plan.close()
+        if failure:
+            return failure
+    if stopped():
+        return "cancelled", "cancelled"
+    if plan.passages_needed:
+        try:
+            build_passages(root)
+        except WriterBusy:
+            raise
+        except Exception:
+            warning = "passages_failed"
+    if stopped():
+        return "cancelled", "cancelled"
+    if result["primaryRefreshed"]:
         # A stale primary obscures the secondary manifest during initial inspection.
         # Compare again with the new dimensions, including deleted supplemental pages.
-        still_stale, extra, reason = _wiki_plan(root, overflow)
-        if still_stale or reason not in (None, "already_current", "wiki_extension_stale"):
+        reason = _wiki_plan(root, overflow, plan)
+        if plan.primary_needed or reason not in (None, "already_current", "wiki_extension_stale"):
             return "partial", reason or "index_not_current"
     if stopped():
         return "cancelled", "cancelled"
-    if extra:
+    if plan.extra_needed:
         try:
             info = refresh_extra(root, overflow=overflow, wiki_only=True)
             result["extraRefreshed"] = info["status"] == "ready"
+        except WriterBusy:
+            raise
         except Exception:
             return ("partial" if result["primaryRefreshed"] else "error"), "extra_failed"
         if info["status"] not in {"ready", "empty"}:

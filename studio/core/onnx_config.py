@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from studio.core.model_preferences import FILENAME, preferences, profile_name, write_json
-from studio.core.retrieval import WikiBootstrapBinding
+from studio.core.retrieval import WikiBootstrapBinding, _linked
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 
 
@@ -132,10 +132,6 @@ def scan_onnx_folder(folder_path: str | Path, *, max_depth: int = 3, max_models:
             break
     models.sort(key=lambda m: (m["folderPath"], m["modelPath"]))
     return {"folderPath": str(root), "models": models, "truncated": truncated}
-
-
-def _linked(path: Path) -> bool:
-    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
 def _config_path(workspace_root: Path) -> Path:

@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Phase 2.5 ingest preflight](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md) rejects wiki junctions, checks ONNX loadability and writer ownership before publication, repairs stale passages independently and preserves corrupt retained snapshots for full reindexing. Drafts discard changed candidates and avoid retries after a failed or empty batch.
+
 - 2026-12-14 — [Phase 2 ingest preflight](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md) now repairs wiki vectors before pending drafts, preserves compatible raw rows and reports contention, cancellation and search profile fallback. [Studio usage](../../studio/README.md) covers the read-only option.
 
 - 2026-12-14 — [Studio v2 ingest](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md) separated lexical and semantic queries, batched pending drafts in one ONNX session and added a read-only wiki coverage check with warnings before drafting.

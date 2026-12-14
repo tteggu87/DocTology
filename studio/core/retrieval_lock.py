@@ -15,6 +15,10 @@ from studio.core.gates import WriterLock
 _lease = threading.local()
 
 
+class WriterBusy(Exception):
+    """A document writer entered after the initial preflight probe."""
+
+
 def studio_write_lock(mod, root: Path):
     """Only the preflight owner can reuse the current thread's retrieval lock."""
     if getattr(_lease, "root", None) == root:
@@ -55,6 +59,21 @@ def _try_lock(path: Path, *, create: bool):
             yield True
     finally:
         os.close(fd)
+
+
+@contextmanager
+def preflight_publish_lock(root: Path):
+    """Never wait for a writer while holding retrieval.lock (opposite lock order)."""
+    if getattr(_lease, "root", None) != root:
+        # Ordinary refreshes can already be running inside WriterLock.
+        yield
+        return
+    writer = WriterLock(root)
+    writer.lock_dir.mkdir(exist_ok=True)
+    with _try_lock(writer.lock_path, create=True) as available:
+        if not available:
+            raise WriterBusy
+        yield
 
 
 @contextmanager

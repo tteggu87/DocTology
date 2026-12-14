@@ -492,13 +492,23 @@ class WikiIngestGraph:
         try:
             lexical_query = f"{unit.heading_path} {Path(unit.source_path).stem}".strip()
             semantic_query = _build_candidate_semantic_query(unit, unit_text, context)
-            cached = self._run_semantic_cache.get(run_id, {})
-            if cached is None or semantic_query in cached:
+            cached = self._run_semantic_cache.get(run_id)
+            if not cached or semantic_query in cached:
                 def lookup(query: str, limit: int) -> list[dict]:
-                    return [] if cached is None else cached[query][:limit]
+                    if not cached:
+                        return []
+                    current = []
+                    for row in cached[query][:limit]:
+                        try:
+                            if engine._document_digest(self.workspace_root / row["path"]) == row["wiki_sha256"]:
+                                current.append(row)
+                        except (OSError, ValueError):
+                            continue
+                    return current
 
                 engine = UnifiedRetrieval(self.workspace_root, mode="wiki", semantic_search_fn=lookup)
             else:
+                # A collision can force a previously reused unit to draft for the first time.
                 engine = UnifiedRetrieval(self.workspace_root, mode="wiki")
             search_res = engine.search(lexical_query, semantic_query=semantic_query, limit=5, scope="wiki")
             warnings = getattr(search_res, "warnings", None)
@@ -996,6 +1006,8 @@ class WikiIngestGraph:
                        wikiEligible=0, wikiIndexed=0, pendingUnits=len(pending), prefetchedQueries=0)
         if not pending:
             return summary
+        # Enable live misses only after a successful batch covering all pending queries.
+        self._run_semantic_cache[run_id] = None
         if cancelled():
             return {**summary, "reason": "cancelled"}
         with _IngestResources() as resources:
@@ -1015,12 +1027,8 @@ class WikiIngestGraph:
                 if refresh["status"] in {"refreshed", "partial"} or refresh["reason"] == "already_current":
                     summary.update(inspect_ingest_wiki_retrieval(self.workspace_root, resources=resources))
                 else:
-                    # Contention or failure must not trigger one live ONNX retry per draft.
-                    self._run_semantic_cache[run_id] = None
                     return summary
             if not summary["onnxReady"]:
-                if summary["status"] in _DEGRADED_SEARCH:
-                    self._run_semantic_cache[run_id] = None
                 return summary
             queries = []
             for item in pending:
@@ -1041,12 +1049,35 @@ class WikiIngestGraph:
             return {**summary, "status": "skipped", "reason": "cancelled"}
         if warning:
             summary.update(status="unavailable", reason="prefetch_failed", onnxReady=False)
-        if results:
-            self._run_semantic_cache[run_id] = results
-            summary["prefetchedQueries"] = len(results)
-            if any(rows and (rows[0].get("passage_unavailable") or rows[0].get("extra_unavailable"))
-                   for rows in results.values()):
-                summary.update(status="partial", reason="wiki_extension_unavailable")
+            return summary
+        if not results:
+            return summary
+        summary["prefetchedQueries"] = len(results)
+        if summary["reason"] != "extra_full_reindex_required" and any(
+            rows and (rows[0].get("passage_unavailable") or rows[0].get("extra_unavailable"))
+            for rows in results.values()
+        ):
+            summary.update(status="partial", reason="wiki_extension_unavailable")
+
+        # Bind scores to one safe, live title and content hash per distinct wiki page.
+        engine = UnifiedRetrieval(self.workspace_root, mode="wiki")
+        inventory = engine.inventory()
+        versions = {}
+        for path in {row.get("path") for rows in results.values() for row in rows}:
+            if cancelled():
+                return {**summary, "status": "skipped", "reason": "cancelled"}
+            if path not in inventory or not path.startswith("wiki/"):
+                continue
+            try:
+                doc = engine.read_document(path, limit=1, inventory=inventory)
+                versions[path] = dict(title=doc.title, wiki_sha256=doc.sha256)
+            except (OSError, ValueError):
+                continue
+        self._run_semantic_cache[run_id] = {
+            query: [{**row, **versions[row["path"]]} for row in results.get(query, [])
+                    if row.get("path") in versions]
+            for query in dict.fromkeys(queries)
+        }
         return summary
 
     def _plan_failed(self, lg: _IngestLGState, start: float) -> dict:
@@ -1123,7 +1154,11 @@ class WikiIngestGraph:
             warning = f"preflight_wiki_refresh_{refresh['status']}: {refresh['reason'] or 'refresh_failed'}"
             if warning not in warnings:
                 warnings.append(warning)
-        if preflight["status"] in _DEGRADED_SEARCH and _SEMANTIC_WARNING not in warnings:
+        if preflight["reason"] == "extra_full_reindex_required":
+            warning = "ONNX 의미 검색 폴백: 원문·추가 위키 전체 재임베딩이 필요합니다. (extra_full_reindex_required)"
+            if warning not in warnings:
+                warnings.append(warning)
+        elif preflight["status"] in _DEGRADED_SEARCH and _SEMANTIC_WARNING not in warnings:
             warnings.append(_SEMANTIC_WARNING)
         self._checkpoint_store(self._to_ingest_state({**lg, **update}))
         counts = dict.fromkeys(lg.get("source_paths") or [], 0)

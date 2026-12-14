@@ -11,7 +11,7 @@ import tempfile
 
 from studio.core.model_preferences import disabled
 from studio.core.extractors import extraction_issues
-from studio.core.retrieval_lock import studio_write_lock
+from studio.core.retrieval_lock import preflight_publish_lock, studio_write_lock
 from studio.core.passage_index import (
     INDEX as LONG_INDEX, _checked_rows, _hash, _identity, _invalid_cache, _path, _reader, _write_windows,
 )
@@ -19,6 +19,10 @@ from studio.core.passage_index import (
 INDEX = "studio_extra_vectors.sqlite"
 _WINDOWS = os.name == "nt"
 _ERRORS = (ValueError, TypeError, KeyError, OSError, OverflowError, sqlite3.Error)
+
+
+class ExtraReindexRequired(ValueError):
+    """A wiki-only refresh cannot safely carry forward the raw cohort."""
 
 
 def _eligible(relative):
@@ -31,7 +35,7 @@ def _canonical(relative, mod):
 
 
 def _read(engine, relative, file):
-    if not engine._is_safe_regular_file(file):
+    if not engine._is_safe_regular_file(file, wiki_only=relative.startswith("wiki/")):
         raise ValueError("Source no longer safe")
     data = file.read_bytes()
     if not data.strip() or b"\0" in data:
@@ -79,8 +83,10 @@ def _raw_snapshot(file, identity, dimensions, overflow):
             if (meta["identity"] != identity or int(meta["dimensions"]) != dimensions
                     or meta["overflow"] != str(int(overflow)) or meta["cohort"] != "extra"):
                 return None
-            docs, _ = _verified_sources(db, meta)
+            docs, _ = _verified_extra(db, meta)
             return {p: source for p, source in docs.items() if p.startswith("raw/")}
+    except ExtraReindexRequired:
+        raise
     except FileNotFoundError:
         return None
     except _ERRORS as exc:
@@ -143,19 +149,19 @@ def refresh_extra(root: Path, *, overflow: bool | None = None, wiki_only: bool =
                     out.execute("CREATE TABLE sources(path TEXT PRIMARY KEY,hash TEXT,stamp TEXT)")
                     out.executemany("INSERT INTO sources VALUES (?,?,?)",
                                     ((p, sha, stamp) for p, (sha, stamp) in snapshot.items()))
-                    # The ordered vector scan accepts the retained cohort in full or drops it.
-                    if info["documents"] > len(snapshot):
+                    if raw:
                         out.executemany("INSERT INTO sources VALUES (?,?,?)",
                                         ((p, sha, stamp) for p, (sha, stamp) in raw.items()))
                     out.execute("INSERT INTO metadata VALUES ('manifest',?)", (_manifest(out)[0],))
-                current = {p: (_hash(s.encode()), _stamp(root / p))
-                           for p, s in _inputs(engine, mod, engine.inventory(), wiki_only=wiki_only)}
-                if current != snapshot:
-                    raise ValueError("Studio sources changed during indexing")
                 provider.verify_artifacts(before_use=True)
-                if file.is_symlink() or file.parent.is_symlink():
-                    raise ValueError("Unsafe secondary destination")
-                os.replace(tmp, file)
+                with preflight_publish_lock(root):
+                    current = {p: (_hash(s.encode()), _stamp(root / p))
+                               for p, s in _inputs(engine, mod, engine.inventory(), wiki_only=wiki_only)}
+                    if current != snapshot:
+                        raise ValueError("Studio sources changed during indexing")
+                    if file.is_symlink() or file.parent.is_symlink():
+                        raise ValueError("Unsafe secondary destination")
+                    os.replace(tmp, file)
             finally:
                 Path(tmp).unlink(missing_ok=True)
     return dict(info, status="ready", overflow=overflow)
@@ -196,23 +202,37 @@ def _verified_sources(db, meta):
     return docs, counts
 
 
+def _verified_extra(db, meta, *, vectors=False):
+    """Search consumes one ordered digest. A bad row invalidates the entire scan."""
+    try:
+        sources = _verified_sources(db, meta)
+        if vectors:
+            for _ in _checked_rows(db, meta):
+                pass
+        return sources
+    except _ERRORS as exc:
+        if _invalid_cache(exc) and db.execute("SELECT 1 FROM sources WHERE path GLOB 'raw/*' LIMIT 1").fetchone():
+            raise ExtraReindexRequired("Full reindex required to rebuild raw vectors") from exc
+        raise
+
+
 def indexed_extra_wiki(engine, inventory, provider, *, overflow=None, dimensions=None):
-    """Report current wiki paths and stale wiki records without probing raw files or vectors."""
+    """Verify the same vectors as search without opening raw source files."""
     path = engine.workspace_root / "state" / INDEX
     if not path.exists() and not path.is_symlink():
         return set(), False
     try:
         with _reader(path) as db:
-            if not db.execute("SELECT 1 FROM sources WHERE path GLOB 'wiki/*' LIMIT 1").fetchone():
-                return set(), False
             meta = _open_meta(db, provider)
             if ((overflow is not None and meta["overflow"] != str(int(overflow)))
                     or (dimensions is not None and int(meta["dimensions"]) != dimensions)):
                 return set(), True
-            docs, _ = _verified_sources(db, meta)
+            docs, _ = _verified_extra(db, meta, vectors=True)
             wiki = {p for p in docs if p.startswith("wiki/")}
         current = {p for p in wiki if _current(engine, inventory, p, docs[p])}
         return current, current != wiki
+    except ExtraReindexRequired:
+        raise
     except _ERRORS:
         return set(), True
 
