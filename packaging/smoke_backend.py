@@ -4,15 +4,17 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+from threading import Thread
 from urllib.request import Request, urlopen
 
-from build_backend import EXE, NAME, ROOT, verify
+from build_backend import EXE, NAME, ROOT, verify, verify_archive
 
 
 def tiny_model(folder: Path) -> dict:
@@ -36,8 +38,42 @@ def tiny_model(folder: Path) -> dict:
     return {"modelPath": str(folder / "external.onnx"), "tokenizerPath": str(folder / "tokenizer.json")}
 
 
+class LocalModel(BaseHTTPRequestHandler):
+    """Loopback response for a real retrieval and citation turn without a company API."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path != "/v1/chat/completions" or b"wiki/concepts/one.md" not in body:
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"delta":{"content":"[alpha](wiki/concepts/one.md)"}}]}\n\n'
+                         b'data: [DONE]\n\n')
+
+
+def check_search(request) -> None:
+    with HTTPServer(("127.0.0.1", 0), LocalModel) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            request("llm/config", {"baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                                   "defaultModel": "local", "persist": False, "clearApiKey": True})
+            events = request("chat/stream", {"query": "local alpha"})
+            done = events[-1]
+            assert done.get("status") == "completed", done
+            usage = done["retrievalUsage"]
+            assert usage.get("onnxUsed") and usage.get("evidenceCheck"), usage
+            assert any(item["path"] == "wiki/concepts/one.md" for item in done["verifiedCitations"]), done
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def smoke(bundle: Path) -> None:
     verify(bundle)
+    verify_archive(bundle / (NAME + EXE))
     with tempfile.TemporaryDirectory(prefix="studio test ") as tmp, ThreadPoolExecutor(1) as reader:
         work = Path(tmp).resolve()
         root = work / "한글 위키"
@@ -67,6 +103,8 @@ def smoke(bundle: Path) -> None:
                 req = Request(base + "/api/v2/" + path, data=data,
                               headers={"Content-Type": "application/json", "X-Studio-Token": token})
                 with urlopen(req, timeout=60) as response:
+                    if path == "chat/stream":
+                        return [json.loads(line[6:]) for line in response if line.startswith(b"data: ")]
                     return json.load(response)
 
             with urlopen(base + "/lint_actions.js", timeout=15) as response:
@@ -93,6 +131,7 @@ def smoke(bundle: Path) -> None:
             assert request("retrieval/status")["onnx"]["available"]
             repeat = request("onnx/reindex", {"passages": True})
             assert repeat["status"] == "ready" and not repeat["schemaCreated"], repeat
+            check_search(request)
         finally:
             process.stdin.close()
             try:
@@ -106,10 +145,11 @@ def smoke(bundle: Path) -> None:
         if process.returncode != 0:
             raise RuntimeError(f"Backend stopped with code {process.returncode}")
     verify(bundle)
+    verify_archive(bundle / (NAME + EXE))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "desktop/backend")
     smoke(parser.parse_args().output.resolve(strict=True))
-    print("Frozen app, local parser, external ONNX, SQLite and EOF shutdown passed.")
+    print("Native core, frozen app, local parser, ONNX search, citations and EOF shutdown passed.")

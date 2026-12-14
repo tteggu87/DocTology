@@ -1,5 +1,7 @@
 -r ../requirements-studio.txt
 pyinstaller==6.22.3
+Cython==3.3.2
+setuptools==84.2.1
 numpy
 onnx
 onnxruntime

@@ -23,6 +23,8 @@ class StudioPackagingTests(unittest.TestCase):
         self.make(self.bundle / (pack.NAME + pack.EXE))
         self.make(self.runtime / "node" / ("node" + pack.EXE))
         self.make(self.runtime / "node/LICENSE")
+        for module in pack.NATIVE_MODULES:
+            self.make(self.runtime / pack.native_path(module))
         self.make(self.runtime / "studio/node_modules/kordoc/dist/index.js")
         self.make(self.runtime / "certifi/cacert.pem")
 
@@ -53,6 +55,40 @@ class StudioPackagingTests(unittest.TestCase):
         names = ["dist", "templates", "LICENSE"]
         self.assertEqual(pack.parser_exclusions("node_modules/kordoc", names), {"templates"})
         self.assertFalse(pack.parser_exclusions("node_modules/other", names))
+
+    def test_core_has_no_python_fallback_or_development_files(self):
+        self.assertIn("studio.core.retrieval", pack.NATIVE_MODULES)
+        self.assertIn("studio.core.sleek_ranking", pack.NATIVE_MODULES)
+        for artifact in ("retrieval.py", "__pycache__/retrieval.cpython-312.pyc", "precision.c",
+                         "query_terms.pdb", "evidence_check.pyx"):
+            with self.subTest(artifact=artifact):
+                path = self.make(self.runtime / "studio/core" / artifact)
+                with self.assertRaisesRegex(ValueError, "Unexpected release file"):
+                    pack.verify(self.bundle)
+                path.unlink()
+        (self.runtime / pack.native_path("studio.core.retrieval")).unlink()
+        with self.assertRaisesRegex(ValueError, "Missing release file"):
+            pack.verify(self.bundle)
+
+    def test_protected_modules_must_be_excluded_from_embedded_archives(self):
+        pack.check_archive_entries(["studio.core.llm", "studio.api.server"])
+        with self.assertRaisesRegex(ValueError, "Cannot verify"):
+            pack.check_archive_entries([])
+        for name in (*pack.NATIVE_MODULES, "studio/core/retrieval.pyc", r"studio\core\precision.py"):
+            with self.subTest(module=name), self.assertRaisesRegex(ValueError, "Protected module"):
+                pack.check_archive_entries(["studio.core.llm", name])
+
+    def test_every_extension_is_required_and_has_a_matching_exclusion(self):
+        with self.assertRaisesRegex(ValueError, "Missing native extension"):
+            pack.native_options(self.bundle)
+        for module in pack.NATIVE_MODULES:
+            self.make(self.bundle / "native" / pack.native_path(module))
+        options = pack.native_options(self.bundle)
+        for module in pack.NATIVE_MODULES:
+            pos = options.index(module)
+            self.assertEqual(options[pos - 1], "--exclude-module")
+            self.assertEqual(options[pos + 1], "--add-binary")
+            self.assertIn(pack.native_path(module).name + ":studio/core", options[pos + 2])
 
     def test_output_guard_rejects_any_existing_file(self):
         with self.assertRaisesRegex(ValueError, "empty output"):

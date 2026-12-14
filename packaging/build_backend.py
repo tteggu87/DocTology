@@ -6,12 +6,20 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "doctology-studio"
 EXE = ".exe" if sys.platform == "win32" else ""
+# These are the only Studio modules distributed as native extensions. The
+# canonical Python sources stay in the repository for development and tests.
+NATIVE_MODULES = (
+    "studio.core.query_terms", "studio.core.technical_terms", "studio.core.precision",
+    "studio.core.source_context", "studio.core.search_profiles", "studio.core.sleek_ranking",
+    "studio.core.vector_search", "studio.core.evidence_check", "studio.core.retrieval",
+)
 SKILLS = {
     "llm-wiki-bootstrap": ("bootstrap_llm_wiki", "raw_retrieval", "reindex_sqlite_operational",
                            "vault_config_lock", "wiki_retrieval"),
@@ -37,8 +45,44 @@ def resources():
             yield skill / "scripts" / (script + ".py")
 
 
+def native_path(module: str) -> Path:
+    return Path(*module.split(".")).with_suffix(sysconfig.get_config_var("EXT_SUFFIX"))
+
+
+def native_options(staging: Path) -> list[str]:
+    options = []
+    for module in NATIVE_MODULES:
+        path = native_path(module)
+        binary = staging / "native" / path
+        if not binary.is_file() or binary.is_symlink() or not binary.stat().st_size:
+            raise ValueError(f"Missing native extension: {module}")
+        # PyInstaller must not discover a second Python implementation via ROOT.
+        options.extend(["--exclude-module", module, "--add-binary", f"{binary}:{path.parent.as_posix()}"])
+    # Static analysis cannot follow imports inside compiled extensions.
+    for dependency in ("studio.core.passage_index", "studio.core.passage_windows", "studio.core.extra_index",
+                       "studio.core.model_preferences", "functools", "unicodedata"):
+        options.extend(["--hidden-import", dependency])
+    return options
+
+
+def verify_archive(executable: Path) -> None:
+    # Inspect both the executable's CArchive and its compressed Python archive.
+    from PyInstaller.archive.readers import pkg_archive_contents
+    check_archive_entries(pkg_archive_contents(str(executable), recursive=True))
+
+
+def check_archive_entries(entries: list[str]) -> None:
+    if "studio.core.llm" not in entries:
+        raise ValueError("Cannot verify the Studio Python archive")
+    for entry in entries:
+        name = entry.replace("\\", ".").replace("/", ".")
+        if name in NATIVE_MODULES or name.removesuffix(".pyc").removesuffix(".py") in NATIVE_MODULES:
+            raise ValueError(f"Protected module in Python archive: {entry}")
+
+
 def verify(folder: Path) -> None:
     """The release artifact never includes a workspace, key or embedding model."""
+    native_files = {Path("_internal") / native_path(name) for name in NATIVE_MODULES}
     for file in folder.rglob("*"):
         relative = file.relative_to(folder)
         # PyInstaller creates internal shared library links on macOS/Linux.
@@ -46,7 +90,9 @@ def verify(folder: Path) -> None:
                                   or not file.resolve(strict=True).is_relative_to(folder.resolve())):
             raise ValueError(f"Unexpected release link: {relative}")
         if file.is_file() and relative.as_posix() != "_internal/certifi/cacert.pem" and (
-            file.suffix.lower() in EXCLUDED or file.name.lower() in PRIVATE_NAMES
+            (relative.is_relative_to("_internal/studio/core") and relative not in native_files
+             and relative.name != "kordoc_bridge.mjs")
+            or file.suffix.lower() in EXCLUDED or file.name.lower() in PRIVATE_NAMES
             or file.name.lower().endswith(".onnx.data") or file.name.lower().startswith(".env.")
             or set(p.lower() for p in relative.parts[:-1]) & {"state", "raw", "wiki", ".git", ".venv"}
         ):
@@ -54,6 +100,7 @@ def verify(folder: Path) -> None:
     runtime = folder / "_internal"
     required = [folder / (NAME + EXE), runtime / "node" / ("node" + EXE), runtime / "node/LICENSE",
                 runtime / "studio/node_modules/kordoc/dist/index.js",
+                *(folder / path for path in native_files),
                 *(runtime / path for path in resources())]
     for item in required:
         if not item.is_file() or not item.stat().st_size:
@@ -98,11 +145,13 @@ def build(output: Path, node: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="doctology-build-", dir=output.parent) as tmp:
         staging = Path(tmp).resolve()
+        subprocess.run([sys.executable, str(ROOT / "packaging/compile_core.py")], cwd=staging, check=True)
         stage_parser(staging, node)
         command = [sys.executable, "-m", "PyInstaller", "--name", NAME, "--onedir", "--console", "--noupx",
                    "--distpath", str(staging / "dist"), "--workpath", str(staging / "work"),
                    "--specpath", str(staging), "--paths", str(ROOT),
                    "--additional-hooks-dir", str(ROOT / "packaging/hooks"), "--collect-submodules", "langgraph"]
+        command.extend(native_options(staging))
         for package in ("numpy", "onnx", "onnxruntime", "tokenizers", "yaml", "sqlite3", "pypdf", "PIL.Image",
                         "onnx.onnx_cpp2py_export", "ml_dtypes._ml_dtypes_ext", "google._upb._message"):
             command.extend(["--hidden-import", package])
@@ -121,6 +170,7 @@ def build(output: Path, node: Path) -> None:
         shutil.copytree(staging / "node_modules", runtime / "studio/node_modules",
                         ignore=parser_exclusions)
         verify(bundle)
+        verify_archive(bundle / (NAME + EXE))
         if output.exists():
             output.rmdir()
         bundle.rename(output)
