@@ -1,13 +1,15 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-13
+last_updated: 2026-12-14
 superseded_by: N/A
 ---
 
 # Current state
 
 ## Studio v2 experiment
+
+[Studio v2](../studio/README.md) uses gateway metadata and model-specific reasoning controls for chat and drafting. Health findings can select unchanged, eligible sources on the wiki file tab. Drafting can stop before review and resume from validated unit drafts. Re-embedding with a configured local model prepares missing SQLite schema files and distinguishes an empty wiki from an inference failure.
 
 [Windows desktop](../desktop/README.md) runs Studio through a Tauri 2 host and a local Python sidecar. The [build](../packaging/README.md) bundles CPU ONNX Runtime and document parsing dependencies. Model weights, tokenizers, credentials and workspaces stay outside the installer. The existing Python launcher remains available. Each wiki can keep named external ONNX presets, switch to lexical and link search, or [compare two models](../scripts/compare_studio_models.py) before switching. Windows packages are unsigned development artifacts.
 

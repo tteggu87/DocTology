@@ -1,11 +1,14 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-13
+last_updated: 2026-12-14
 superseded_by: N/A
 ---
 
 # Modules
+
+- [Reasoning controls](../../studio/core/reasoning.py) normalize advertised levels and translate Studio choices for [model requests](../../studio/core/llm.py). [ONNX settings](../../studio/core/onnx_config.py) validate the active artifacts and initialize missing search schemas.
+- [Lint actions](../../studio/web/lint_actions.js) match [health reports](../../studio/graphs/lint_graph.py) with live source digests. The [ingest graph](../../studio/graphs/ingest_graph.py) coordinates stop requests, durable drafts and the final handoff to review or publication.
 
 - [Model preferences](../../studio/core/model_preferences.py) keep named ONNX profiles and the Studio disable switch per wiki. [Model settings](../../studio/core/onnx_config.py) validate external artifacts and write the compatible active config. The [Tauri child manager](../../desktop/src/sidecar.rs) owns backend startup, origin checks and shutdown.
 

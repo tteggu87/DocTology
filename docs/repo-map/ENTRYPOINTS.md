@@ -1,11 +1,13 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-13
+last_updated: 2026-12-14
 superseded_by: N/A
 ---
 
 # Entrypoints
+
+- [Studio v2 API](../../studio/api/server.py) provides local model controls at `POST /api/v2/llm/reasoning`, stops pre-publication work at `POST /api/v2/ingest/cancel` and resumes a stopped run at `POST /api/v2/ingest/resume/stream` without a review decision. [Wiki file and health actions](../../studio/web/app.js) require explicit user initiation. The ONNX settings use `POST /api/v2/onnx/reindex` for both first-time setup and subsequent rebuilds.
 
 - [Desktop host](../../desktop/src/main.rs) selects a workspace and starts [Studio](../../studio/__main__.py) with `--desktop` on an ephemeral loopback port. The [Windows workflow](../../.github/workflows/studio-windows.yml) builds installers from a dedicated [sidecar bundle](../../packaging/build_backend.py). [Model comparison](../../scripts/compare_studio_models.py) evaluates local configurations in two temporary snapshots.
 

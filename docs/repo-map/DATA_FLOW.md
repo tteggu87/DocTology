@@ -1,11 +1,13 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-09-07
+last_updated: 2026-12-14
 superseded_by: N/A
 ---
 
 # Data flow
+
+[Studio v2](../../studio/README.md) checks the current source path, digest, extraction status and board status before transferring a health finding to the selection. The user starts drafting separately. A stop request waits for active calls and retains completed unit drafts. Resume validates inputs and regenerates merges. A successful publication refreshes any existing health report.
 
 `source skill directories -> manage_skills install -> target skill root`
 
