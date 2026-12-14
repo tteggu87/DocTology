@@ -202,7 +202,7 @@ def retrieval_contract(sqlite_enabled: bool = True) -> str:
 - Workflow completion reports `wiki_complete` separately from derived `retrieval_ready` and semantic status; optional retrieval failure never reverses canonical Markdown completion.
 - The runtime uses no reciprocal-rank fusion (RRF), never compares BM25 with cosine, and never requires ONNX for ingest or query completion.
 - Lexical search and wikilink traversal reuse one structurally compatible SQLite connection and return `freshness: unchecked` candidates; reopen the listed Markdown paths before relying on their content as evidence.
-- `status` checks Markdown paths, sizes and mtimes. Windows also compares content fingerprints to catch edits with restored timestamps. `doctor` performs exhaustive content and vector validation. The semantic lane requires a current index.
+- `status` checks Markdown paths, sizes and mtimes. Windows also compares content fingerprints to catch same-size edits with restored timestamps. `doctor` performs exhaustive content and vector validation. The semantic lane requires a current index.
 - This wiki-only profile has no `warehouse/jsonl/`; Markdown remains its complete truth surface.
 """
 
