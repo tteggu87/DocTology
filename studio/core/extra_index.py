@@ -11,8 +11,9 @@ import tempfile
 
 from studio.core.model_preferences import disabled
 from studio.core.extractors import extraction_issues
+from studio.core.retrieval_lock import studio_write_lock
 from studio.core.passage_index import (
-    INDEX as LONG_INDEX, _checked_rows, _hash, _identity, _path, _reader, _write_windows,
+    INDEX as LONG_INDEX, _checked_rows, _hash, _identity, _invalid_cache, _path, _reader, _write_windows,
 )
 
 INDEX = "studio_extra_vectors.sqlite"
@@ -44,8 +45,10 @@ def _read(engine, relative, file):
     return text
 
 
-def _inputs(engine, mod, inventory):
+def _inputs(engine, mod, inventory, *, wiki_only=False):
     for relative, file in inventory.items():
+        if wiki_only and not relative.startswith("wiki/"):
+            continue
         if _eligible(relative) and not _canonical(relative, mod):
             text = _read(engine, relative, file)
             if text is not None:
@@ -57,8 +60,8 @@ def _stamp(path):
     return "/".join(str(x) for x in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
 
 
-def _source_rows(engine, mod, dimensions, snapshot):
-    for relative, text in _inputs(engine, mod, engine.inventory()):
+def _source_rows(engine, mod, dimensions, snapshot, *, wiki_only=False):
+    for relative, text in _inputs(engine, mod, engine.inventory(), wiki_only=wiki_only):
         digest = _hash(text.encode())
         snapshot[relative] = (digest, _stamp(engine.workspace_root / relative))
         yield dict(id=relative, content_hash=digest, content=text, dimensions=dimensions)
@@ -68,8 +71,26 @@ def _key(provider, overflow):
     return f"extra-v1:{int(overflow)}:{_identity(provider)}"
 
 
-def refresh_extra(root: Path, *, overflow: bool | None = None) -> dict:
-    """Rebuild after explicit indexing, uploads, note promotion or wiki ingest."""
+def _raw_snapshot(file, identity, dimensions, overflow):
+    """Return original raw stamps, or None to reject the entire previous cache."""
+    try:
+        with _reader(file) as db:
+            meta = dict(db.execute("SELECT key,value FROM metadata"))
+            if (meta["identity"] != identity or int(meta["dimensions"]) != dimensions
+                    or meta["overflow"] != str(int(overflow)) or meta["cohort"] != "extra"):
+                return None
+            docs, _ = _verified_sources(db, meta)
+            return {p: source for p, source in docs.items() if p.startswith("raw/")}
+    except FileNotFoundError:
+        return None
+    except _ERRORS as exc:
+        if not _invalid_cache(exc):
+            raise
+        return None
+
+
+def refresh_extra(root: Path, *, overflow: bool | None = None, wiki_only: bool = False) -> dict:
+    """Refresh Studio sources or keep compatible raw vectors untouched for wiki preflight."""
     from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
 
     root = root.resolve(strict=True)
@@ -80,17 +101,20 @@ def refresh_extra(root: Path, *, overflow: bool | None = None) -> dict:
     if file.is_symlink() or file.parent.is_symlink():
         raise ValueError("Unsafe secondary index")
     mod = WikiBootstrapBinding._load_module(root)
+    if wiki_only and mod and not file.exists() and not any(_inputs(engine, mod, engine.inventory(), wiki_only=True)):
+        return {"status": "empty", "documents": 0, "windows": 0}
     if not mod or not (file.parent / "wiki_index.sqlite").is_file():
         return {"status": "off"}
-    with mod.indexer.sqlite_write_lock(root):
+    with studio_write_lock(mod, root):
         if overflow is None:
-            overflow = overflow_enabled(root)
+            overflow = overflow_enabled(root, strict=wiki_only)
         config = mod.resolve_onnx_config(root, argparse.Namespace())
         if not config.model_path or not config.tokenizer_path:
             return {"status": "off"}
         with closing(mod.open_current_index(root)) as conn, closing(mod.provider_from_config(config)) as provider:
             conn.execute("BEGIN")
-            if not file.exists() and not any(_eligible(p) and not _canonical(p, mod) for p in engine.inventory()):
+            if not wiki_only and not file.exists() and not any(
+                    _eligible(p) and not _canonical(p, mod) for p in engine.inventory()):
                 return {"status": "empty", "documents": 0, "windows": 0}
             identity = _key(provider, overflow)
             dims = conn.execute("""SELECT dimensions FROM chunk_embeddings WHERE model_identity=?
@@ -101,20 +125,31 @@ def refresh_extra(root: Path, *, overflow: bool | None = None) -> dict:
                 raise ValueError("Rebuild the primary ONNX index first")
             dimensions = dims[0] if dims else len(provider.embed_query("index"))
             snapshot = {}
+            raw = _raw_snapshot(file, identity, dimensions, overflow) if wiki_only else {}
+            # An invalid manifest also disqualifies its vectors and spans for wiki reuse.
+            previous = file if raw is not None else None
+            raw = raw or {}
             fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=".extra-vectors-")
             os.close(fd)
             try:
                 with closing(sqlite3.connect(tmp)) as out, out:
-                    info = _write_windows(out, provider, mod, file,
-                                          _source_rows(engine, mod, dimensions, snapshot),
-                                          dimensions, identity, "extra", include_first=True, overflow=overflow)
+                    rows = _source_rows(engine, mod, dimensions, snapshot, wiki_only=wiki_only)
+                    info = _write_windows(out, provider, mod, previous, rows, dimensions, identity, "extra",
+                                          include_first=True, overflow=overflow,
+                                          retain={p: sha for p, (sha, _) in raw.items()} if wiki_only else None)
                     out.execute("INSERT INTO metadata VALUES ('overflow',?)", (int(overflow),))
+                    if wiki_only:
+                        out.execute("INSERT INTO metadata VALUES ('documents',?)", (info["documents"],))
                     out.execute("CREATE TABLE sources(path TEXT PRIMARY KEY,hash TEXT,stamp TEXT)")
                     out.executemany("INSERT INTO sources VALUES (?,?,?)",
                                     ((p, sha, stamp) for p, (sha, stamp) in snapshot.items()))
+                    # The ordered vector scan accepts the retained cohort in full or drops it.
+                    if info["documents"] > len(snapshot):
+                        out.executemany("INSERT INTO sources VALUES (?,?,?)",
+                                        ((p, sha, stamp) for p, (sha, stamp) in raw.items()))
                     out.execute("INSERT INTO metadata VALUES ('manifest',?)", (_manifest(out)[0],))
                 current = {p: (_hash(s.encode()), _stamp(root / p))
-                           for p, s in _inputs(engine, mod, engine.inventory())}
+                           for p, s in _inputs(engine, mod, engine.inventory(), wiki_only=wiki_only)}
                 if current != snapshot:
                     raise ValueError("Studio sources changed during indexing")
                 provider.verify_artifacts(before_use=True)
@@ -126,13 +161,17 @@ def refresh_extra(root: Path, *, overflow: bool | None = None) -> dict:
     return dict(info, status="ready", overflow=overflow)
 
 
-def overflow_enabled(root):
+def overflow_enabled(root, *, strict=False):
     if (root / "state" / LONG_INDEX).is_file():
         return True
     try:
         with _reader(root / "state" / INDEX) as db:
             return dict(db.execute("SELECT key,value FROM metadata"))["overflow"] == "1"
-    except _ERRORS:
+    except FileNotFoundError:
+        return False
+    except _ERRORS as exc:
+        if strict and not _invalid_cache(exc):
+            raise
         return False
 
 
@@ -140,9 +179,42 @@ def _manifest(db):
     digest = hashlib.sha256()
     docs = {}
     for path, sha, stamp in db.execute("SELECT path,hash,stamp FROM sources ORDER BY path"):
+        if not all(isinstance(field, str) for field in (path, sha, stamp)):
+            raise ValueError("Invalid secondary source")
         digest.update(f"{path}\0{sha}\0{stamp}\n".encode())
         docs[path] = (sha, stamp)
     return digest.hexdigest(), docs
+
+
+def _verified_sources(db, meta):
+    digest, docs = _manifest(db)
+    counts = dict(db.execute("SELECT chunk_id,count(*) FROM passages GROUP BY chunk_id"))
+    if (digest != meta["manifest"] or set(counts) != set(docs)
+            or sum(counts.values()) != int(meta["windows"])
+            or len(docs) != int(meta.get("documents", len(docs)))):
+        raise ValueError("Incomplete secondary index")
+    return docs, counts
+
+
+def indexed_extra_wiki(engine, inventory, provider, *, overflow=None, dimensions=None):
+    """Report current wiki paths and stale wiki records without probing raw files or vectors."""
+    path = engine.workspace_root / "state" / INDEX
+    if not path.exists() and not path.is_symlink():
+        return set(), False
+    try:
+        with _reader(path) as db:
+            if not db.execute("SELECT 1 FROM sources WHERE path GLOB 'wiki/*' LIMIT 1").fetchone():
+                return set(), False
+            meta = _open_meta(db, provider)
+            if ((overflow is not None and meta["overflow"] != str(int(overflow)))
+                    or (dimensions is not None and int(meta["dimensions"]) != dimensions)):
+                return set(), True
+            docs, _ = _verified_sources(db, meta)
+            wiki = {p for p in docs if p.startswith("wiki/")}
+        current = {p for p in wiki if _current(engine, inventory, p, docs[p])}
+        return current, current != wiki
+    except _ERRORS:
+        return set(), True
 
 
 def _current(engine, inv, rel, source):
@@ -163,7 +235,7 @@ def _current(engine, inv, rel, source):
 
 def _open_meta(db, provider):
     meta = dict(db.execute("SELECT key,value FROM metadata"))
-    if meta["identity"] != _key(provider, meta["overflow"] == "1"):
+    if meta["overflow"] not in {"0", "1"} or meta["identity"] != _key(provider, meta["overflow"] == "1"):
         raise ValueError("Secondary vectors need a refresh")
     return meta
 
@@ -218,9 +290,7 @@ def extra_status(root, provider, *, only_extra=False, mode="wiki"):
         with _reader(path) as db:
             meta = _open_meta(db, provider)
             from studio.core.retrieval import UnifiedRetrieval
-            digest, docs = _manifest(db)
-            if digest != meta["manifest"]:
-                raise ValueError("Invalid document manifest")
+            docs, counts = _verified_sources(db, meta)
             engine = UnifiedRetrieval(root, mode=mode)
             inv = engine.inventory()
             visible = {p for p in docs if mode == "wiki" or p.startswith("wiki/")}
@@ -230,9 +300,6 @@ def extra_status(root, provider, *, only_extra=False, mode="wiki"):
             if only_extra:
                 for _ in _checked_rows(db, meta):
                     pass
-            counts = dict(db.execute("SELECT chunk_id,count(*) FROM passages GROUP BY chunk_id"))
-            if sum(counts.values()) != int(meta["windows"]) or set(counts) != set(docs):
-                raise ValueError("Incomplete secondary index")
             return {"state": "indexed" if visible == current else "stale", "documents": len(current),
                     "windows": sum(counts[p] - 1 for p in current),
                     "extendedChunks": sum(counts[p] > 1 for p in current), "overflow": meta["overflow"] == "1"}

@@ -9,7 +9,7 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
-[Ingest](../studio/graphs/ingest_graph.py) keeps heading and filename terms for lexical ranking. Only the ONNX query includes source text and structural context. When drafts remain and ONNX is enabled and configured, Studio checks wiki vector coverage without rebuilding indexes or embedding raw documents. It batches distinct queries in one ONNX session and caches candidates for the run. Incomplete coverage or a failed semantic lookup produces a warning. Lexical search remains available. See the [retrieval review](reviews/2026-12-14-ingest-onnx-retrieval.md).
+[Ingest](../studio/graphs/ingest_graph.py) checks wiki coverage once it knows which drafts remain. With SQLite and ONNX already configured, [preflight](../studio/core/retrieval_refresh.py) repairs missing or stale wiki vectors. Supplemental-only changes leave the primary index in place. Preflight keeps compatible raw vectors with their original source stamps and never embeds raw documents. It reports any validated search profile that falls back to baseline. Lock contention leaves lexical search available. Only semantic queries include source text and structural context. Distinct queries share a single search session. See the [retrieval review](reviews/2026-12-14-ingest-onnx-retrieval.md).
 
 [Studio v2 chat](../studio/graphs/chat_graph.py) accepts manual reasoning levels for private model aliases. Read documents have turn-local source IDs. An explicit citation still needs a matching excerpt and current file hash. Raw-only wiki workspaces can show direct scan coverage and unverified reads separately from verified citations. Newly saved answers retain that distinction on reopen.
 

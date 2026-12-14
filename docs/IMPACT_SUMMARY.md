@@ -9,27 +9,28 @@ superseded_by: N/A
 
 ## Changed
 
-Studio v2 prepares existing wiki candidates once for the remaining drafts. Body text and structural context reach only the semantic lookup. The search preflight reports wiki coverage and leaves raw documents and indexes unchanged.
+Studio v2 checks the remaining drafts and refreshes only the wiki indexes that need repair. The supplemental index retains compatible raw rows and their original source stamps. The graph reports lock contention, partial refresh and validated search profile fallback.
 
 - `docs/CURRENT_STATE.md`
 - `docs/IMPACT_SUMMARY.md`
 - `docs/repo-map/MODULES.md`
 - `docs/reviews/2026-12-14-ingest-onnx-retrieval.md`
-- `docs/reviews/README.md`
 - `studio/README.md`
-- `studio/core/retrieval.py`
-- `studio/core/vector_search.py`
+- `studio/core/extra_index.py`
+- `studio/core/passage_index.py`
+- `studio/core/retrieval_lock.py`
+- `studio/core/retrieval_refresh.py`
 - `studio/graphs/ingest_graph.py`
 - `tests/test_studio_v2_ingest_onnx_retrieval.py`
 - `wiki/_meta/log.md`
 
 ## Checked Not Changed
 
-[Source units](../studio/core/units.py), [reuse keys](../studio/core/incremental.py), [supplemental vectors](../studio/core/extra_index.py) and [post-publication refresh](../studio/core/retrieval_refresh.py) keep their existing contracts. The three reusable skills, command entrypoints, checkpoint schema and intelligence registrations are unchanged.
+[Writer lock](../studio/core/gates.py), [search profiles](../studio/core/search_profiles.py), [ONNX configuration](../studio/core/onnx_config.py) and [batch vector search](../studio/core/vector_search.py) keep their existing contracts. The three reusable skills, command entrypoints, checkpoint schema and intelligence registrations are unchanged.
 
 ## Legacy split
 
-Existing callers can still supply one search string and a two-argument semantic callback. A draft with no cached result uses the live lookup. The [previous ONNX review](reviews/2026-12-04-onnx-remediation-followup.md) retains the earlier vault and deployment findings.
+The graph accepts `preflight_refresh_wiki=False` for read-only inspection. Preflight holds the retrieval lock while calling the [bootstrap refresher's underlying implementation](../.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py). Post-publication refresh and explicit re-embedding still use the public blocking operation and include eligible raw documents.
 
 ## Wiki memory
 
@@ -37,8 +38,8 @@ The [maintenance log](../wiki/_meta/log.md) points to the [ingest review](review
 
 ## Remaining Drift
 
-Full discovery encounters the same loopback and process inspection restrictions as the baseline in this sandbox. Local CPU fixtures cover provider and session reuse. Live model quality, merge accuracy and Windows concurrency remain unmeasured.
+The sandbox restricts loopback binding and process inspection. Full discovery and repository-wide Ruff retain the baseline errors. The [verification notes](reviews/2026-12-14-ingest-onnx-retrieval.md#verification) describe the in-process HTTP checks and remaining Windows and model quality limits.
 
 ## Validator Summary
 
-The [ingest regression suite](../tests/test_studio_v2_ingest_onnx_retrieval.py) passed all 23 tests on Python 3.12. The three-skill check passed. Repo Docs reported zero errors and zero warnings for the changed paths. The [verification notes](reviews/2026-12-14-ingest-onnx-retrieval.md#verification) record the full-suite restriction and the baseline comparison.
+All 38 [ingest retrieval tests](../tests/test_studio_v2_ingest_onnx_retrieval.py) passed on Python 3.12. The three-skill check, Ruff on changed files and Git whitespace checks passed. Repo Docs reported zero errors and zero warnings for the changed paths.

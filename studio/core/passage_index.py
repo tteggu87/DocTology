@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from contextlib import closing, contextmanager
 import hashlib
 import json
@@ -9,11 +10,13 @@ from itertools import chain
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 from time import monotonic
 
 from studio.core.model_preferences import disabled
 from studio.core.passage_windows import token_windows
+from studio.core.retrieval_lock import studio_write_lock
 
 INDEX = "studio_passages.sqlite"
 _VERSION = "studio-passages-v1:relative:overlap48"
@@ -37,7 +40,7 @@ def _cohort(conn: sqlite3.Connection) -> str:
 
 @contextmanager
 def _reader(path: Path):
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+    if path.parent.is_symlink() or not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
         raise ValueError("Unsafe or missing passage index")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -65,29 +68,60 @@ def _checked_rows(db, meta):
         raise ValueError("Incomplete passage index")
 
 
-def _existing(db, path, identity, dimensions):
-    """Keep the reuse cache on disk and isolate it from the new index."""
+def _invalid_cache(exc):
+    """A bad schema or payload is replaceable. An inaccessible cache may still be valid."""
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+        return code in (sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+    return isinstance(exc, (ValueError, KeyError, TypeError, OverflowError))
+
+
+def _previous_windows(path, identity, dimensions):
+    try:
+        with _reader(path) as previous:
+            meta = dict(previous.execute("SELECT key,value FROM metadata"))
+            if meta["identity"] == identity and int(meta["dimensions"]) == dimensions:
+                yield from _checked_rows(previous, meta)
+    except sqlite3.Error as exc:
+        if not _invalid_cache(exc):
+            raise
+        raise ValueError("Invalid previous window index") from exc
+
+
+def _existing(db, path, identity, dimensions, retain=None):
+    """Cache reusable windows and copy explicitly retained sources in digest order."""
     db.executescript("""
         CREATE TEMP TABLE memo(hash TEXT PRIMARY KEY, vector BLOB);
         CREATE TEMP TABLE spans(parent TEXT, start INTEGER, stop INTEGER, hash TEXT, tokens INTEGER,
                                 PRIMARY KEY(parent, start));
     """)
-    if not path.is_file():
+    if path is None or (retain is None and not path.is_file()):
         return
     try:
-        with _reader(path) as previous:
-            meta = dict(previous.execute("SELECT key,value FROM metadata"))
-            if meta["identity"] != identity or int(meta["dimensions"]) != dimensions:
-                return
-            for r in _checked_rows(previous, meta):
-                db.execute("INSERT OR IGNORE INTO memo VALUES (?,?)", (r["text_hash"], r["vector"]))
-                db.execute("INSERT OR IGNORE INTO spans VALUES (?,?,?,?,?)",
-                           (r["chunk_hash"], r["start"], r["stop"], r["text_hash"], r["tokens"]))
-    except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, OverflowError):
+        digest = hashlib.sha256()
+        counts = Counter()
+        for r in _previous_windows(path, identity, dimensions):
+            if retain and r["chunk_id"] in retain:
+                if r["chunk_hash"] != retain[r["chunk_id"]]:
+                    raise ValueError("Retained passage does not match its source")
+                db.execute("INSERT INTO passages VALUES (?,?,?,?,?,?,?,?)", r)
+                _update(digest, r[:-1])
+                counts[r["chunk_id"]] += 1
+                continue
+            db.execute("INSERT OR IGNORE INTO memo VALUES (?,?)", (r["text_hash"], r["vector"]))
+            db.execute("INSERT OR IGNORE INTO spans VALUES (?,?,?,?,?)",
+                       (r["chunk_hash"], r["start"], r["stop"], r["text_hash"], r["tokens"]))
+        if retain and counts.keys() != retain.keys():
+            raise ValueError("Missing retained passages")
+        return digest, counts
+    except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, OverflowError) as exc:
+        if retain is not None and isinstance(exc, (sqlite3.Error, OSError)):
+            raise  # Read I/O and destination failures must not publish a truncated snapshot.
         # A partial scan, including a digest mismatch on the final row,
         # must invalidate all earlier rows in this refresh.
         db.execute("DELETE FROM memo")
         db.execute("DELETE FROM spans")
+        db.execute("DELETE FROM passages")
 
 
 def _plan(text, tokenizer, prefix, limit, *, include_first=False):
@@ -140,7 +174,7 @@ def _build(conn, db, provider, mod, previous):
 
 
 def _write_windows(db, provider, mod, previous, rows, dimensions, identity, cohort, *,
-                   include_first=False, overflow=True):
+                   include_first=False, overflow=True, retain=None):
     """Write checked vectors for primary overflow or standalone Studio sources."""
     tokenizer = _unrestricted(provider)
     limit = provider._fixed_width or provider.max_sequence_length
@@ -149,10 +183,12 @@ def _write_windows(db, provider, mod, previous, rows, dimensions, identity, coho
         CREATE TABLE passages(chunk_id TEXT, chunk_hash TEXT, start INTEGER, stop INTEGER,
             text_hash TEXT, tokens INTEGER, vector_fingerprint TEXT, vector BLOB);
     """)
-    _existing(db, previous, identity, dimensions)
-    digest = hashlib.sha256()
+    digest, kept = _existing(db, previous, identity, dimensions, retain) or (hashlib.sha256(), {})
     batch = []
-    embedded = windows = extended = count = 0
+    embedded = 0
+    windows = sum(kept.values())
+    extended = sum(n > int(include_first) for n in kept.values())
+    count = len(kept)
 
     def flush():
         nonlocal embedded
@@ -220,7 +256,7 @@ def build_passages(root: Path) -> dict:
     if mod is None:
         raise ValueError("Wiki retrieval binding unavailable")
     started = monotonic()
-    with mod.indexer.sqlite_write_lock(root):
+    with studio_write_lock(mod, root):
         config = mod.resolve_onnx_config(root, argparse.Namespace())
         with closing(mod.open_current_index(root)) as conn, closing(mod.provider_from_config(config)) as provider:
             conn.execute("BEGIN")

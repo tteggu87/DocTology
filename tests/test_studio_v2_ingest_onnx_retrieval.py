@@ -1,5 +1,7 @@
-"""Studio ingest candidate retrieval, read-only coverage and run lifetime."""
+"""Studio ingest candidate retrieval, wiki-only preflight and run lifetime."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -7,15 +9,18 @@ from pathlib import Path
 import runpy
 import sqlite3
 import tempfile
+from threading import Event
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from studio.core import extra_index, retrieval
+from studio.core import extra_index, retrieval, retrieval_refresh
+from studio.core.gates import WriterLock
 from studio.core.llm import CallableLLMClient
 from studio.core.onnx_config import _ensure_schema
 from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
-from studio.core.search_profiles import index_identity
+from studio.core.search_profiles import index_identity, load_profile, save_profile
 from studio.core.store import StudioStore
 from studio.core.units import SourceUnit, split_source_units
 from studio.core.vector_search import prepare_ingest_semantic_candidates
@@ -143,7 +148,7 @@ class IngestSemanticBatchTests(unittest.TestCase):
         self.factory.assert_not_called()
 
 
-class IngestWikiInspectionTests(unittest.TestCase):
+class WikiIndexFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ))
@@ -157,6 +162,8 @@ class IngestWikiInspectionTests(unittest.TestCase):
         self.provider.embed_documents.side_effect = lambda texts: [[1., 0.] for _ in texts]
         self.provider.embed_query.return_value = [1., 0.]
         self.factory = self.enterContext(patch.object(self.mod, "provider_from_config", return_value=self.provider))
+        self.enterContext(patch("studio.core.passage_index._unrestricted"))
+        self.enterContext(patch("studio.core.passage_index._plan", side_effect=self.plan))
         self.write("model.onnx", "")
         self.write("tokens.json", "{}")
         self.config = self.write("state/retrieval_config.json", json.dumps({
@@ -169,16 +176,22 @@ class IngestWikiInspectionTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def index(self):
+    @staticmethod
+    def plan(text, *args, **kwargs):
+        start = 0
+        for part in text.encode().splitlines(keepends=True):
+            yield start, start + len(part), extra_index._hash(part), 1
+            start += len(part)
+
+    def index(self, *, overflow=False):
         _ensure_schema(self.root)
         self.mod.refresh_retrieval(self.root, argparse.Namespace(chunk_threshold=4096))
-        with (patch("studio.core.passage_index._unrestricted"),
-              patch("studio.core.passage_index._plan",
-                    side_effect=lambda text, *a, **kw: [(0, len(text.encode()), extra_index._hash(text.encode()), 1)])):
-            extra_index.refresh_extra(self.root)
+        extra_index.refresh_extra(self.root, overflow=overflow)
         self.provider.reset_mock()
         self.factory.reset_mock()
 
+
+class IngestWikiInspectionTests(WikiIndexFixture):
     def check_status(self, status, eligible, indexed):
         before = index_identity(self.root)
         result = inspect_ingest_wiki_retrieval(self.root)
@@ -280,6 +293,325 @@ class IngestWikiInspectionTests(unittest.TestCase):
         public = repr((stream, history, store.get_graph_run("many")))
         for secret in ("SECRET_BODY", "semantic_score", "model_identity", "semantic_query"):
             self.assertNotIn(secret, public)
+
+
+class IngestWikiRefreshTests(WikiIndexFixture):
+    def graph(self, **options):
+        self.write("raw/input.md", "# Unrelated\nPRIVATE_RAW")
+        store = StudioStore(None, workspace_root=self.root)
+        self.addCleanup(store.close)
+        reply = Mock(return_value='{"action":"omit","reason":"fixture"}')
+        graph = WikiIngestGraph(self.root, CallableLLMClient(reply), store, **options)
+        self.addCleanup(graph.close)
+        return graph, reply
+
+    def draft(self, graph):
+        events = list(graph.start_stream(["raw/input.md"], require_review=True))
+        state = events[-1][1]
+        self.assertEqual(state.status, "interrupted", state.gate_errors)
+        summary, = [e.data["retrievalPreflight"] for e, _ in events if "retrievalPreflight" in e.data]
+        return state, summary
+
+    def test_stale_primary_feeds_semantic_hit_and_reports_profile_fallback(self):
+        target = "wiki/concepts/turtle.md"
+        self.write(target, "# Turtle")
+        self.index()
+        self.write(target, "# Turtle changed")
+        graph, reply = self.graph()
+        validation = dict(queries=1, falseVerifications=0, baselineTop1=0, top1=1, baselineRecall=0, recall=1)
+        save_profile(self.root, "ko_mixed", validation, index_identity(self.root))
+        saved = self.root / "state/studio_search_profile.json"
+        original = saved.read_bytes()
+        self.assertEqual(load_profile(self.root)["source"], "validated")
+        result = {}
+
+        def refresh(*args, **kwargs):
+            result.update(retrieval_refresh.refresh_wiki_only_retrieval_index(*args, **kwargs))
+            return result
+
+        with patch.object(ingest, "refresh_wiki_only_retrieval_index", side_effect=refresh):
+            state, summary = self.draft(graph)
+        self.assertEqual((summary["status"], summary["prefetchedQueries"]), ("ready", 1), summary)
+        self.assertEqual(summary["refresh"]["status"], "refreshed")
+        self.assertTrue(summary["refresh"]["primaryRefreshed"])
+        self.assertTrue(summary["refresh"]["profileFallback"])
+        self.assertEqual((result["profileBefore"], result["profileAfter"]), ("ko_mixed", "baseline"))
+        self.assertTrue(any(w.startswith("preflight_search_profile_fallback:") for w in state.warnings))
+        self.assertEqual(load_profile(self.root)["source"], "fallback")
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertIn(target, reply.call_args.args[0].messages[-1].content)
+        self.provider.embed_query.assert_called_once()
+        self.assertNotIn("PRIVATE_RAW", repr(self.provider.embed_documents.call_args_list))
+        self.assertFalse((self.root / "state" / extra_index.INDEX).exists())
+
+    def raw_snapshot(self):
+        with extra_index._reader(self.root / "state" / extra_index.INDEX) as db:
+            return (db.execute("SELECT * FROM sources WHERE path LIKE 'raw/%' ORDER BY path").fetchall(),
+                    db.execute("SELECT * FROM passages WHERE chunk_id LIKE 'raw/%' ORDER BY chunk_id,start").fetchall())
+
+    def test_secondary_only_preserves_raw_windows_and_skips_unchanged_wiki(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.write("raw/keep.md", "KEEP\nSECOND")
+        self.write("raw/edit.md", "OLD")
+        self.write("wiki/decisions/edit.md", "old wiki")
+        self.write("wiki/decisions/keep.md", "unchanged wiki")
+        deleted = self.write("wiki/decisions/gone.md", "deleted wiki")
+        self.index(overflow=True)
+        before = self.raw_snapshot()
+        self.assertEqual(tuple(map(len, before)), (2, 3))
+        primary = self.root / "state/wiki_index.sqlite"
+        stamp = extra_index._stamp(primary)
+        deleted.unlink()
+        self.write("raw/edit.md", "CHANGED_RAW")
+        self.write("raw/new.md", "NEW_RAW")
+        self.write("wiki/decisions/edit.md", "edited wiki")
+        self.write("wiki/decisions/new.md", "new wiki")
+        self.write("wiki/_meta/ignore.md", "metadata")
+        with patch.object(retrieval_refresh, "build_passages") as passages:
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual(result["status"], "refreshed", result)
+        self.assertFalse(result["primaryRefreshed"])
+        self.assertTrue(result["extraRefreshed"])
+        self.assertEqual(extra_index._stamp(primary), stamp)
+        passages.assert_not_called()
+        texts = [text for call in self.provider.embed_documents.call_args_list for text in call.args[0]]
+        self.assertCountEqual(texts, ["edited wiki", "new wiki"])
+        self.assertEqual(self.raw_snapshot(), before)
+        with extra_index._reader(self.root / "state" / extra_index.INDEX) as db:
+            meta = extra_index._open_meta(db, self.provider)
+            manifest, docs = extra_index._manifest(db)
+            counts = dict(db.execute("SELECT chunk_id,count(*) FROM passages GROUP BY chunk_id"))
+            self.assertEqual((meta["manifest"], meta["overflow"]), (manifest, "1"))
+            self.assertEqual(len(docs), int(meta["documents"]))
+            self.assertEqual(sum(counts.values()), int(meta["windows"]))
+            self.assertEqual(set(counts), set(docs))
+            self.assertEqual((len(docs), sum(counts.values())), (5, 6))
+        status = extra_index.extra_status(self.root, self.provider, only_extra=True)
+        self.assertEqual((status["state"], status["documents"]), ("stale", 4), status)
+        with closing(self.mod.open_current_index(self.root)) as conn:
+            paths = [row["path"] for block in extra_index.extra_blocks(conn, self.provider, 2, 2, "all")
+                     for row in block]
+        self.assertCountEqual(paths, ["raw/keep.md", "raw/keep.md", "wiki/decisions/edit.md",
+                                      "wiki/decisions/keep.md", "wiki/decisions/new.md"])
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
+        self.assertEqual(retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)["reason"], "already_current")
+
+    def test_missing_primary_with_only_supplemental_wiki_can_bootstrap(self):
+        self.write("raw/private.md", "private")
+        self.write("wiki/decisions/a.md", "supplemental")
+        _ensure_schema(self.root)
+        result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual(result["status"], "refreshed", result)
+        self.assertTrue(result["primaryRefreshed"])
+        self.assertTrue(result["extraRefreshed"])
+        self.provider.embed_documents.assert_called_once_with(["supplemental"])
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
+
+    def test_empty_wiki_only_refresh_creates_no_extra_db_and_deletion_drops_last_wiki(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.index()
+        self.write("raw/new.md", "new raw")
+        result = extra_index.refresh_extra(self.root, wiki_only=True)
+        self.assertEqual(result, {"status": "empty", "documents": 0, "windows": 0})
+        self.assertFalse((self.root / "state" / extra_index.INDEX).exists())
+        deleted = self.write("wiki/decisions/gone.md", "gone")
+        self.index()
+        before = self.raw_snapshot()
+        deleted.unlink()
+        result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertTrue(result["extraRefreshed"], result)
+        self.assertFalse(result["primaryRefreshed"])
+        self.assertEqual(self.raw_snapshot(), before)
+        self.provider.embed_documents.assert_not_called()
+        self.assertEqual(extra_index.extra_status(self.root, self.provider, only_extra=True)["state"], "indexed")
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["status"], "ready")
+
+    def test_incompatible_or_corrupt_raw_cache_never_reembedded(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.write("raw/secret.md", "SECRET")
+        self.write("wiki/decisions/page.md", "wiki")
+        for key in ("identity", "dimensions", "manifest", "digest"):
+            with self.subTest(key=key):
+                self.index()
+                with closing(sqlite3.connect(self.root / "state" / extra_index.INDEX)) as db, db:
+                    db.execute("UPDATE metadata SET value='99' WHERE key=?", (key,))
+                result = extra_index.refresh_extra(self.root, wiki_only=True)
+                self.assertEqual(result["documents"], 1)
+                self.assertEqual(self.raw_snapshot(), ([], []))
+                self.assertNotIn("SECRET", repr(self.provider.embed_documents.call_args_list))
+                self.assertEqual(extra_index.extra_status(self.root, self.provider, only_extra=True)["state"],
+                                 "indexed")
+
+    def test_provider_initialization_failure_cannot_replace_a_current_or_stale_primary(self):
+        page = self.write("wiki/concepts/main.md", "# Main")
+        self.index()
+        before = index_identity(self.root)
+        self.factory.side_effect = self.mod.SemanticLaneUnavailable("private details")
+        for text in (None, "# Changed"):
+            if text:
+                page.write_text(text)
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+            self.assertEqual(result["status"], "skipped", result)
+            self.assertEqual(result["reason"], "onnx_provider_unavailable")
+            self.assertEqual(index_identity(self.root), before)
+        self.provider.embed_documents.assert_not_called()
+
+    def test_canonical_symlink_to_raw_cannot_embed_the_target(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        secret = self.write("raw/private.md", "RAW_SECRET")
+        _ensure_schema(self.root)
+        try:
+            (self.root / "wiki/concepts/link.md").symlink_to(secret)
+        except OSError:
+            self.skipTest("File symlinks unavailable")
+        result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root)
+        self.assertEqual(result["reason"], "unsafe_wiki_path")
+        self.assertFalse((self.root / "state/wiki_index.sqlite").exists())
+        self.provider.embed_documents.assert_not_called()
+
+    def test_temporary_extra_read_failure_cannot_discard_raw_rows(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.write("raw/private.md", "KEEP")
+        self.index()
+        before = self.raw_snapshot()
+        self.write("wiki/decisions/new.md", "new")
+        with patch.object(extra_index, "_reader", side_effect=PermissionError("temporary")):
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root, passages=False)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(self.raw_snapshot(), before)
+        self.provider.embed_documents.assert_not_called()
+
+    def test_no_writes_when_schema_missing_disabled_unready_current_or_cancelled(self):
+        def unchanged(reason=None, **options):
+            def files():
+                return {p: extra_index._stamp(p) for p in self.root.rglob("*") if p.is_file()}
+            before = files()
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(self.root, **options)
+            self.assertEqual(result["status"], "cancelled" if reason == "cancelled" else "skipped", result)
+            if reason:
+                self.assertEqual(result["reason"], reason)
+            self.assertEqual(files(), before)
+            self.provider.embed_documents.assert_not_called()
+
+        self.write("wiki/concepts/main.md", "# Main")
+        unchanged("sqlite_not_configured")
+        self.index()
+        (self.root / "state/retrieval.lock").unlink()
+        self.write("raw/ignored.md", "SECRET")
+        unchanged("already_current")
+        self.write("wiki/concepts/main.md", "# Changed")
+        unchanged("cancelled", cancelled=lambda: True)
+        with patch.object(WikiBootstrapBinding, "_probe_packages", return_value={"allReady": False}):
+            unchanged()
+        (self.root / "model.onnx").unlink()
+        unchanged()
+        self.config.unlink()
+        unchanged()
+        self.write("state/studio_embedding_profiles.json",
+                   '{"version":1,"profiles":{},"disabled":true,"active":null}')
+        unchanged()
+
+    def test_contended_writer_and_retrieval_locks_have_bounded_wait(self):
+        self.write("wiki/concepts/main.md", "# Main")
+        self.index()
+        self.write("wiki/concepts/main.md", "# Changed")
+        before = index_identity(self.root)
+        # Inspection itself must not wait for SQLite's default five-second timeout.
+        conn = self.enterContext(closing(sqlite3.connect(self.root / "state/wiki_index.sqlite")))
+        conn.execute("BEGIN EXCLUSIVE")
+        self.assertEqual(inspect_ingest_wiki_retrieval(self.root)["reason"], "wiki_inspection_failed")
+        # Release the held lease before joining the worker even if the timeout assertion fails.
+        for lock, reason in ((WriterLock(self.root), "writer_lock_contended"),
+                             (self.mod.indexer.sqlite_write_lock(self.root), "retrieval_lock_contended")):
+            with self.subTest(reason=reason), ThreadPoolExecutor(max_workers=1) as pool, lock:
+                for timeout in (0.0, 0.05):
+                    result = pool.submit(retrieval_refresh.refresh_wiki_only_retrieval_index, self.root,
+                                         lock_timeout_s=timeout).result(timeout=2)
+                    self.assertEqual((result["status"], result["reason"]), ("skipped", reason))
+        self.assertEqual(index_identity(self.root), before)
+        self.provider.embed_documents.assert_not_called()
+
+    def test_cancel_while_waiting_for_retrieval_lock_stops_before_retry(self):
+        self.write("wiki/concepts/topic.md", "# Topic")
+        self.index()
+        self.write("wiki/concepts/topic.md", "# Changed")
+        before = index_identity(self.root)
+        stop = Event()
+        with (self.mod.indexer.sqlite_write_lock(self.root),
+              patch("studio.core.retrieval_lock.time", wraps=time) as clock):
+            clock.sleep.side_effect = lambda _: stop.set()
+            result = retrieval_refresh.refresh_wiki_only_retrieval_index(
+                self.root, cancelled=stop.is_set, lock_timeout_s=5)
+        clock.sleep.assert_called_once()
+        self.assertEqual((result["status"], result["reason"]), ("cancelled", "cancelled"))
+        self.assertEqual(index_identity(self.root), before)
+        self.provider.embed_documents.assert_not_called()
+
+    def test_failed_overflow_build_keeps_primary_candidates_and_sanitizes_warning(self):
+        self.write("wiki/concepts/topic.md", "# Topic")
+        self.write("wiki/decisions/page.md", "supplemental")
+        self.index(overflow=True)
+        self.write("wiki/concepts/topic.md", "# New")
+        graph, reply = self.graph()
+        with patch.object(retrieval_refresh, "build_passages", side_effect=ValueError("/secret/model")) as build:
+            state, summary = self.draft(graph)
+        build.assert_called_once_with(self.root)
+        self.assertEqual(summary["refresh"]["status"], "partial")
+        self.assertTrue(summary["refresh"]["primaryRefreshed"])
+        self.assertTrue(any("passages_failed" in w for w in state.warnings))
+        self.assertNotIn("/secret", repr((state.warnings, summary)))
+        self.assertEqual(summary["prefetchedQueries"], 1)
+        self.assertIn("wiki/concepts/topic.md", reply.call_args.args[0].messages[-1].content)
+
+    def test_cancel_during_primary_refresh_stops_before_extensions_and_draft(self):
+        self.write("wiki/concepts/a.md", "# Original")
+        self.index()
+        self.write("wiki/concepts/a.md", "# Updated")
+        self.write("wiki/decisions/new.md", "extra")
+        graph, reply = self.graph()
+
+        def cancel(texts):
+            graph.controls.cancel("stop")
+            return [[1., 0.] for _ in texts]
+
+        self.provider.embed_documents.side_effect = cancel
+        with patch.object(retrieval_refresh, "refresh_extra") as extra:
+            state = graph.start(["raw/input.md"], require_review=True, run_id="stop")
+        self.assertEqual(state.status, "cancelled")
+        self.assertFalse(state.gate_errors)
+        extra.assert_not_called()
+        reply.assert_not_called()
+        self.provider.embed_query.assert_not_called()
+
+    def test_opt_out_keeps_read_only_warning_and_lexical_search(self):
+        self.write("wiki/concepts/a.md", "# Original")
+        self.index()
+        self.write("wiki/concepts/a.md", "# Unrelated")
+        graph, reply = self.graph(preflight_refresh_wiki=False)
+        before = index_identity(self.root)
+        with patch.object(ingest, "refresh_wiki_only_retrieval_index") as refresh:
+            state, summary = self.draft(graph)
+        refresh.assert_not_called()
+        self.assertEqual(summary["status"], "stale")
+        self.assertTrue(any("ONNX 의미 검색 폴백" in w for w in state.warnings))
+        self.assertIn("wiki/concepts/a.md", reply.call_args.args[0].messages[-1].content)
+        self.assertEqual(index_identity(self.root), before)
+        self.provider.embed_documents.assert_not_called()
+
+    def test_lock_or_refresh_error_is_nonfatal_and_sanitized(self):
+        self.write("wiki/concepts/topic.md", "# Unrelated")
+        _ensure_schema(self.root)
+        for result in ({"status": "skipped", "reason": "writer_lock_contended"},
+                       {"status": "error", "error": "/private/model PRIVATE_RAW"}):
+            graph, reply = self.graph()
+            with self.subTest(result=result), patch.object(
+                ingest, "refresh_wiki_only_retrieval_index", return_value=result
+            ):
+                state, summary = self.draft(graph)
+                self.assertEqual(summary["refresh"]["status"], result["status"])
+                self.assertTrue(state.warnings)
+                self.assertNotIn("/private", repr((state.warnings, summary)))
+                self.assertIn("wiki/concepts/topic.md", reply.call_args.args[0].messages[-1].content)
 
 
 class IngestQueryTests(unittest.TestCase):
