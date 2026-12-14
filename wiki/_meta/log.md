@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Studio v2 이메일 tab](../../studio/README.md) moved the Classic Outlook exporter into `studio/core/outlook_mail.py` (with `scripts/outlook_to_markdown.py` as CLI shim), added `/api/v2/outlook/{status,folders,messages,export}` routes, and added the **이메일** tab next to **위키 파일 추가** with folder/period browsing, per-mail selection, `assets/` image + optional OCR export, and one-click handoff to ingest.
+
 - 2026-12-14 — [Classic Outlook export](../../studio/README.md) added standalone per-message Markdown output, linked images, store-specific deduplication and error reporting. Studio now checks raw image references, orders ingest controls for keyboard navigation and guards the API settings dialog while saving.
 
 - 2026-12-14 — [Phase 2.5 ingest preflight](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md) rejects wiki junctions, checks ONNX loadability and writer ownership before publication, repairs stale passages independently and preserves corrupt retained snapshots for full reindexing. Drafts discard changed candidates and avoid retries after a failed or empty batch.

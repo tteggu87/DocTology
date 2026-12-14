@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Outlook mail import](../../studio/core/outlook_mail.py) connects to Windows Classic Outlook via thread-safe MAPI COM, previews folder mail metadata, rewrites `cid:` images into `assets/`, applies StoreID-scoped deduplication and optional OCR, and backs both Studio v2's **이메일** tab in [the server](../../studio/api/server.py) and the [CLI shim](../../scripts/outlook_to_markdown.py).
+
 - [Ingest planning](../../studio/graphs/ingest_graph.py) validates unit hashes, excludes completed drafts and checks wiki coverage before fan-out. [Wiki preflight](../../studio/core/retrieval_refresh.py) plans primary, supplemental and passage repairs independently. [Lock coordination](../../studio/core/retrieval_lock.py) bounds retrieval lock waits and rechecks the document writer at publication. [Vector search](../../studio/core/vector_search.py) prepares distinct queries in one read snapshot. Drafts recheck the hashes of cached candidates before [retrieval](../../studio/core/retrieval.py) combines them with lexical results.
 
 - [Document stamps](../../runtime/wiki_dashboard_index.py) retain the five metadata fields and append a Windows-only SHA-256 digest. [Studio v2](../../studio/core/retrieval.py) checks the same format. [Raw indexing](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py) compares source checksums on Windows and verifies the final manifest before commit.

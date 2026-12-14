@@ -7,7 +7,7 @@ superseded_by: N/A
 
 # Entrypoints
 
-- [Classic Outlook export](../../scripts/outlook_to_markdown.py) lists local stores with `folders` and streams mail with `export --folder <path> --out <workspace>/raw/outlook`. The [Windows instructions](../../studio/README.md) describe date filters, image handling and retry behavior.
+- [Classic Outlook import](../../studio/core/outlook_mail.py) is available both inside Studio v2's **이메일** tab (`/api/v2/outlook/{status,folders,messages,export}`) and via the [CLI wrapper](../../scripts/outlook_to_markdown.py) (`folders`, `export --folder <path> --out <workspace>/raw/outlook`). The [Windows instructions](../../studio/README.md) describe date filters, image handling and retry behavior.
 
 - [Studio-v2.bat](../../Studio-v2.bat) starts the [source launcher](../../scripts/run_studio.py) on a free port. The [browser](../../studio/web/app.js) starts with `GET /api/v2/session` and supports older servers through health and graph discovery. [Windows startup verification](../../.github/workflows/studio-windows-startup.yml) drives the actual BAT and Edge.
 

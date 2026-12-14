@@ -4,7 +4,9 @@ Studio v2는 로컬 위키에서 질문에 답하고, 원문을 위키에 반영
 
 ## Windows Classic Outlook 메일 가져오기
 
-로그인한 Windows Classic Outlook과 Python 3.11 이상이 있으면 저장소 루트에서 [독립 내보내기 도구](../scripts/outlook_to_markdown.py)를 실행할 수 있습니다. 새 Outlook은 지원하지 않습니다. 먼저 `folders`에서 실제 경로를 확인하세요.
+위키 모드의 **이메일** 탭(**위키 파일 추가** 옆)에서 로컬 Windows Classic Outlook의 스토어·폴더를 조회하고 기간(최근 7·30·90·365일 또는 전체)과 메일을 선택해 `raw/outlook/<폴더>/`에 이미지(`assets/`)와 함께 바로 저장할 수 있습니다. **저장 후 위키 파일 추가에서 열기**를 누르면 방금 저장한 메일이 원문 보드에 자동 선택됩니다. 읽기 전용 프로젝트 모드에서는 비활성화됩니다.
+
+명령줄에서 직접 실행하려면 로그인한 Windows Classic Outlook과 Python 3.11 이상이 있는 저장소 루트에서 [독립 내보내기 도구](../scripts/outlook_to_markdown.py)([공용 코어](../studio/core/outlook_mail.py))를 실행할 수 있습니다. 새 Outlook은 지원하지 않습니다. 먼저 `folders`에서 실제 경로를 확인하세요.
 
 ```powershell
 py -m pip install pywin32 html2text

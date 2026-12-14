@@ -107,6 +107,7 @@
       <nav class="tab-bar" role="tablist" aria-label="작업 모드">
         <button id="tab-chat" class="tab-btn active" type="button" role="tab" aria-selected="true">문서 대화</button>
         <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">위키 파일 추가</button>
+        <button id="tab-email" class="tab-btn" type="button" role="tab" aria-selected="false">이메일</button>
       </nav>
 
       <!-- Wiki Q&A View -->
@@ -270,6 +271,97 @@
             <div id="ingest-receipts" class="receipt-table-wrap"></div>
             <ul id="ingest-errors" class="error-list hidden"></ul>
           </div>
+        </div>
+      </div>
+
+      <!-- Outlook Email Import View -->
+      <div id="view-email" class="tab-view" role="tabpanel" aria-labelledby="tab-email">
+        <div class="email-layout">
+          <header class="email-header">
+            <div class="email-heading">
+              <h2>Outlook 이메일 가져오기</h2>
+              <span id="email-status-badge" class="badge" role="status">연결 확인 중</span>
+            </div>
+            <button id="email-refresh-folders-btn" class="btn-sm" type="button">폴더 새로고침</button>
+          </header>
+          <p id="email-status-note" class="doc-meta" role="status">로컬 Windows Classic Outlook의 메일을 이미지와 함께 raw/ 마크다운으로 저장합니다.</p>
+
+          <form id="email-query-form" class="card email-query-card">
+            <div class="card-header">
+              <h3>폴더 및 기간 선택</h3>
+            </div>
+            <div class="email-query-grid">
+              <label class="email-field email-field-folder">Outlook 폴더
+                <select id="email-folder-select" aria-label="Outlook 폴더 선택" disabled>
+                  <option value="">폴더를 불러오는 중…</option>
+                </select>
+              </label>
+              <label class="email-field">조회 기간
+                <select id="email-days-select" aria-label="조회 기간">
+                  <option value="7">최근 7일</option>
+                  <option value="30" selected>최근 30일</option>
+                  <option value="90">최근 90일</option>
+                  <option value="365">최근 1년</option>
+                  <option value="all">전체 기간</option>
+                </select>
+              </label>
+              <label class="email-field">최대 조회 수
+                <select id="email-limit-select" aria-label="최대 조회 수">
+                  <option value="50">50통</option>
+                  <option value="100" selected>100통</option>
+                  <option value="200">200통</option>
+                  <option value="500">500통</option>
+                </select>
+              </label>
+            </div>
+            <div class="email-query-foot">
+              <label class="checkbox-label">
+                <input id="email-subfolders-checkbox" type="checkbox" />
+                하위 폴더 포함
+              </label>
+              <button id="email-load-btn" class="btn-primary" type="submit" disabled>메일 불러오기</button>
+            </div>
+          </form>
+
+          <section id="email-list-card" class="card email-list-card">
+            <div class="card-header">
+              <h3>메일 선택</h3>
+              <span id="email-dest-label" class="doc-meta">저장 위치 · raw/outlook/</span>
+            </div>
+            <div class="bulk-select-bar" role="group" aria-label="메일 일괄 선택">
+              <button id="email-select-new-btn" class="btn-sm" type="button" disabled>새 메일만 선택</button>
+              <button id="email-select-all-btn" class="btn-sm" type="button" disabled>전체 선택</button>
+              <button id="email-clear-selection-btn" class="btn-sm" type="button" disabled>해제</button>
+              <output id="email-selected-count">0통 선택</output>
+            </div>
+            <div id="email-message-list" class="email-checklist">
+              <p class="doc-meta">폴더를 선택한 뒤 ‘메일 불러오기’를 누르세요.</p>
+            </div>
+            <div class="email-export-options">
+              <label class="checkbox-label" title="메일의 인라인 이미지(cid:)와 첨부 이미지를 assets/에 저장하고 마크다운에 연결합니다.">
+                <input id="email-save-images-checkbox" type="checkbox" checked />
+                이미지 assets/ 저장 및 본문 연결
+              </label>
+              <label class="checkbox-label" title="저장된 이미지에서 로컬 OCR 텍스트를 추출해 위키 검색·합성에 포함합니다.">
+                <input id="email-ocr-checkbox" type="checkbox" />
+                이미지 텍스트 OCR 추출
+              </label>
+            </div>
+            <div id="email-export-actions" class="card-actions">
+              <button id="email-export-btn" class="btn-secondary" type="button" disabled>선택한 메일 raw/에 저장</button>
+              <button id="email-export-wiki-btn" class="btn-primary" type="button" disabled>저장 후 위키 파일 추가에서 열기 →</button>
+            </div>
+          </section>
+
+          <section id="email-result-card" class="card hidden" aria-live="polite">
+            <div class="card-header">
+              <h3>가져오기 결과</h3>
+              <span id="email-result-badge" class="badge">완료</span>
+            </div>
+            <div id="email-result-meta" class="meta-grid"></div>
+            <div id="email-result-files" class="target-chips"></div>
+            <ul id="email-result-errors" class="error-list hidden"></ul>
+          </section>
         </div>
       </div>
     </section>
