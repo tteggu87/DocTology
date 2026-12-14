@@ -33,6 +33,7 @@ from studio.core.vector_search import semantic_candidates
 
 
 MAX_FILE_BYTES = 2_000_000
+_WINDOWS = os.name == "nt"
 VALID_MODES = {"wiki", "project"}
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)")
 _WIKI_LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
@@ -1075,6 +1076,15 @@ class UnifiedRetrieval:
         text, status = self.verified_receipt_text(receipt)
         return text is not None, status
 
+    def _document_digest(self, path: Path) -> str:
+        if not self._is_safe_regular_file(path):
+            raise ValueError("Document is no longer safe to fingerprint")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise ValueError("Document grew during fingerprinting")
+        return hashlib.sha256(data).hexdigest()
+
     def _index_status(self, name: str, inv: Mapping[str, Path]) -> dict[str, Any]:
         db_path = self.workspace_root / "state" / f"{name}.sqlite"
         record = {"name": name, "state": "missing", "fts": False, "rows": 0}
@@ -1099,14 +1109,17 @@ class UnifiedRetrieval:
                     record["rows"] = info["pages"]
                     current = info["state"] == "ready" and fts_rows == info["chunks"]
                 elif table == "raw_chunk_fts":
-                    indexed = {path: (size, mtime) for path, size, mtime in
-                               conn.execute("SELECT path, byte_size, mtime_ns FROM raw_documents")}
+                    sql = ("SELECT path, byte_size, mtime_ns, checksum FROM raw_documents" if _WINDOWS else
+                           "SELECT path, byte_size, mtime_ns FROM raw_documents")
+                    indexed = {row[0]: row[1:] for row in conn.execute(sql)}
                     record["rows"] = len(indexed)
                     live = {}
                     for path, file in inv.items():
                         if path.startswith("raw/"):
                             stat = file.stat()
                             live[path] = (stat.st_size, stat.st_mtime_ns)
+                            if _WINDOWS:
+                                live[path] += (self._document_digest(file),)
                     chunks = conn.execute("SELECT count(*) FROM raw_chunks").fetchone()[0]
                     current = live == indexed and fts_rows == chunks
                 elif table == "document_fts" and "stamp" in {
@@ -1118,8 +1131,11 @@ class UnifiedRetrieval:
                     if current:
                         for path, file in inv.items():
                             stat = file.stat()
-                            if json.loads(indexed[path]) != [stat.st_dev, stat.st_ino, stat.st_size,
-                                                             stat.st_mtime_ns, stat.st_ctime_ns]:
+                            # Mirror StudioIndex._stamp without importing the standalone dashboard.
+                            stamp = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+                            if _WINDOWS:
+                                stamp.append(self._document_digest(file))
+                            if json.loads(indexed[path]) != stamp:
                                 current = False
                                 break
                 else:

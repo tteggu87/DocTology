@@ -1,13 +1,19 @@
 """Studio-owned incremental SQLite discovery. Markdown remains the read authority."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
 import time
 import unicodedata
+
+
+_WINDOWS = os.name == "nt"
 
 
 class StudioIndex:
@@ -30,10 +36,30 @@ class StudioIndex:
             if path.is_symlink():
                 raise ValueError("Studio 검색 인덱스 보조 파일이 링크입니다.")
 
-    @staticmethod
-    def _stamp(path):
+    @classmethod
+    def _read(cls, path):
+        # ensure() admits only resolved, in-root paths. Reject a redirection
+        # or a special file substituted between admission and a digest read.
+        if _WINDOWS:
+            expected = path.stat()
+            if not stat.S_ISREG(expected.st_mode) or path.resolve(strict=True) != path.absolute():
+                raise ValueError("색인 중 문서 경로가 변경되었습니다.")
+        with path.open("rb") as handle:
+            if _WINDOWS and not os.path.samestat(expected, os.fstat(handle.fileno())):
+                raise ValueError("색인 중 문서가 변경되었습니다.")
+            return handle.read(cls.MAX_FILE_BYTES + 1)
+
+    @classmethod
+    def _stamp(cls, path, data=None):
         value = path.stat()
-        return json.dumps([value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns])
+        fields = [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
+        if _WINDOWS:
+            # Path ctime can be creation time. Preserve the shared five-field
+            # prefix and force legacy rows to refresh once on Windows.
+            if data is None:
+                data = cls._read(path)
+            fields.append(hashlib.sha256(data).hexdigest())
+        return json.dumps(fields)
 
     @staticmethod
     def normalize(value):
@@ -70,16 +96,22 @@ class StudioIndex:
                 path = Path(path).resolve(strict=True)
                 if not path.is_relative_to(self.root) or not path.is_file() or path.stat().st_size > self.MAX_FILE_BYTES:
                     continue
-                stamp = self._stamp(path)
                 live.add(relative)
-                if known.get(relative, (None, None))[0] == stamp:
+                previous = known.get(relative, (None, None))[0]
+                stamp = None if _WINDOWS else self._stamp(path)
+                if stamp is not None and stamp == previous:
                     continue
-                with path.open("rb") as handle:
-                    data = handle.read(self.MAX_FILE_BYTES + 1)
+                data = self._read(path)
                 check()
                 if len(data) > self.MAX_FILE_BYTES:
                     live.discard(relative)
                     continue
+                if _WINDOWS:
+                    # Hash exactly the bytes sent to FTS. A warm hit reads once;
+                    # a changed document is independently rechecked below.
+                    stamp = self._stamp(path, data)
+                    if stamp == previous:
+                        continue
                 try:
                     body = data.decode("utf-8")
                 except UnicodeError:

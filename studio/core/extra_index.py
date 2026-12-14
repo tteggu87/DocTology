@@ -16,6 +16,7 @@ from studio.core.passage_index import (
 )
 
 INDEX = "studio_extra_vectors.sqlite"
+_WINDOWS = os.name == "nt"
 _ERRORS = (ValueError, TypeError, KeyError, OSError, OverflowError, sqlite3.Error)
 
 
@@ -144,12 +145,17 @@ def _manifest(db):
     return digest.hexdigest(), docs
 
 
-def _current(engine, inv, rel, stamp):
+def _current(engine, inv, rel, source):
+    digest, stamp = source
     if rel not in inv or not _eligible(rel):
         return False
     try:
         if _stamp(inv[rel]) != stamp:
             return False
+        if _WINDOWS:
+            # Reuse the stored hash without changing the on-disk stamp format.
+            text = _read(engine, rel, inv[rel])
+            return text is not None and _hash(text.encode()) == digest
         return not (rel.startswith("raw/") and extraction_issues(engine.workspace_root, rel))
     except (OSError, ValueError):
         return False
@@ -188,8 +194,7 @@ def extra_blocks(conn, provider, dimensions, block_size, scope):
             if not _eligible(rel) or not engine._in_scope(rel, scope):
                 continue
             if rel not in checked:
-                sha, stamp = docs[rel]
-                checked[rel] = sha if _current(engine, inv, rel, stamp) else None
+                checked[rel] = docs[rel][0] if _current(engine, inv, rel, docs[rel]) else None
             if checked[rel] != row["chunk_hash"]:
                 continue
             first = row["start"] == 0
@@ -219,7 +224,7 @@ def extra_status(root, provider, *, only_extra=False, mode="wiki"):
             engine = UnifiedRetrieval(root, mode=mode)
             inv = engine.inventory()
             visible = {p for p in docs if mode == "wiki" or p.startswith("wiki/")}
-            current = {p for p in visible if _current(engine, inv, p, docs[p][1])}
+            current = {p for p in visible if _current(engine, inv, p, docs[p])}
             # Metadata probes never materialize primary bodies or vectors. If
             # this is the only lane, verify that it can actually serve results.
             if only_extra:
@@ -261,7 +266,7 @@ def vector_coverage(engine, inv, status):
             with _reader(root / "state" / INDEX) as db:
                 digest, docs = _manifest(db)
                 if digest == db.execute("SELECT value FROM metadata WHERE key='manifest'").fetchone()[0]:
-                    extra = {rel: stamp for rel, (_, stamp) in docs.items()
+                    extra = {rel: source for rel, source in docs.items()
                              if engine.mode == "wiki" or rel.startswith("wiki/")}
         except _ERRORS:
             stale = True

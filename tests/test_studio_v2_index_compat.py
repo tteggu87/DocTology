@@ -81,6 +81,46 @@ class IndexCompatibilityTests(unittest.TestCase):
         target.write_text("# Updated", encoding="utf-8")
         self.assertEqual(self.retrieval.get_retrieval_status()["sqlite"]["state"], "stale")
 
+    def test_windows_document_stamps_are_compatible_and_detect_restored_mtime(self):
+        from runtime import wiki_dashboard_index
+        from studio.core import retrieval
+
+        self.enterContext(patch.object(retrieval, "_WINDOWS", True))
+        self.enterContext(patch.object(self.mod, "_WINDOWS", True))
+        self.enterContext(patch.object(wiki_dashboard_index, "_WINDOWS", True))
+        wiki = self.write("wiki/concepts/entry.md", "# alpha")
+        raw = self.write("raw/note.md", "# alpha")
+        self.mod.indexer.rebuild(self.root, 65536)
+        raw_helper = runpy.run_path(str(self.scripts / "raw_retrieval.py"))
+        raw_helper["rebuild"](self.root, self.root / "state/raw_index.sqlite", 65536)
+        index = StudioIndex(self.root)
+        index.ensure(self.retrieval.inventory())
+
+        def states():
+            return {row["name"]: row["state"] for row in self.retrieval.get_retrieval_status()["sqlite"]["indexes"]}
+
+        self.assertEqual(states(), dict(studio_search="current", wiki_index="current", raw_index="current"))
+        # Emulate a Windows filesystem where all recorded stat fields stay identical.
+        old = {path: path.stat() for path in (wiki, raw)}
+        for path, stat in old.items():
+            with path.open("r+b") as handle:
+                handle.write(b"# bravo")
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        original_stat = Path.stat
+
+        def frozen_stat(path, *args, **kwargs):
+            if path in old:
+                return old[path]
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", frozen_stat):
+            self.assertEqual(states(), dict(studio_search="stale", wiki_index="stale", raw_index="stale"))
+            self.assertIn("corpus_fingerprint", self.mod.lightweight_health(self.root)["stale_reasons"])
+        self.mod.indexer.rebuild(self.root, 65536)
+        raw_helper["rebuild"](self.root, self.root / "state/raw_index.sqlite", 65536, exact=True)
+        index.ensure(self.retrieval.inventory())
+        self.assertEqual(states(), dict(studio_search="current", wiki_index="current", raw_index="current"))
+
     def test_onnx_status_checks_active_identity_against_stored_cohort(self):
         self.write("wiki/concepts/topic.md", "# Topic\nbody")
         self.mod.indexer.rebuild(self.root, 65536)

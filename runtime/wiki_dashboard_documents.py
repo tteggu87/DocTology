@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import copy
 from collections import OrderedDict
+import os
 import threading
 import stat as stat_types
 import json
@@ -12,6 +13,25 @@ import re
 import time
 import unicodedata
 from urllib.parse import unquote, urlparse
+
+
+_WINDOWS = os.name == "nt"
+
+
+def _content_stamp(root: Path, path: Path) -> tuple[str, ...]:
+    """Windows creation time alone misses same-size edits with restored mtime."""
+    if not _WINDOWS:
+        return ()
+    expected = path.stat()
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root) or not stat_types.S_ISREG(expected.st_mode):
+        raise ValueError("작업 폴더 안의 일반 파일만 확인할 수 있습니다.")
+    with resolved.open("rb") as handle:
+        # Compare only file identity. Windows stat and fstat ctimes can differ.
+        if not os.path.samestat(expected, os.fstat(handle.fileno())):
+            raise ValueError("문서를 확인하는 동안 파일이 변경되었습니다.")
+        # Stream potentially large reports instead of keeping their bytes in memory.
+        return (hashlib.file_digest(handle, "sha256").hexdigest(),)
 
 
 def inside(root: Path, relative: str, prefixes=("raw/", "wiki/", "state/")) -> Path:
@@ -64,6 +84,9 @@ class DocumentCatalog:
         link_stamp = (link.st_dev, link.st_ino, link.st_size, link.st_mtime_ns, link.st_ctime_ns) if stat_types.S_ISLNK(link.st_mode) else None
         return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns, str(path.resolve()), link_stamp)
 
+    def _view_stamp(self, root, path):
+        return self._file_stamp(path) + _content_stamp(root, path)
+
     def _memo_get(self, key):
         with self._memo_lock:
             if key not in self._snapshot_memo:
@@ -78,13 +101,13 @@ class DocumentCatalog:
             while len(self._snapshot_memo) > 2048:
                 self._snapshot_memo.popitem(last=False)
 
-    def _run_record(self, path):
-        stamp = self._file_stamp(path)
+    def _run_record(self, root, path):
+        stamp = self._view_stamp(root, path)
         key = ("run_file", str(path), stamp)
         payload = self._memo_get(key)
         if payload is None:
             payload = read_json(path)
-            if self._file_stamp(path) != stamp:
+            if self._view_stamp(root, path) != stamp:
                 raise ValueError("실행 기록을 읽는 동안 파일이 변경되었습니다.")
             self._memo_put(key, payload)
         return payload, stamp
@@ -181,7 +204,7 @@ class DocumentCatalog:
         return sorted(pages)
 
     def signature(self, root: Path, mode="wiki", progress=None):
-        """Cheap freshness signal only. Actual completion still uses content hashes."""
+        """Signal cached view freshness. Completion still requires the workflow gates."""
         root = root.resolve()
         pages = set(self.project_pages(root, progress)) if mode == "project" else set(
             files(root, "wiki/**/*.md", progress) + files(root, "raw/**/*.md", progress)
@@ -195,7 +218,7 @@ class DocumentCatalog:
         for index, path in enumerate(sorted(pages)):
             if progress:
                 progress("stat", path=path.relative_to(root).as_posix(), current=index, total=len(pages))
-            result.append((path.relative_to(root).as_posix(), *self._file_stamp(path)))
+            result.append((path.relative_to(root).as_posix(), *self._view_stamp(root, path)))
         if progress:
             progress("stat", current=len(pages), total=len(pages))
         return tuple(result)
@@ -334,7 +357,8 @@ class DocumentCatalog:
         for report in files(root, "wiki/_meta/ingest_reports/ingest-*.md"):
             try:
                 stat = report.stat()
-                key = (str(report), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+                key = (str(report), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino,
+                       *_content_stamp(root, report))
                 live.add(key)
                 parsed = self._receipt_cache.get(key)
                 if parsed is None:
@@ -454,7 +478,7 @@ class DocumentCatalog:
             if progress:
                 progress("records", path=path.relative_to(root).as_posix())
             try:
-                run, stamp = self._run_record(path)
+                run, stamp = self._run_record(root, path)
                 source = run["source"]
                 inside(root, source, ("raw/",))
                 if source not in runs or str(run.get("updated_at", "")) > str(runs[source].get("updated_at", "")):

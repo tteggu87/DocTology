@@ -12,6 +12,12 @@ Studio v2는 로컬 위키에서 질문에 답하고, 원문을 위키에 반영
 
 위키의 `state/retrieval_config.json`에는 활성 연결 정보, `state/studio_embedding_profiles.json`에는 이름별 연결과 사용 여부를 보관합니다. 두 파일 모두 로컬 경로가 들어가므로 공유하지 마세요. 브라우저 실행기의 환경 변수는 저장한 값보다 우선하며 데스크톱은 임베딩 환경 변수를 상속하지 않습니다.
 
+### Windows에서 파일 변경 확인
+
+Python 3.12에서 같은 ONNX 파일을 경로와 열린 파일로 확인할 때 시각 정보 차이로 정상 모델을 거부하지 않도록 비교합니다. Windows에서는 문서 크기와 수정 시간을 같게 유지한 편집도 SHA-256으로 확인합니다. 파일이 많으면 색인 상태 확인에 더 오래 걸릴 수 있습니다.
+
+이전 문서 색인은 다음 갱신 때 새 지문을 저장합니다. 검색 상태에서 벡터가 오래된 것으로 표시되면 **벡터 재임베딩**을 실행하세요. 기존 원문 SQLite 색인을 직접 관리한다면 업데이트한 도구로 `python scripts/raw_retrieval.py rebuild`를 실행하세요. [기존 위키 도구 갱신 안내](../docs/SKILLS_INTEGRATION.md#generated-vault-search)
+
 ### 적용 전에 두 모델 비교하기
 
 소스 저장소의 [비교 도구](../scripts/compare_studio_models.py)에 현재 위키의 [평가용 질문](../benchmarks/studio_real/README.md)과 후보 프로필 이름을 전달합니다. 아래 명령은 현재 모델과 저장한 후보를 비교합니다.

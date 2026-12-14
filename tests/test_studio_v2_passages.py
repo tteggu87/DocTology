@@ -280,6 +280,29 @@ class PassageIndexTests(unittest.TestCase):
         item.unlink()
         self.assertFalse(self.engine.get_retrieval_status()["onnx"]["available"])
 
+    def test_windows_same_stat_edit_invalidates_secondary_vectors(self):
+        from studio.core import extra_index
+        raw = self.root / "raw"
+        raw.mkdir()
+        source = raw / "note.md"
+        source.write_bytes(b"late late")
+        self.assertEqual(extra_index.refresh_extra(self.root)["documents"], 1)
+        stamp = extra_index._stamp(source)
+        original = extra_index._stamp
+        with patch.object(extra_index, "_WINDOWS", True), patch.object(
+            extra_index, "_stamp", side_effect=lambda p: stamp if p == source else original(p)
+        ):
+            self.assertTrue(self.engine.search("query", scope="raw").metadata["onnxUsed"])
+            before = source.stat()
+            source.write_bytes(b"late past")
+            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertFalse(self.engine.search("query", scope="raw").metadata["onnxUsed"])
+            status = self.engine.get_retrieval_status()
+            self.assertEqual(status["onnx"]["extra"]["state"], "stale")
+            self.assertEqual(status["vectorCoverage"]["raw"]["indexed"], 0)
+            self.assertEqual(extra_index.refresh_extra(self.root)["status"], "ready")
+            self.assertEqual(self.engine.get_retrieval_status()["vectorCoverage"]["raw"]["indexed"], 1)
+
     def test_extra_corruption_rejects_partial_rows_and_keeps_primary(self):
         from studio.core.extra_index import INDEX as EXTRA, refresh_extra
         raw = self.root / "raw"
