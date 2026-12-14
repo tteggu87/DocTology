@@ -32,14 +32,20 @@ class TestOnnxSettingsUI(unittest.TestCase):
         self.assertNotRegex(html.lower(), r"\s(?:style|onclick)\s*=")
         for suffix in ("settings-btn", "settings-dialog", "folder-input", "pick-folder-btn",
                        "scan-folder-btn", "model-list", "save-btn", "reindex-btn", "clear-btn",
-                       "passages-input", "passages-status", "passages-help"):
+                       "passages-input", "passages-status", "passages-help",
+                       "reindex-progress-wrap", "reindex-progress", "reindex-progress-meta"):
             self.assertEqual(html.count(f'id="onnx-{suffix}"'), 1)
         self.assertRegex(html, r'<input type="checkbox" id="onnx-passages-input"[^>]*aria-describedby="onnx-passages-help onnx-passages-status"')
         self.assertIn("시간과 저장 공간", html)
         self.assertRegex(html, r'id="onnx-batch-size-input"[^>]*min="1"[^>]*max="128"')
+        with urlopen(base + "/api/v2/onnx/reindex/status", timeout=5) as response:
+            import json as _json
+            progress = _json.loads(response.read().decode())
+        self.assertEqual(progress["running"], False)
+        self.assertEqual(progress["stage"], "idle")
         with urlopen(base + "/app.js", timeout=5) as response:
             js = response.read().decode()
-        for route in ("onnx/config", "onnx/scan-folder", "onnx/reindex", "folders/pick"):
+        for route in ("onnx/config", "onnx/scan-folder", "onnx/reindex", "onnx/reindex/status", "folders/pick"):
             self.assertIn(f'"/api/v2/{route}"', js)
         self.assertNotRegex(js, r"""innerHTML|outerHTML|\.style\b|setAttribute\(\s*["']style["']""")
 
@@ -73,7 +79,7 @@ const app = Function("document", "markdown", "createKnowledgeLoom", "createPipel
     showToast = () => {};
     refreshOnnxStatus = async () => {};
     return {formatOnnxSize, selectOnnxModel, readOnnxFields, apiPost, state, renderOnnxConfig,
-      updateOnnxControls, reindexOnnx, choose(value) { pendingPassages = value; }};
+      updateOnnxControls, reindexOnnx, formatOnnxReindexProgress, choose(value) { pendingPassages = value; }};
   `)(
     {getElementById: get, createElement: node}, {}, () => ({}), () => ({}), () => ({}));
 for (const suffix of ["max-seq-input", "batch-size-input", "output-index-input", "pad-token-input"])
@@ -149,4 +155,14 @@ assert.deepEqual(sent, [
   {expectedRoot: "/vault", passages: true}, {expectedRoot: "/vault"},
   {expectedRoot: "/vault", passages: false},
 ]);
+assert.equal(app.formatOnnxReindexProgress({running: false}), null);
+const prog = app.formatOnnxReindexProgress({
+  running: true, stage: "primary", stageIndex: 1, stageTotal: 3,
+  label: "기본 위키 벡터 생성 중", completed: 50, total: 200, percent: 25, elapsedMs: 5000,
+});
+assert.equal(prog.status, "기본 위키 벡터 생성 중 (50 / 200)");
+assert.equal(prog.determinate, true);
+assert.equal(prog.value, 50);
+assert.equal(prog.max, 200);
+assert.match(prog.meta, /1\/3 단계 · 25% · 경과 5초 · 남은 약 15초/);
 """

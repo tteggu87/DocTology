@@ -3562,10 +3562,81 @@ async function refreshOnnxStatus(reloadConfig) {
   }
 }
 
+function formatDurationSec(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec}초`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem ? `${mins}분 ${rem}초` : `${mins}분`;
+}
+
+function formatOnnxReindexProgress(progress) {
+  if (!progress || !progress.running) return null;
+  const label = progress.label || "저장된 모델로 벡터를 생성하고 있습니다.";
+  const hasTotal = Number.isInteger(progress.total) && progress.total > 0;
+  const completed = Math.max(0, Number(progress.completed) || 0);
+  const status = hasTotal ? `${label} (${completed} / ${progress.total})` : label;
+  const parts = [];
+  if (progress.stageIndex > 0 && progress.stageTotal > 0) {
+    parts.push(`${progress.stageIndex}/${progress.stageTotal} 단계`);
+  }
+  if (hasTotal) {
+    const pct = progress.percent != null ? progress.percent : Math.min(100, Math.round((completed * 100) / progress.total));
+    parts.push(`${pct}%`);
+  }
+  if (progress.elapsedMs >= 1000) {
+    parts.push(`경과 ${formatDurationSec(progress.elapsedMs)}`);
+  }
+  if (hasTotal && completed > 0 && completed < progress.total && progress.elapsedMs >= 1500) {
+    const remainingMs = (progress.elapsedMs / completed) * (progress.total - completed);
+    if (remainingMs >= 1000 && remainingMs < 3600_000) {
+      parts.push(`남은 약 ${formatDurationSec(remainingMs)}`);
+    }
+  }
+  return {
+    status,
+    meta: parts.join(" · "),
+    determinate: hasTotal,
+    value: hasTotal ? Math.min(completed, progress.total) : 0,
+    max: hasTotal ? progress.total : 100,
+  };
+}
+
+function renderOnnxReindexProgress(progress) {
+  const wrap = $("onnx-reindex-progress-wrap");
+  const bar = $("onnx-reindex-progress");
+  const meta = $("onnx-reindex-progress-meta");
+  const view = formatOnnxReindexProgress(progress);
+  if (!view) {
+    if (wrap) wrap.hidden = true;
+    if (meta) meta.textContent = "";
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (bar) {
+    bar.max = view.max;
+    if (view.determinate) bar.value = view.value;
+    else bar.removeAttribute?.("value");
+  }
+  if (meta) meta.textContent = view.meta;
+  $("onnx-action-status").textContent = view.status;
+}
+
 async function reindexOnnx() {
   const button = $("onnx-reindex-btn");
   button.textContent = "벡터 생성 중…";
-  $("onnx-action-status").textContent = "저장된 모델로 벡터를 생성하고 있습니다.";
+  let active = true;
+  let pollTimer = 0;
+  renderOnnxReindexProgress({ running: true, label: "저장된 모델로 벡터를 생성하고 있습니다.", completed: 0, total: null, elapsedMs: 0 });
+  async function pollProgress() {
+    if (!active) return;
+    try {
+      const status = await apiGet("/api/v2/onnx/reindex/status", 4000);
+      if (active && status?.running) renderOnnxReindexProgress(status);
+    } catch { /* Keep current progress display until completion. */ }
+    if (active) pollTimer = setTimeout(pollProgress, 400);
+  }
+  pollTimer = setTimeout(pollProgress, 250);
   try {
     const res = await apiPost("/api/v2/onnx/reindex", pendingPassages == null ? {} : { passages: pendingPassages });
     const result = res.body;
@@ -3583,6 +3654,9 @@ async function reindexOnnx() {
     showToast(message, ready || result.status === "skipped" ? "info" : "error");
     await refreshOnnxStatus(true);
   } finally {
+    active = false;
+    clearTimeout(pollTimer);
+    renderOnnxReindexProgress(null);
     button.textContent = "벡터 재임베딩";
   }
 }

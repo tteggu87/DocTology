@@ -154,7 +154,7 @@ def _unrestricted(provider):
     return tokenizer
 
 
-def _build(conn, db, provider, mod, previous):
+def _build(conn, db, provider, mod, previous, *, on_progress=None):
     identity = _identity(provider)
     cohort = _cohort(conn)
     params = (provider.model_identity, provider.tokenizer_identity, provider.preprocessing_identity)
@@ -167,14 +167,16 @@ def _build(conn, db, provider, mod, previous):
     if not first:
         raise ValueError("Build the matching ONNX index before adding passage windows")
     dimensions = int(first['dimensions'])
-    info = _write_windows(db, provider, mod, previous, chain((first,), rows), dimensions, identity, cohort)
-    if info["documents"] != mod.count_semantic_chunks(conn):
+    total_docs = mod.count_semantic_chunks(conn)
+    info = _write_windows(db, provider, mod, previous, chain((first,), rows), dimensions, identity, cohort,
+                          on_progress=on_progress, total_docs=total_docs)
+    if info["documents"] != total_docs:
         raise ValueError("Incomplete primary vector cohort")
     return info
 
 
 def _write_windows(db, provider, mod, previous, rows, dimensions, identity, cohort, *,
-                   include_first=False, overflow=True, retain=None):
+                   include_first=False, overflow=True, retain=None, on_progress=None, total_docs=None):
     """Write checked vectors for primary overflow or standalone Studio sources."""
     tokenizer = _unrestricted(provider)
     limit = provider._fixed_width or provider.max_sequence_length
@@ -189,6 +191,12 @@ def _write_windows(db, provider, mod, previous, rows, dimensions, identity, coho
     windows = sum(kept.values())
     extended = sum(n > int(include_first) for n in kept.values())
     count = len(kept)
+
+    def emit_progress():
+        if on_progress is not None:
+            on_progress(completed=count, total=total_docs, embedded=embedded, reused=windows - embedded)
+
+    emit_progress()
 
     def flush():
         nonlocal embedded
@@ -212,6 +220,7 @@ def _write_windows(db, provider, mod, previous, rows, dimensions, identity, coho
             _update(digest, fields)
             db.execute("INSERT INTO passages VALUES (?,?,?,?,?,?,?,?)", (*fields, packed))
         batch.clear()
+        emit_progress()
 
     for row in rows:
         count += 1
@@ -234,6 +243,8 @@ def _write_windows(db, provider, mod, previous, rows, dimensions, identity, coho
                 flush()
             if not overflow:
                 break
+        if on_progress is not None and not batch and count % 16 == 0:
+            emit_progress()
     flush()
     meta = dict(identity=identity, cohort=cohort, dimensions=dimensions, windows=windows,
                 extended=extended, digest=digest.hexdigest())
@@ -242,7 +253,7 @@ def _write_windows(db, provider, mod, previous, rows, dimensions, identity, coho
                 reused=windows-embedded, tokenLimit=limit, dimensions=dimensions)
 
 
-def build_passages(root: Path) -> dict:
+def build_passages(root: Path, *, on_progress=None) -> dict:
     """Publish only a complete index for the same locked source and embedding generation."""
     from studio.core.retrieval import WikiBootstrapBinding
 
@@ -264,7 +275,7 @@ def build_passages(root: Path) -> dict:
             os.close(fd)
             try:
                 with closing(sqlite3.connect(name)) as out, out:
-                    info = _build(conn, out, provider, mod, path)
+                    info = _build(conn, out, provider, mod, path, on_progress=on_progress) if on_progress is not None else _build(conn, out, provider, mod, path)
                 provider.verify_artifacts(before_use=True)
                 with preflight_publish_lock(root):
                     status = mod.lightweight_health(root, conn)

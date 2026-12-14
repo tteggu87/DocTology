@@ -837,6 +837,9 @@ body {
 #onnx-passages-input { margin: 0; accent-color: var(--ink); }
 #onnx-passages-status { color: var(--slate); font-size: var(--meta); font-variant-numeric: tabular-nums; }
 #onnx-passages-status[data-state="stale"] { color: var(--rust); }
+.onnx-reindex-progress { display: grid; gap: 4px; margin-top: 10px; }
+#onnx-reindex-progress { width: 100%; height: 8px; accent-color: var(--blue); }
+#onnx-reindex-progress-meta { color: var(--slate); font-variant-numeric: tabular-nums; }
 .onnx-dialog-footer {
   position: sticky; bottom: 0; background: var(--white);
   border-top: 1px solid var(--wire); padding: 10px 0;

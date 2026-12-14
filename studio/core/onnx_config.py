@@ -346,13 +346,70 @@ def _ensure_schema(root: Path) -> bool:
         return True
 
 
-def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
+_REINDEX_LOCK = threading.Lock()
+_REINDEX_PROGRESS: dict[str, dict[str, Any]] = {}
+
+
+def _progress_key(workspace_root: Path) -> str:
     try:
+        return str(Path(workspace_root).resolve())
+    except OSError:
+        return str(workspace_root)
+
+
+def _set_reindex_progress(root_key: str, started: float, **fields: Any) -> None:
+    completed = fields.get("completed")
+    total = fields.get("total")
+    percent = None
+    if isinstance(completed, int) and isinstance(total, int) and total > 0:
+        percent = max(0, min(100, round(completed * 100 / total)))
+    entry = {
+        "running": bool(fields.get("running", True)),
+        "stage": str(fields.get("stage", "prepare")),
+        "stageIndex": int(fields.get("stageIndex", 0) or 0),
+        "stageTotal": int(fields.get("stageTotal", 0) or 0),
+        "label": str(fields.get("label", "")),
+        "completed": int(completed or 0),
+        "total": total if isinstance(total, int) and total >= 0 else None,
+        "percent": percent,
+        "embedded": fields.get("embedded"),
+        "reused": fields.get("reused"),
+        "_started": started,
+        "elapsedMs": round((time.monotonic() - started) * 1000),
+    }
+    with _REINDEX_LOCK:
+        _REINDEX_PROGRESS[root_key] = entry
+
+
+def get_onnx_reindex_status(workspace_root: Path) -> dict[str, Any]:
+    root_key = _progress_key(workspace_root)
+    with _REINDEX_LOCK:
+        entry = _REINDEX_PROGRESS.get(root_key)
+        if not entry:
+            return {
+                "running": False, "stage": "idle", "stageIndex": 0, "stageTotal": 0,
+                "label": "", "completed": 0, "total": None, "percent": None, "elapsedMs": 0,
+            }
+        snapshot = {k: v for k, v in entry.items() if k != "_started"}
+        if snapshot["running"]:
+            snapshot["elapsedMs"] = round((time.monotonic() - entry["_started"]) * 1000)
+        return snapshot
+
+
+def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
+    root_key = _progress_key(workspace_root)
+    t0 = time.monotonic()
+    final_stage = "error"
+    final_label = "벡터 생성 실패"
+    try:
+        _set_reindex_progress(root_key, t0, running=True, stage="prepare", label="모델 및 검색 색인 준비 중",
+                              completed=0, total=None)
         _config_path(workspace_root)
         # Environment-provided models have no saved retrieval_config.json.
         # Probe the effective settings before deciding whether to initialize SQLite.
         status = WikiBootstrapBinding.probe_onnx_status(workspace_root)
         if status["state"] == "disabled":
+            final_stage, final_label = "skipped", "임베딩이 꺼져 있습니다."
             return {"status": "skipped", "reason": "embeddings_disabled", "error": "임베딩이 꺼져 있습니다."}
         if status["reason"] == "onnx_not_configured":
             return {"status": "error", "reason": "onnx_not_configured",
@@ -364,10 +421,15 @@ def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) 
             return {"status": "error", "error": f"ONNX 모델과 토크나이저 설정을 확인하세요. ({status['reason']})"}
         created = _ensure_schema(workspace_root)
         t0 = time.monotonic()
-        refresh = refresh_wiki_retrieval_index(workspace_root, passages=passages)
+        refresh = refresh_wiki_retrieval_index(
+            workspace_root,
+            passages=passages,
+            on_progress=lambda payload: _set_reindex_progress(root_key, t0, running=True, **payload),
+        )
         if refresh["status"] != "refreshed":
             return {"status": "error", "error": refresh.get("error") or refresh["reason"]}
         if refresh["semanticStatus"] == "empty":
+            final_stage, final_label = "skipped", "색인할 문서가 없습니다."
             return {"status": "skipped", "reason": "no_indexable_documents", "schemaCreated": created,
                     "error": "검색 색인을 준비했습니다. 위키 파일 추가에서 원문을 추가하세요."}
         if refresh["semanticStatus"] != "ready":
@@ -379,6 +441,7 @@ def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) 
         if extra.get("overflow"):
             details = dict(details or {}, windows=(details or {}).get("windows", 0) +
                            extra["windows"] - extra["documents"])
+        final_stage, final_label = "done", "벡터 생성 완료"
         return {"status": "ready", "schemaCreated": created, "passages": details, "extra": extra,
                 "pages": refresh["pages"], "chunks": refresh["chunks"],
                 "vectors": refresh["embedded"] + refresh["reused"], "dimensions": refresh["dimensions"],
@@ -386,3 +449,13 @@ def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) 
                 "onnx": load_onnx_config_state(workspace_root)}
     except Exception as exc:
         return {"status": "error", "error": str(exc)}
+    finally:
+        with _REINDEX_LOCK:
+            prev = _REINDEX_PROGRESS.get(root_key) or {}
+        _set_reindex_progress(
+            root_key, t0, running=False, stage=final_stage,
+            stageIndex=prev.get("stageIndex", 0), stageTotal=prev.get("stageTotal", 0),
+            label=final_label,
+            completed=prev.get("total") if final_stage == "done" and prev.get("total") is not None else prev.get("completed", 0),
+            total=prev.get("total"),
+        )

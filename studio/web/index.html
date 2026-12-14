@@ -546,6 +546,10 @@
         </section>
       </fieldset>
       <p id="onnx-index-help">벡터 재임베딩 시 위키와 원문 Markdown을 이 기기에서 색인합니다. 전체 색인 범위는 ‘검색 및 모델 상태’에서 확인하세요.</p>
+      <div id="onnx-reindex-progress-wrap" class="onnx-reindex-progress" hidden>
+        <progress id="onnx-reindex-progress" max="100" value="0" aria-label="벡터 재임베딩 진행률"></progress>
+        <span id="onnx-reindex-progress-meta" class="doc-meta" role="status"></span>
+      </div>
       <p id="onnx-action-status" role="status"></p>
       <footer class="onnx-dialog-footer">
         <button id="onnx-clear-btn" class="btn-sm btn-danger-ghost" type="button">연결 해제</button>

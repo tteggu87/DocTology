@@ -64,8 +64,9 @@ def _stamp(path):
     return "/".join(str(x) for x in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
 
 
-def _source_rows(engine, mod, dimensions, snapshot, *, wiki_only=False):
-    for relative, text in _inputs(engine, mod, engine.inventory(), wiki_only=wiki_only):
+def _source_rows(engine, mod, dimensions, snapshot, *, wiki_only=False, items=None):
+    source_items = items if items is not None else _inputs(engine, mod, engine.inventory(), wiki_only=wiki_only)
+    for relative, text in source_items:
         digest = _hash(text.encode())
         snapshot[relative] = (digest, _stamp(engine.workspace_root / relative))
         yield dict(id=relative, content_hash=digest, content=text, dimensions=dimensions)
@@ -95,7 +96,7 @@ def _raw_snapshot(file, identity, dimensions, overflow):
         return None
 
 
-def refresh_extra(root: Path, *, overflow: bool | None = None, wiki_only: bool = False) -> dict:
+def refresh_extra(root: Path, *, overflow: bool | None = None, wiki_only: bool = False, on_progress=None) -> dict:
     """Refresh Studio sources or keep compatible raw vectors untouched for wiki preflight."""
     from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
 
@@ -139,10 +140,14 @@ def refresh_extra(root: Path, *, overflow: bool | None = None, wiki_only: bool =
             os.close(fd)
             try:
                 with closing(sqlite3.connect(tmp)) as out, out:
-                    rows = _source_rows(engine, mod, dimensions, snapshot, wiki_only=wiki_only)
+                    items = list(_inputs(engine, mod, engine.inventory(), wiki_only=wiki_only)) if on_progress is not None else None
+                    total_docs = (len(items) + len(raw)) if items is not None else None
+                    rows = _source_rows(engine, mod, dimensions, snapshot, wiki_only=wiki_only, items=items)
+                    extra_kw = {"on_progress": on_progress, "total_docs": total_docs} if on_progress is not None else {}
                     info = _write_windows(out, provider, mod, previous, rows, dimensions, identity, "extra",
                                           include_first=True, overflow=overflow,
-                                          retain={p: sha for p, (sha, _) in raw.items()} if wiki_only else None)
+                                          retain={p: sha for p, (sha, _) in raw.items()} if wiki_only else None,
+                                          **extra_kw)
                     out.execute("INSERT INTO metadata VALUES ('overflow',?)", (int(overflow),))
                     if wiki_only:
                         out.execute("INSERT INTO metadata VALUES ('documents',?)", (info["documents"],))

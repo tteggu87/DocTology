@@ -36,7 +36,7 @@ from studio.core.gates import file_digest, validate_source_path
 from studio.core.reasoning import reasoning_profile
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.onnx_config import (
-    load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
+    get_onnx_reindex_status, load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
 )
 from studio.core.retrieval import DocumentInventory, UnifiedRetrieval
 from studio.core.skills import SkillLoader
@@ -1146,6 +1146,10 @@ def _make_handler(app: StudioServerApp):
                     return self._send_json(load_onnx_config_state(app.workspace_root))
                 except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
+            if route == "/api/v2/onnx/reindex/status":
+                if app.mode != "wiki":
+                    return self._send_json({"error": "ONNX settings require wiki mode"}, code=403)
+                return self._send_json(get_onnx_reindex_status(app.workspace_root))
             if route == "/api/v2/graph":
                 return self._send_json(app.retrieval.build_knowledge_graph())
             if route == "/api/v2/files":
