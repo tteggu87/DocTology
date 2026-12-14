@@ -10,6 +10,9 @@ on:
       - 'studio/api/server.py'
       - 'studio/web/**'
       - 'tests/test_studio_v2_launcher_port.py'
+      - 'tests/test_studio_v2_raw_citations.py'
+      - 'studio/core/citations.py'
+      - 'studio/graphs/chat_graph.py'
       - 'packaging/smoke_windows_launcher.py'
       - '.github/workflows/studio-windows-startup.yml'
 
@@ -32,5 +35,9 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install -r requirements-studio.txt playwright==1.66.0
       - name: Check BAT arguments, port selection and failure reporting
         run: .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_studio_v2_launcher_port.py
+      - name: Check generic reasoning requests against a local model endpoint
+        run: .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_studio_v2_llm_settings.py -k typed_profiles -v
+      - name: Exercise raw-only citation checks, streaming and history
+        run: .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_studio_v2_raw_citations.py -v
       - name: Open the BAT's URL in Edge and exercise the controls
         run: .\.venv\Scripts\python.exe packaging/smoke_windows_launcher.py
