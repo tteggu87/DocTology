@@ -111,6 +111,7 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             for marker in (
                 "tab-email", "view-email", "email-folder-select", "email-days-select",
                 "email-message-list", "email-export-btn", "email-export-wiki-btn",
+                "email-export-progress-wrap", "email-export-progress-bar", "email-export-progress-eta",
             ):
                 self.assertEqual(html.count(f'id="{marker}"'), 1)
 
@@ -202,6 +203,61 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             )
             self.assertEqual(code, 403)
             self.assertIn("read-only", body["error"])
+
+    def test_outlook_export_stream_emits_progress_and_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            app, base, _ = self._start_server(root, mode="wiki")
+            _, msg_body = self._post(
+                f"{base}/api/v2/outlook/messages",
+                app.token,
+                {"folder": "user@company.com/받은 편지함", "days": 30, "expectedRoot": str(app.workspace_root)},
+            )
+            keys = [m["dedupKey"] for m in msg_body["messages"]]
+            req = Request(
+                f"{base}/api/v2/outlook/export/stream",
+                data=json.dumps({
+                    "folder": "user@company.com/받은 편지함",
+                    "days": 30,
+                    "dedupKeys": keys,
+                    "saveImages": True,
+                    "expectedRoot": str(app.workspace_root),
+                }).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Accept": "text/event-stream",
+                    "Content-Type": "application/json",
+                    "X-Studio-Token": app.token,
+                },
+            )
+            with urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                raw_sse = resp.read().decode("utf-8")
+
+            events: list[tuple[str, dict]] = []
+            for frame in raw_sse.strip().split("\n\n"):
+                ev_type = "message"
+                data_lines = []
+                for line in frame.splitlines():
+                    if line.startswith("event:"):
+                        ev_type = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line.split(":", 1)[1].strip())
+                if data_lines:
+                    events.append((ev_type, json.loads("\n".join(data_lines))))
+
+            names = [ev for ev, _ in events]
+            self.assertEqual(names[0], "start")
+            self.assertEqual(names[-1], "done")
+            progress_events = [payload for ev, payload in events if ev == "progress"]
+            self.assertEqual(len(progress_events), 2)
+            self.assertEqual([p["processed"] for p in progress_events], [1, 2])
+            self.assertTrue(all(p["total"] == 2 for p in progress_events))
+            done_payload = events[-1][1]
+            self.assertEqual((done_payload["exported"], done_payload["imagesSaved"]), (2, 1))
+            self.assertEqual(len(done_payload["exportedPaths"]), 2)
 
 
 if __name__ == "__main__":

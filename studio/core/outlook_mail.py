@@ -1123,6 +1123,7 @@ def export_messages_to_raw(
     enable_ocr: bool = False,
     ocr_fn: Callable[[Path], str] | None = None,
     dry_run: bool = False,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> ExportResult:
     """Export normalized emails into `output_dir` (e.g. `<wiki>/raw/outlook/<folder>`)."""
     target_dir = Path(os.path.abspath(output_dir))
@@ -1142,15 +1143,29 @@ def export_messages_to_raw(
     errors: list[dict[str, str]] = []
     ocr_runner = ocr_fn or (_default_ocr_image if enable_ocr else None)
 
+    def _notify(status: str, subject: str) -> None:
+        if on_progress is not None:
+            on_progress({
+                "processed": scanned,
+                "exported": exported,
+                "skipped": skipped,
+                "failed": failed,
+                "imagesSaved": images_saved,
+                "status": status,
+                "subject": subject,
+            })
+
     for msg in messages:
         scanned += 1
         if not msg.entry_id:
             failed += 1
             errors.append({"subject": msg.subject, "error": "Missing EntryID"})
+            _notify("failed", msg.subject)
             continue
 
         if msg.dedup_key in existing or "legacy:" + msg.entry_id in existing:
             skipped += 1
+            _notify("skipped", msg.subject)
             continue
 
         try:
@@ -1253,9 +1268,11 @@ def export_messages_to_raw(
             exported += 1
             exported_files.append(md_path.as_posix())
             exported_by_key.append((msg.dedup_key, md_path.as_posix()))
+            _notify("exported", msg.subject)
         except Exception as exc:
             failed += 1
             errors.append({"entryId": msg.entry_id, "subject": msg.subject, "error": str(exc)})
+            _notify("failed", msg.subject)
 
     index_error = ""
     if not dry_run and (exported or (skipped and not index_path.exists())):

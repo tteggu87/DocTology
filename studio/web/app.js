@@ -2647,6 +2647,80 @@ function renderEmailExportResult(result) {
   }
 }
 
+function formatRemainingSeconds(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const rounded = Math.max(1, Math.round(seconds));
+  if (rounded < 60) return `약 ${rounded}초 남음`;
+  const min = Math.floor(rounded / 60);
+  const sec = rounded % 60;
+  return sec ? `약 ${min}분 ${sec}초 남음` : `약 ${min}분 남음`;
+}
+
+function showEmailExportProgress({ processed = 0, total = 0, exported = 0, imagesSaved = 0, subject = "", phaseText = "", startedAt = 0 } = {}) {
+  const wrap = $("email-export-progress-wrap");
+  const bar = $("email-export-progress-bar");
+  const label = $("email-export-progress-label");
+  const eta = $("email-export-progress-eta");
+  const current = $("email-export-progress-current");
+  wrap.hidden = false;
+  if (total > 0) {
+    bar.max = total;
+    bar.value = Math.min(total, processed);
+    const pct = Math.min(100, Math.round((processed * 100) / total));
+    label.textContent = phaseText || `${processed} / ${total}통 처리 (${pct}% · 저장 ${exported} · 이미지 ${imagesSaved}장)`;
+    const remaining = Math.max(0, total - processed);
+    if (remaining === 0) {
+      eta.textContent = phaseText ? "" : "마무리 중…";
+    } else if (processed > 0 && startedAt > 0) {
+      const elapsedSec = (Date.now() - startedAt) / 1000;
+      const etaText = formatRemainingSeconds((elapsedSec / processed) * remaining);
+      eta.textContent = `남은 메일 ${remaining}통${etaText ? " · " + etaText : ""}`;
+    } else {
+      eta.textContent = `남은 메일 ${remaining}통`;
+    }
+  } else {
+    bar.removeAttribute("value");
+    label.textContent = phaseText || `${processed}통 처리 중 (저장 ${exported} · 이미지 ${imagesSaved}장)`;
+    eta.textContent = "";
+  }
+  current.textContent = subject ? `현재 메일 · ${subject}` : "";
+}
+
+async function runEmailExportRequest(payload, onProgress) {
+  const response = await fetch("/api/v2/outlook/export/stream", {
+    method: "POST",
+    headers: {
+      Accept: "text/event-stream",
+      "Content-Type": "application/json",
+      "X-Studio-Token": state.token,
+    },
+    body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot }),
+  });
+  if (response.status === 404 || response.status === 405) {
+    await response.text();
+    const fallback = await apiPost("/api/v2/outlook/export", payload);
+    if (!fallback.ok) throw new Error(fallback.body.error || `HTTP ${fallback.status}`);
+    return fallback.body;
+  }
+  if (!response.ok || !response.body) {
+    const errBody = await response.json().catch(() => ({}));
+    throw new Error(errBody.error || `HTTP ${response.status}`);
+  }
+  let finalResult = null;
+  for await (const { eventType, payload: evt } of readEvents(response)) {
+    if (eventType === "start" || eventType === "progress" || eventType === "phase") {
+      onProgress(eventType, evt);
+    } else if (eventType === "error") {
+      throw new Error(evt.error || "이메일 저장 실패");
+    } else if (eventType === "done") {
+      finalResult = evt;
+      break;
+    }
+  }
+  if (!finalResult) throw new Error("저장 완료 응답을 받기 전에 연결이 종료되었습니다.");
+  return finalResult;
+}
+
 async function exportSelectedEmails(openInWikiTab = false) {
   const folder = $("email-folder-select").value;
   if (!folder || !state.emailSelected.size || state.emailBusy) return;
@@ -2655,6 +2729,10 @@ async function exportSelectedEmails(openInWikiTab = false) {
   const originalLabel = activeBtn.textContent;
   activeBtn.textContent = "저장 중…";
   updateEmailControls();
+  const dedupKeys = [...state.emailSelected];
+  const startedAt = Date.now();
+  let lastProgress = { processed: 0, total: dedupKeys.length, exported: 0, imagesSaved: 0, subject: "" };
+  showEmailExportProgress({ ...lastProgress, startedAt });
   try {
     const rawDays = $("email-days-select").value;
     const days = rawDays === "all" ? null : Number(rawDays);
@@ -2662,14 +2740,29 @@ async function exportSelectedEmails(openInWikiTab = false) {
     const subfolders = $("email-subfolders-checkbox").checked;
     const saveImages = $("email-save-images-checkbox").checked;
     const enableOcr = $("email-ocr-checkbox").checked;
-    const dedupKeys = [...state.emailSelected];
-    const res = await apiPost("/api/v2/outlook/export", {
-      folder, days, limit, subfolders, saveImages, enableOcr, dedupKeys,
-    });
-    if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-    renderEmailExportResult(res.body);
-    const exportedPaths = res.body.exportedPaths || [];
-    const exportedByKey = res.body.exportedByKey || {};
+    const result = await runEmailExportRequest(
+      { folder, days, limit, subfolders, saveImages, enableOcr, dedupKeys },
+      (type, evt) => {
+        if (type === "start") {
+          lastProgress = { ...lastProgress, total: evt.total ?? dedupKeys.length };
+          showEmailExportProgress({ ...lastProgress, startedAt });
+        } else if (type === "progress") {
+          lastProgress = {
+            processed: evt.processed ?? lastProgress.processed,
+            total: evt.total ?? lastProgress.total,
+            exported: evt.exported ?? lastProgress.exported,
+            imagesSaved: evt.imagesSaved ?? lastProgress.imagesSaved,
+            subject: evt.subject || "",
+          };
+          showEmailExportProgress({ ...lastProgress, startedAt });
+        } else if (type === "phase") {
+          showEmailExportProgress({ ...lastProgress, phaseText: evt.message || "마무리 중…", subject: "", startedAt });
+        }
+      },
+    );
+    renderEmailExportResult(result);
+    const exportedPaths = result.exportedPaths || [];
+    const exportedByKey = result.exportedByKey || {};
     const exportedSet = new Set(exportedPaths);
     for (const msg of state.emailMessages) {
       const savedRel = exportedByKey[msg.dedupKey];
@@ -2681,7 +2774,7 @@ async function exportSelectedEmails(openInWikiTab = false) {
     state.emailSelected.clear();
     renderEmailMessageList();
     await Promise.allSettled([refreshFiles(), refreshRawBoard()]);
-    showToast(`이메일 ${res.body.exported || 0}통 저장 완료 (이미지 ${res.body.imagesSaved || 0}장)`);
+    showToast(`이메일 ${result.exported || 0}통 저장 완료 (이미지 ${result.imagesSaved || 0}장)`);
     if (openInWikiTab && exportedSet.size && !$("tab-ingest").disabled) {
       state.selectedRaw = new Set(exportedSet);
       previewSelection = true;
@@ -2694,6 +2787,7 @@ async function exportSelectedEmails(openInWikiTab = false) {
   } finally {
     state.emailBusy = false;
     activeBtn.textContent = originalLabel;
+    $("email-export-progress-wrap").hidden = true;
     updateEmailControls();
   }
 }

@@ -347,6 +347,14 @@
                 이미지 텍스트 OCR 추출
               </label>
             </div>
+            <div id="email-export-progress-wrap" class="email-export-progress" hidden>
+              <div class="email-progress-head">
+                <span id="email-export-progress-label" role="status">저장 준비 중…</span>
+                <span id="email-export-progress-eta" class="doc-meta"></span>
+              </div>
+              <progress id="email-export-progress-bar" max="100" value="0" aria-labelledby="email-export-progress-label"></progress>
+              <p id="email-export-progress-current" class="doc-meta"></p>
+            </div>
             <div id="email-export-actions" class="card-actions">
               <button id="email-export-btn" class="btn-secondary" type="button" disabled>선택한 메일 raw/에 저장</button>
               <button id="email-export-wiki-btn" class="btn-primary" type="button" disabled>저장 후 위키 파일 추가에서 열기 →</button>

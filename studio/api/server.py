@@ -1644,7 +1644,8 @@ def _make_handler(app: StudioServerApp):
                     "messages": previews,
                     "errors": fetch_errors,
                 })
-            if route == "/api/v2/outlook/export":
+            if route in {"/api/v2/outlook/export", "/api/v2/outlook/export/stream"}:
+                stream_mode = route.endswith("/stream")
                 body = self._read_json_body()
                 if body is None:
                     return
@@ -1678,6 +1679,16 @@ def _make_handler(app: StudioServerApp):
                     dest_dir, rel_dir = _outlook_destination(app.workspace_root, folder, subdir_override)
                 except ValueError as exc:
                     return self._send_json({"error": str(exc)}, code=400)
+
+                expected_total = len(dedup_keys) if dedup_keys is not None else limit
+                if stream_mode:
+                    self._start_sse()
+                    self._send_sse_event("start", {"total": expected_total, "outputRelDir": rel_dir})
+
+                def _emit_progress(info: dict[str, Any]) -> None:
+                    if stream_mode:
+                        self._send_sse_event("progress", {**info, "total": expected_total})
+
                 try:
                     with app._outlook_lock, app.create_outlook_service() as svc:
                         stream = svc.iter_messages(
@@ -1694,13 +1705,23 @@ def _make_handler(app: StudioServerApp):
                             save_images=save_images,
                             min_image_bytes=min_img,
                             enable_ocr=enable_ocr,
+                            on_progress=_emit_progress if stream_mode else None,
                         )
                         fetch_errors = list(svc.fetch_errors)
                 except FileNotFoundError as exc:
+                    if stream_mode:
+                        self._send_sse_event("error", {"error": str(exc)})
+                        return
                     return self._send_json({"error": str(exc)}, code=404)
                 except RuntimeError as exc:
+                    if stream_mode:
+                        self._send_sse_event("error", {"error": str(exc)})
+                        return
                     return self._send_json({"error": str(exc)}, code=503)
                 except (OSError, ValueError) as exc:
+                    if stream_mode:
+                        self._send_sse_event("error", {"error": str(exc)})
+                        return
                     return self._send_json({"error": str(exc)}, code=400)
 
                 payload = result.to_dict()
@@ -1725,7 +1746,12 @@ def _make_handler(app: StudioServerApp):
                 payload["exportedPaths"] = exported_rel
                 payload["exportedByKey"] = exported_rel_by_key
                 if payload["exported"] > 0:
+                    if stream_mode:
+                        self._send_sse_event("phase", {"phase": "indexing", "message": "검색 색인 갱신 중…"})
                     _refresh_after_intake(app.workspace_root, payload)
+                if stream_mode:
+                    self._send_sse_event("done", payload)
+                    return
                 return self._send_json(payload, code=200)
             if route == "/api/v2/ingest/cancel":
                 body = self._read_json_body()
