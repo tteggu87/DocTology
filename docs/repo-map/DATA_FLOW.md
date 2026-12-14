@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Data flow
 
+[Chat](../../studio/graphs/chat_graph.py) assigns source IDs to the documents actually opened in the current turn. [Citation verification](../../studio/core/citations.py) expands explicit IDs and checks locations against those excerpts. [Conversation storage](../../studio/core/store.py) associates read paths and search metrics with each assistant message separately from verified citations.
+
 [Studio v2](../../studio/README.md) checks the current source path, digest, extraction status and board status before transferring a health finding to the selection. The user starts drafting separately. A stop request waits for active calls and retains completed unit drafts. Resume validates inputs and regenerates merges. A successful publication refreshes any existing health report.
 
 `source skill directories -> manage_skills install -> target skill root`

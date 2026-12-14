@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+[Studio v2 chat](../studio/graphs/chat_graph.py) accepts manual reasoning levels for private model aliases. Read documents have turn-local source IDs. An explicit citation still needs a matching excerpt and current file hash. Raw-only wiki workspaces can show direct scan coverage and unverified reads separately from verified citations. Newly saved answers retain that distinction on reopen.
+
 On Windows, [model verification](../.agents/skills/llm-wiki-bootstrap/scripts/wiki_retrieval.py) compares consistent path and handle metadata and retains content verification. Wiki query readiness checks the existing corpus digest. [Studio discovery](../runtime/wiki_dashboard_index.py), raw indexing, document caches and [supplemental vectors](../studio/core/extra_index.py) detect same-size edits with restored modification times. Older discovery stamps refresh on the next index update. The passive dashboard SQLite indicator still reports stat-level freshness.
 
 The [Windows source launcher](../Studio-v2.bat) opens its own dynamically assigned loopback port unless overridden. Each server holds its launch-time UI files to avoid mixing API and browser versions during an update. [Browser startup](../studio/web/app.js) reads workspace identity and graph availability with the session token. Optional lint actions, engine probes and panel refreshes run separately. Essential startup failures offer a reload link. The [Windows browser check](../packaging/smoke_windows_launcher.py) exercises the BAT handoff to Edge.

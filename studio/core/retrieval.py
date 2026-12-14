@@ -846,6 +846,9 @@ class UnifiedRetrieval:
                     lexical_score=score,
                 )
 
+        # Local full-text scanning is separate from SQL/vector candidate discovery
+        # and from the much smaller LLM excerpt budget.
+        trace.update(scanCount=scanned_count, scanTotal=len(ordered_paths), scanLimit=max_scan_files)
         if not terms:
             ranked_list = sorted(lexical_candidates.values(), key=lambda item: (-item.score, item.path))
             if len(ranked_list) > limit:

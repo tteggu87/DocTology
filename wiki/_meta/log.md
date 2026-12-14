@@ -7,6 +7,8 @@ updated: 2026-12-14
 
 # Maintenance log
 
+- 2026-12-14 — [Studio v2](../../studio/README.md) added generic manual reasoning levels, explicit source IDs, raw citation location checks and per-answer read history with direct scan counts.
+
 - 2026-12-14 — [Windows retrieval](../../docs/SKILLS_INTEGRATION.md) now compares ONNX file identities consistently across path and handle checks and verifies document digests when file size and modification time are unchanged.
 
 - 2026-12-14 — [Studio v2 browser startup](../../studio/README.md) now isolates the Windows launcher port and optional health actions, with a visible retry path for failed script loads or session timeouts.

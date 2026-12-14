@@ -9,7 +9,7 @@ import uuid
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
-from studio.core.citations import CitationIndex, answer_links
+from studio.core.citations import CitationIndex, answer_links, normalize_citations, source_ids
 from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
@@ -156,11 +156,13 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "verify_citations"}))
+        provisional = state.draft_answer
         self.verify_citations(state, ctx["excerpts"])
         self._emit(
             GraphEvent(
                 "citations",
                 {
+                    **({"answer": state.draft_answer} if state.draft_answer != provisional else {}),
                     "verified": state.verified_citations,
                     "invalidated": state.invalidated_citations,
                     "warnings": state.warnings,
@@ -188,8 +190,10 @@ class WikiChatGraph:
         inv = self.retrieval.inventory() if inventory is None else inventory
         result = self.retrieval.search(state.query, limit=8, scope="all", inventory=inv)
         state.warnings.extend(result.warnings)
-        if result.metadata.get("scanLimited"):
-            state.warnings.append("본문 검색 범위가 제한되어 일부 문서의 내용을 확인하지 못했습니다.")
+        if result.metadata.get("scanLimited") and (state.intent == "overview" or not result.metadata.get("onnxUsed")):
+            count = result.metadata.get("scanCount")
+            scope = f"{len(inv):,}개 중 {count:,}개 문서" if isinstance(count, int) else "일부 문서"
+            state.warnings.append(f"본문 검색 범위 제한 · {scope}의 본문만 직접 검색했습니다.")
         sources: dict[str, list[str]] = {}
         for cand in result.candidates:
             labels = sources.setdefault(cand.path, [])
@@ -245,7 +249,8 @@ class WikiChatGraph:
                 lanes["scan"] = int(lanes.get("scan", 0)) + 1
 
         meta = getattr(result, "metadata", None) or {}
-        for key in ("onnxUsed", "passageHits", "searchProfile", "searchProfileLabel"):
+        for key in ("onnxUsed", "passageHits", "searchProfile", "searchProfileLabel",
+                    "scanLimited", "scanCount", "scanTotal", "scanLimit"):
             if key in meta:
                 state.retrieval_usage[key] = meta[key]
         if meta.get("fusionMode"):
@@ -378,8 +383,9 @@ class WikiChatGraph:
         for receipt in excerpts.values():
             grouped.setdefault(receipt.excerpt_sha256, []).append(receipt)
         context_blocks = []
+        labels_by_path = {path: label for label, path in source_ids(excerpts).items()}
         for group in grouped.values():
-            labels = "\n".join(f"=== {r.path} (title: {r.title}) ===" for r in group)
+            labels = "\n".join(f"=== {r.path} (title: {r.title}) === [{labels_by_path[r.path]}]" for r in group)
             context_blocks.append(f"{labels}\n{group[0].excerpt}")
         context_text = "\n\n".join(context_blocks) if context_blocks else "(읽은 문서 없음)"
 
@@ -387,10 +393,11 @@ class WikiChatGraph:
             "You are DocTology Wiki Studio assistant. Answer strictly from the provided read documents. "
             "Earlier turns may be truncated. Use them only to interpret the current question. "
             "Only document excerpts in the final user message count as evidence. "
-            "Cite each claim inline using Markdown links `[Title](relative/path.md)`. "
-            "Use a separate link for every cited heading, page, slide or sheet. "
-            "Include a fragment only if you see the exact heading in that excerpt "
-            "(e.g. #page-2 for Page 2, #section-2 for Section 2). Never infer page numbers. "
+            "After each supported claim copy its source ID exactly, e.g. [S1]. "
+            "Use only IDs in the current excerpt labels, never bare numbers or IDs from history. "
+            "If a precise location is needed, use a Markdown link `[Title](<relative/path.md#heading>)` "
+            "only for an exact visible heading. Never infer a page, line, chunk or section number. "
+            "For a raw document without a matching heading use its source ID alone. "
             "Never invent paths or claims not supported by the read excerpts. "
             "Explicitly identify any part of the question the excerpts do not answer. "
             "If the evidence is insufficient, say so and ask for a relevant source. Do not guess."
@@ -449,6 +456,7 @@ class WikiChatGraph:
         verified: list[dict] = []
         invalidated: list[dict] = []
         checked: dict[str, tuple[CitationIndex | None, str]] = {}
+        state.draft_answer = normalize_citations(state.draft_answer, excerpts, self.retrieval.workspace_root)
         for (path, anchor), claims in answer_links(state.draft_answer).items():
             receipt = excerpts.get(path)
             entry = {"path": path, "anchor": anchor, "claim": claims[0] if claims else "", "claims": claims}
@@ -479,7 +487,7 @@ class WikiChatGraph:
             warning = {
                 "not_read": "읽지 않은 경로 인용 제외",
                 "content_changed": "인용 문서가 읽기 이후 변경되어 무효화되었습니다",
-                "anchor_unresolved": "인용 위치를 찾을 수 없습니다",
+                "anchor_unresolved": "문서는 읽었지만 답변이 지정한 제목·쪽·행을 확인할 수 없어 인용에서 제외했습니다",
                 "anchor_ambiguous": "동일한 제목이 여러 곳에 있어 인용 위치가 모호합니다",
                 "anchor_not_read": "읽은 범위 밖의 위치입니다",
                 "extraction_unverified": "원본과 추출본의 일치 여부를 확인할 수 없습니다",
@@ -494,7 +502,8 @@ class WikiChatGraph:
                 check["citationStatus"] = "abstained"
             elif not verified:
                 check["citationStatus"] = "invalid" if invalidated else "uncited"
-                state.warnings.append("답변에서 확인 가능한 인용이 없습니다. 답변 내용을 원문과 대조해 주세요.")
+                if not invalidated:
+                    state.warnings.append("답변에 확인 가능한 인용 표시가 없습니다. 읽은 문서 목록에서 원문을 확인하세요.")
             else:
                 check["citationStatus"] = "partial" if invalidated else "verified"
         state.status = "completed"

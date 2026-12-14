@@ -850,6 +850,12 @@ function appendUsageBar(container, usage) {
   );
   if (usage.onnxUsed === false) add("ONNX 후보 미사용");
   else if (usage.onnxUsed === true || lanes.onnx > 0 || semantic) add("ONNX 후보 사용", "usage-lane-onnx");
+  if (usage.scanLimited && Number.isInteger(usage.scanCount) && Number.isInteger(usage.scanTotal)) {
+    const scope = element("details");
+    scope.append(element("summary", `본문 직접 검색 ${usage.scanCount.toLocaleString("ko-KR")}/${usage.scanTotal.toLocaleString("ko-KR")}개`),
+      element("p", "검색 후보를 우선해 본문을 직접 검색한 문서 수입니다. 벡터 색인 범위와 답변에 사용한 발췌 수는 별도로 집계합니다."));
+    bar.append(scope);
+  }
   if (usage.passageHits > 0) add(`긴 문서 구간 후보 ${usage.passageHits}건`);
   const mode = { vector_backbone: "벡터 중심", lexical_blend: "혼합 검색", lexical_only: "키워드 검색" };
   if (mode[usage.fusionMode]) add(mode[usage.fusionMode]);
@@ -1079,6 +1085,7 @@ function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
   state.readPaths = [...new Set([...paths, ...state.citedPaths])];
   renderGraphPanel();
   $("reference-count").textContent = String(receipts.length);
+  $("reference-reads").textContent = paths.length ? ` · 읽은 문서 ${state.readPaths.length}개` : "";
   $("receipts-panel").hidden = !receipts.length;
   $("reference-prompt").hidden = Boolean(receipts.length);
   $("reference-prompt").textContent = hasAnswer
@@ -1107,7 +1114,8 @@ function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
   const other = state.readPaths.filter(path => !state.citedPaths.includes(path));
   const disclosure = $("uncited-disclosure");
   disclosure.hidden = !other.length;
-  disclosure.querySelector("summary").textContent = `읽었지만 인용하지 않은 문서 ${other.length}개`;
+  disclosure.open = !receipts.length && other.length > 0 && !state.isStreaming;
+  disclosure.querySelector("summary").textContent = `읽은 문서 ${other.length}개 · 인용 미확인`;
   disclosure.querySelector("ul").replaceChildren(...other.map(path => {
     const row = element("li");
     row.append(actionButton(path, () => openDocument(path), "read-path"));
@@ -1382,7 +1390,11 @@ function traceSummary(readPaths, receipts) {
   const paths = [...new Set(readPaths)];
   details.append(element("summary", `검색 완료 · 문서 ${paths.length}개 읽음 · 검증 인용 ${receipts.length}개`));
   const list = element("ul");
-  for (const path of paths) list.append(element("li", path));
+  for (const path of paths) {
+    const row = element("li");
+    row.append(actionButton(path, () => openDocument(path), "read-path"));
+    list.append(row);
+  }
   if (paths.length) details.append(list);
   else details.append(element("p", "읽은 문서가 없습니다."));
   return details;
@@ -1419,7 +1431,7 @@ function nearChatBottom(chat) {
   return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 90;
 }
 
-function appendMessageElement(role, content, receipts = [], warnings = [], readPaths) {
+function appendMessageElement(role, content, receipts = [], warnings = [], readPaths, usage) {
   const container = $("chat-messages");
   const follow = nearChatBottom(container);
   const empty = container.querySelector(".empty-state");
@@ -1479,6 +1491,7 @@ function appendMessageElement(role, content, receipts = [], warnings = [], readP
     box.append(citationRow(receipts));
   }
 
+  if (role === "assistant" && usage) appendUsageBar(box, usage);
   if (warnings && warnings.length) {
     for (const w of warnings) {
       const warnEl = document.createElement("div");
@@ -1514,7 +1527,7 @@ async function loadConversation(convId) {
     $("stream-status").classList.add("hidden");
     let lastAnswer;
     for (const m of conv.messages || []) {
-      const message = appendMessageElement(m.role, m.content, m.receipts, m.warnings, m.readPaths);
+      const message = appendMessageElement(m.role, m.content, m.receipts, m.warnings, m.readPaths, m.retrievalUsage);
       if (m.role === "assistant") lastAnswer = message;
     }
     updatePromoteButtonVisibility();
@@ -1685,6 +1698,11 @@ async function sendChatMessage(query) {
         renderGraphPanel();
         if (follow) jumpChat(true);
       } else if (eventType === "citations") {
+        // The server resolves explicit source IDs to this turn's read paths.
+        if (typeof payload.answer === "string") {
+          accumulated = payload.answer;
+          assistantUi.evidence.content = accumulated;
+        }
         invalidated = payload.invalidated || [];
         verifiedReceipts = payload.verified || [];
         warnings = payload.warnings || [];

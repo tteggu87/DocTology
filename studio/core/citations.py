@@ -2,16 +2,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 import hashlib
 import json
 import re
 import unicodedata
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
-from studio.core.extractors import CONVERTIBLE_SOURCE_EXTS, legacy_pdf_preview, parse_original_source_meta
+from studio.core.extractors import (
+    CONVERTIBLE_SOURCE_EXTS, companion_extracted_relpath, extraction_issues, legacy_pdf_preview,
+    parse_original_source_meta,
+)
 from studio.core.retrieval import ReadReceipt
 
 _LINK = re.compile(r"(?<![!\\])\[[^\]\n]+\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\n]*\))+))\)")
+# A turn-local source ID avoids asking a model to transcribe a long raw filename.
+# Bracketed numbers, code, images, and link labels are not source IDs.
+_TARGET = re.compile(
+    r"(?P<ticks>`+).*?(?P=ticks)|"
+    r"(?<![!\\\[])\[(?P<source>S[1-9]\d{0,2})\](?![\](\[:#])|"
+    r"(?<![!\\])\[(?P<label>[^\]\n]+)\]\((?:<(?P<angle>[^>\n]+)>|(?P<plain>(?:[^()\n]|\([^()\n]*\))+))\)"
+)
+_LINE_REF = re.compile(r"L([1-9][0-9]{0,7})(?:-L?([1-9][0-9]{0,7}))?", re.I)
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _FRONTMATTER = re.compile(r"\A\ufeff?---\r?\n.*?\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -55,6 +67,67 @@ def _lines(text: str):
                 fence = ""
         yield offset, number, line, in_code
         offset += len(raw)
+
+
+def source_ids(excerpts: dict[str, ReadReceipt]) -> dict[str, str]:
+    return {f"S{i}": path for i, path in enumerate(excerpts, 1)}
+
+
+def normalize_citations(answer: str, excerpts: dict[str, ReadReceipt], root: Path) -> str:
+    """Expand only explicit references. The resulting links still require full verification."""
+    ids = source_ids(excerpts)
+    aliases: dict[str, str] = {}
+
+    def expand(match: re.Match) -> str:
+        if match["ticks"]:
+            return match[0]
+        if match["source"]:
+            path = ids.get(match["source"])
+            return f"[출처](<{quote(path)}>)" if path else match[0]
+        target = (match["angle"] or match["plain"]).strip()
+        raw_path, _, raw_anchor = target.partition("#")
+        try:
+            path = unquote(raw_path, errors="strict").replace("\\", "/").removeprefix("./")
+            anchor = unquote(raw_anchor, errors="strict")
+        except UnicodeDecodeError:
+            return match[0]
+        if path not in excerpts and path.startswith("raw/") and Path(path).suffix.lower() in CONVERTIBLE_SOURCE_EXTS:
+            # Only exact original/companion pairs are admissible. Never match by basename.
+            companion = companion_extracted_relpath(path)
+            if companion in excerpts and path not in aliases:
+                aliases[path] = companion if not extraction_issues(root, companion) else path
+            path = aliases.get(path, path)
+        if path not in excerpts:
+            return match[0]
+        # Ordinary Markdown links need no rewrite. Repair naked spaces, escaped
+        # Windows separators and original filenames without dropping any fragment.
+        if path == unquote(raw_path) and (match["angle"] or not any(ch.isspace() for ch in target)):
+            return match[0]
+        fragment = "#" + quote(anchor) if anchor else ""
+        return f"[{match['label']}](<{quote(path)}{fragment}>)"
+
+    replacements = []
+    start = 0
+    for offset, _, line, code in _lines(answer):
+        if code or "[" not in line:
+            continue
+        normalized = _TARGET.sub(expand, line)
+        if normalized != line:
+            replacements.extend((answer[start:offset], normalized))
+            start = offset + len(line)
+    return "".join([*replacements, answer[start:]])
+
+
+def _marker_alias(key: str) -> str:
+    """Equivalent spellings only. A slide, sheet or section is never a PDF page."""
+    for label, names in (("page", "p|page|쪽|페이지"), ("slide", "slide|슬라이드"),
+                         ("section", "section|섹션"), ("sheet", "sheet|시트")):
+        match = re.fullmatch(rf"(?:{names})-?0*([1-9][0-9]{{0,8}})", key)
+        if not match:
+            match = re.fullmatch(rf"0*([1-9][0-9]{{0,8}})-?(?:{names})", key)
+        if match:
+            return label + "-" + match[1]
+    return key
 
 
 def answer_links(answer: str) -> dict[tuple[str, str], list[str]]:
@@ -161,6 +234,7 @@ class CitationIndex:
         body_start = frontmatter.end() if frontmatter else 0
         current = ""
         self.boundaries: list[_Heading] = []
+        self.complete_lines: set[int] = set()
         for offset, number, line, in_code in _lines(text):
             if offset < body_start:
                 continue
@@ -180,6 +254,8 @@ class CitationIndex:
             cleaned = visible.strip()
             if cleaned and not re.fullmatch(r"[|\-\s:*]+", cleaned):
                 self.lines.append(_Line(cleaned, offset + left + visible.index(cleaned), number, current))
+                if start <= offset and offset + len(line) <= end and not in_code:
+                    self.complete_lines.add(number)
 
     def _valid_page(self, key: str) -> bool:
         match = _PAGE.fullmatch(key)
@@ -208,7 +284,17 @@ class CitationIndex:
         key = _slug(anchor)
         lines = self.lines
         heading = ""
-        if anchor:
+        line_ref = _LINE_REF.fullmatch(anchor) if key not in self.headings else None
+        if line_ref:
+            first, last = int(line_ref[1]), int(line_ref[2] or line_ref[1])
+            if last < first or last - first >= len(self.complete_lines):
+                return {}, "anchor_unresolved"
+            if not all(i in self.complete_lines for i in range(first, last + 1)):
+                return {}, "anchor_not_read"
+            lines = [line for line in lines if first <= line.number <= last]
+        elif anchor:
+            if key not in self.headings:
+                key = _marker_alias(key)
             matches = self.headings.get(key, [])
             if not key or not matches or not self._valid_page(key):
                 return {}, "anchor_unresolved"
@@ -235,7 +321,7 @@ class CitationIndex:
             return len(hits) * 3 + len(heading_hits), sum(map(len, hits))
 
         best = max(lines, key=score)
-        if not anchor and self._valid_page(_slug(best.heading)):
+        if (not anchor or line_ref) and self._valid_page(_slug(best.heading)):
             heading = best.heading
         first = 0
         if len(best.text) > 240:
