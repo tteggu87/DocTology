@@ -98,6 +98,7 @@ class LLMSettingsTest(unittest.TestCase):
         self.assertEqual(self.request("llm/reasoning", {**query, "reasoningFormat": "wrong"})[0], 400)
         self.assertFalse(self.remote.requests)
         for mode, level, fields in (
+            ("effort", "max", {"reasoning_effort": "max"}),
             ("qwen", "medium", {"enable_thinking": True, "thinking_budget": 4096}),
             ("vllm", "off", {"chat_template_kwargs": {"enable_thinking": False}}),
             ("deepseek", "max", {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}),
@@ -110,6 +111,18 @@ class LLMSettingsTest(unittest.TestCase):
                 self.assertEqual(self.request("chat/stream", {"query": "summary"})[0], 200)
                 sent = self.remote.requests[-1][2]
                 self.assertEqual({key: sent[key] for key in fields}, fields)
+                if mode == "effort":
+                    self.assertEqual(load_llm_config(self.root)["defaultReasoningEffort"], "effort:max")
+                    override = {"reasoningEffort": "effort:max", "model": "qwen3-32b"}
+                    _, run = self.request("ingest/start", {
+                        **override, "sourcePaths": ["raw/note.md"], "requireReview": True,
+                    })
+                    self.assertEqual(run["status"], "interrupted")
+                    self.assertEqual(run["reasoning_effort"], "effort:max")
+                    payload = self.remote.requests[-1][2]
+                    self.assertEqual(payload["reasoning_effort"], "max")
+                    self.assertNotIn("thinking_budget", payload)
+                    self.assertNotIn("enable_thinking", payload)
         self.assertEqual(self.request("llm/config", {"reasoningFormat": "invalid"})[0], 400)
         self.assertEqual(self.request("llm/config")[1]["reasoningFormat"], "deepseek")
         config = self.request("llm/config", {"defaultModel": "other"})[1]

@@ -2925,23 +2925,44 @@ const reasoningHints = {
 const effortLabels = { none: "끄기", off: "끄기", on: "켜기", minimal: "최소", low: "낮음", medium: "중간",
   high: "높음", xhigh: "매우 높음", max: "최대" };
 const budgetLabels = { low: "1,024", medium: "4,096", high: "8,192" };
+const manualEfforts = ["low", "medium", "high", "max"];
+const manualEffortHint = "범용 수동은 선택한 값을 reasoning_effort로 보냅니다. 서버가 지원하는 레벨만 선택하세요.";
 
-function setEffortOptions(select, profile, preferred) {
+function setEffortOptions(select, profile, preferred, allowManual = false) {
   const levels = profile?.reasoningEfforts || [];
   const mode = profile?.reasoningFormat;
   const prefix = mode && mode !== "auto" ? mode + ":" : "";
   const options = levels.map(level => {
     const title = Object.hasOwn(effortLabels, level) ? effortLabels[level] : level;
     const budget = mode === "qwen" && budgetLabels[level];
-    return new Option(budget ? title + " · " + budget + " 토큰" : title, prefix + level);
+    const label = mode === "effort" && title !== level ? title + " · " + level : title;
+    return new Option(budget ? title + " · " + budget + " 토큰" : label, prefix + level);
   });
-  select.replaceChildren(new Option(levels.length || !profile ? "기본" : mode === "off" ? "사용 안 함" : "미확인", ""), ...options);
+  select.replaceChildren(new Option(levels.length || !profile || allowManual ? "기본" : mode === "off" ? "사용 안 함" : "미확인", ""), ...options);
   const match = options.find(option => option.value === preferred || option.value === prefix + preferred);
-  if (!match && !profile && preferred) select.add(new Option(preferred, preferred));
-  select.disabled = !levels.length && Boolean(profile || !preferred);
-  select.value = match?.value || (!profile && preferred) || "";
+  let value = match?.value;
+  if (allowManual) {
+    // Manual choices are overrides, never evidence of server support. Preserve
+    // the prefix if catalog discovery completes after a selection was made.
+    const group = document.createElement("optgroup");
+    group.label = "범용 수동 · reasoning_effort";
+    for (const level of manualEfforts) {
+      const key = "effort:" + level;
+      if (preferred === key) value = key;
+      if (levels.includes(level) && (mode === "effort" || (!mode && preferred !== key))) continue;
+      group.append(new Option("수동 · " + level, key));
+    }
+    if (group.children.length) select.append(group);
+  }
+  if (!value && !profile && preferred) {
+    select.add(new Option(preferred, preferred));
+    value = preferred;
+  }
+  select.disabled = !levels.length && !allowManual && Boolean(profile || !preferred);
+  select.value = value || "";
   select.title = reasoningHints[mode] || (levels.length ? reasoningHints.effort :
     "사내 별칭을 쓰는 경우 API 설정에서 기본 모델의 추론 요청 방식을 선택하세요.");
+  if (allowManual) select.title = (levels.length ? select.title + " " : "") + manualEffortHint;
   return select.value;
 }
 
@@ -2968,7 +2989,8 @@ async function renderReasoning(select, model, id, format, preferred, apply) {
       profile = null;
     }
   }
-  apply(setEffortOptions(select, profile, preferred), profile);
+  const allowManual = !state.legacyServer && Boolean(id) && format === "auto" && select === $("reasoning-effort-select");
+  apply(setEffortOptions(select, profile, preferred, allowManual), profile);
 }
 
 function renderComposerModel(preferred, editing = false) {
@@ -2982,7 +3004,8 @@ function renderComposerModel(preferred, editing = false) {
   const effort = $("reasoning-effort-select");
   void renderReasoning(effort, model, id, format, preferred, (value, profile) => {
     state.reasoningEffort = value;
-    $("reasoning-setup-btn").hidden = state.legacyServer || !id || profile === undefined || !effort.disabled || format !== "auto";
+    $("reasoning-setup-btn").hidden = state.legacyServer || !id || profile === undefined ||
+      Boolean(profile?.reasoningEfforts?.length) || format !== "auto";
   });
 }
 
@@ -3045,7 +3068,7 @@ function renderDraftModel(preferred) {
     const facts = [];
     if (model?.ownedBy) facts.push("제공자 " + model.ownedBy);
     if (model?.contextLength) facts.push("컨텍스트 " + model.contextLength.toLocaleString("ko-KR") + " 토큰");
-    if (id) facts.push(select.title);
+    if (id) facts.push(format === "effort" ? manualEffortHint : select.title);
     if (profile?.defaultReasoningEffort) facts.push("서버 기본값 " + profile.defaultReasoningEffort);
     $("llm-model-capabilities").textContent = facts.join(" · ");
   });
@@ -3797,6 +3820,11 @@ $("reasoning-setup-btn").addEventListener("click", async () => {
   if (id && id !== $("llm-custom-model").value) {
     $("llm-custom-model").value = id;
     renderDraftCatalog(catalogStatus, "");
+  }
+  if (state.reasoningEffort.startsWith("effort:")) {
+    settingsDraft.formatEdited = true;
+    $("llm-reasoning-format").value = "effort";
+    renderDraftModel(state.reasoningEffort);
   }
   $("llm-reasoning-format").focus();
 });

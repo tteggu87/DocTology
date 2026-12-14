@@ -11,8 +11,10 @@ from typing import Any
 
 
 _QWEN_BUDGET = {"low": 1024, "medium": 4096, "high": 8192}
+_INFERRED_EFFORTS = ("low", "medium", "high")
 _LEVELS = {
-    "effort": ("low", "medium", "high"),
+    # Only explicit manual mode or an advertised catalog level offers max.
+    "effort": (*_INFERRED_EFFORTS, "max"),
     "deepseek": ("off", "low", "high", "max"),
     "thinking": ("off", "on"),
     "qwen": ("off", "on", *_QWEN_BUDGET),
@@ -103,7 +105,7 @@ def reasoning_profile(item: dict[str, Any], model_id: str, format_name: str = "a
                 mode = "effort"
         elif any(obj.get(key) is True for obj in (item, caps)
                  for key in ("supports_reasoning_effort", "reasoning_effort")):
-            levels = list(_LEVELS["effort"])
+            levels = list(_INFERRED_EFFORTS)
             if inferred != "off":
                 mode = "effort"
         elif fallback:
@@ -112,7 +114,7 @@ def reasoning_profile(item: dict[str, Any], model_id: str, format_name: str = "a
         elif any(flag is True for flag in flags) or re.search(
             r"(?<![a-z0-9])(?:o[134]|gpt-[56])(?![a-z0-9])", model_id, re.I
         ):
-            levels = list(_LEVELS["effort"])
+            levels = list(_INFERRED_EFFORTS)
     profile = {"supportsReasoningEffort": bool(levels), "reasoningEfforts": levels,
                "defaultReasoningEffort": default if default in levels else ""}
     if mode != "auto":

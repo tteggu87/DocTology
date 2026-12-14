@@ -1,6 +1,8 @@
 """Reasoning provider contracts tested against a loopback, ID-only inference server."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import subprocess
 from threading import Thread
 import unittest
 
@@ -9,6 +11,68 @@ from studio.core.reasoning import reasoning_fields, reasoning_profile
 
 
 class ReasoningTest(unittest.TestCase):
+    def test_generic_manual_effort_is_independent_of_model_and_catalog(self):
+        unavailable = {"supports_reasoning_effort": False}
+        for model in ("internal-v1", "qwen3-8b", "deepseek-v4-pro"):
+            with self.subTest(model=model):
+                self.assertFalse(reasoning_profile(unavailable, model)["supportsReasoningEffort"])
+                profile = reasoning_profile(unavailable, model, "effort")
+                self.assertEqual(profile["reasoningEfforts"], ["low", "medium", "high", "max"])
+                for level in profile["reasoningEfforts"]:
+                    self.assertEqual(reasoning_fields(model, "effort:" + level), {"reasoning_effort": level})
+                self.assertEqual(reasoning_fields(model, "", "effort"), {})
+
+    def test_composer_offers_overrides_without_claiming_catalog_support(self):
+        script = r"""
+import assert from "node:assert/strict";
+import fs from "node:fs";
+const src = fs.readFileSync("studio/web/app.js", "utf8");
+class Option {
+  constructor(text, value) { Object.assign(this, {text, value}); }
+}
+class Control {
+  children = [];
+  replaceChildren(...items) { this.children = items; }
+  append(option) { this.children.push(option); }
+  add(option) { this.append(option); }
+  get values() { return this.children.flatMap(node => node.values || [node.value]); }
+}
+const composer = new Control();
+const draft = new Control();
+const state = {legacyServer: false};
+const profile = JSON.parse(process.argv[2]);
+const render = Function("state", "$", "document", "Option", "apiPost",
+  src.slice(src.indexOf("const reasoningHints ="), src.indexOf("function renderComposerModel(")) +
+  "\nreturn renderReasoning;")(state, () => composer, {createElement: () => new Control()}, Option,
+    async (_url, payload) => ({ok:true, body:payload.reasoningFormat === "effort" ? profile : {reasoningEfforts:[]}}));
+const manual = profile.reasoningEfforts.map(x => "effort:" + x);
+const unsupported = {supportsReasoningEffort:false, reasoningEfforts:[]};
+for (const model of [undefined, unsupported]) {
+  await render(composer, model, "alias", "auto", "", () => {});
+  assert.equal(composer.disabled, false);
+  assert.equal(composer.value, "");
+  assert.deepEqual(composer.values, ["", ...manual]);
+}
+await render(composer, {reasoningFormat:"qwen", reasoningEfforts:["off", "low"]},
+             "Qwen3", "auto", "effort:max", () => {});
+assert.equal(composer.value, "effort:max");
+assert.ok(composer.values.includes("qwen:low"));
+await render(composer, {reasoningEfforts:["low", "high"]}, "alias", "auto", "effort:high", () => {});
+assert.equal(composer.value, "effort:high");
+assert.ok(composer.values.includes("effort:high"));
+await render(draft, unsupported, "alias", "auto", "", () => {});
+assert.equal(draft.disabled, true);
+await render(draft, unsupported, "alias", "effort", "effort:max", () => {});
+assert.equal(draft.value, "effort:max");
+assert.deepEqual(draft.values, ["", ...manual]);
+state.legacyServer = true;
+await render(composer, unsupported, "alias", "auto", "", () => {});
+assert.equal(composer.disabled, true);
+"""
+        profile = reasoning_profile({}, "alias", "effort")
+        subprocess.run(["node", "--input-type=module", "-", json.dumps(profile)], check=True,
+                       input=script, text=True, cwd=Path(__file__).resolve().parents[1], timeout=10)
+
     def test_id_inference_is_conservative(self):
         for model, expected in [
             ("internal/DeepSeek-V4.1-Flash-Q4", ["off", "low", "high", "max"]),
