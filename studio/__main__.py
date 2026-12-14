@@ -105,10 +105,16 @@ def main(argv: list[str] | None = None) -> int:
     base_url = saved.get("baseUrl", os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"))
     model = saved.get("defaultModel", os.environ.get("STUDIO_MODEL", "gpt-4o-mini"))
     effort = saved.get("defaultReasoningEffort", os.environ.get("STUDIO_REASONING_EFFORT", ""))
+    reasoning_format = saved.get("reasoningFormat", "auto")
+    if ((args.base_url is not None and args.base_url != base_url) or
+            (args.model is not None and args.model != model)):
+        if reasoning_format != "auto" or ":" in effort:
+            reasoning_format, effort = "auto", ""
     llm = OpenAICompatibleClient(
         base_url=base_url if args.base_url is None else args.base_url,
         api_key=saved.get("apiKey", os.environ.get("OPENAI_API_KEY", "")),
         default_model=model if args.model is None else args.model,
+        reasoning_format=reasoning_format,
         default_reasoning_effort=effort if args.reasoning_effort is None else args.reasoning_effort,
     )
     overridden = any(value is not None for value in (args.base_url, args.model, args.reasoning_effort))

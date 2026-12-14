@@ -86,6 +86,36 @@ class LLMSettingsTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_typed_profiles_and_gateway_aliases_use_local_policy(self):
+        url = self.provider()
+        self.studio(OpenAICompatibleClient(url, default_model="corp-private"))
+        (self.root / "wiki").mkdir()
+        (self.root / "raw").mkdir()
+        (self.root / "raw/note.md").write_text("# Heading\nOne source.\n", encoding="utf-8")
+        query = {"model": "Qwen/Qwen3-8B"}
+        self.assertEqual(self.request("llm/reasoning", query, token="invalid")[0], 403)
+        self.assertEqual(self.request("llm/reasoning", query)[1]["reasoningFormat"], "qwen")
+        self.assertEqual(self.request("llm/reasoning", {**query, "reasoningFormat": "wrong"})[0], 400)
+        self.assertFalse(self.remote.requests)
+        for mode, level, fields in (
+            ("qwen", "medium", {"enable_thinking": True, "thinking_budget": 4096}),
+            ("vllm", "off", {"chat_template_kwargs": {"enable_thinking": False}}),
+            ("deepseek", "max", {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}),
+        ):
+            with self.subTest(mode=mode):
+                settings = {"reasoningFormat": mode, "defaultReasoningEffort": f"{mode}:{level}"}
+                code, config = self.request("llm/config", settings)
+                self.assertEqual((code, config["reasoningFormat"]), (200, mode))
+                self.assertEqual(load_llm_config(self.root)["reasoningFormat"], mode)
+                self.assertEqual(self.request("chat/stream", {"query": "summary"})[0], 200)
+                sent = self.remote.requests[-1][2]
+                self.assertEqual({key: sent[key] for key in fields}, fields)
+        self.assertEqual(self.request("llm/config", {"reasoningFormat": "invalid"})[0], 400)
+        self.assertEqual(self.request("llm/config")[1]["reasoningFormat"], "deepseek")
+        config = self.request("llm/config", {"defaultModel": "other"})[1]
+        self.assertNotIn("reasoningFormat", config)
+        self.assertEqual(config["defaultReasoningEffort"], "")
+
     def test_project_settings_are_session_only_even_for_older_clients(self):
         self.studio(OpenAICompatibleClient("http://localhost/v1"), mode="project")
         status, config = self.request("llm/config", {"defaultModel": "temporary", "apiKey": "sample"})
@@ -295,6 +325,12 @@ class LLMSettingsTest(unittest.TestCase):
                      "defaultReasoningEffort": "high"}
             save_llm_config(self.root, saved)
             self.assertEqual(launch(), (saved, "saved"))
+            saved.update(reasoningFormat="qwen", defaultReasoningEffort="qwen:high")
+            save_llm_config(self.root, saved)
+            self.assertEqual(launch(), (saved, "saved"))
+            alternate, _ = launch("--model", "new")
+            self.assertNotIn("reasoningFormat", alternate)
+            self.assertEqual(alternate["defaultReasoningEffort"], "")
             settings, source = launch("--base-url", "http://cli/v1", "--model", "cli", "--reasoning-effort", "")
             self.assertEqual((settings, source), ({"baseUrl": "http://cli/v1", "defaultModel": "cli",
                             "defaultReasoningEffort": "", "apiKey": ""}, "runtime"))

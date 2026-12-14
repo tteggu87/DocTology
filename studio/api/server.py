@@ -33,6 +33,7 @@ from studio.core.extractors import (
 )
 from studio.core.extra_index import refresh_extra
 from studio.core.gates import file_digest, validate_source_path
+from studio.core.reasoning import reasoning_profile
 from studio.core.llm import CallableLLMClient, LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.onnx_config import (
     load_onnx_config_state, rebuild_onnx_vectors, save_onnx_config, scan_onnx_folder,
@@ -932,7 +933,10 @@ class StudioServerApp:
     def _resolve_llm_settings(self, body: dict[str, Any]) -> OpenAICompatibleClient:
         """Build a validated candidate under _llm_lock, without mutating the live client."""
         config = self.llm.private_config() if isinstance(self.llm, OpenAICompatibleClient) else {}
-        for field in ("baseUrl", "apiKey", "defaultModel", "defaultReasoningEffort"):
+        if any(field in body and body[field] != config.get(field) for field in ("baseUrl", "defaultModel")):
+            if config.pop("reasoningFormat", None) or ":" in config.get("defaultReasoningEffort", ""):
+                config.pop("defaultReasoningEffort", None)
+        for field in ("baseUrl", "apiKey", "defaultModel", "defaultReasoningEffort", "reasoningFormat"):
             if field in body:
                 if not isinstance(body[field], str):
                     raise ValueError(f"{field} must be a string")
@@ -943,6 +947,7 @@ class StudioServerApp:
                 raise ValueError(f"{field} must be a boolean")
         return OpenAICompatibleClient(config.get("baseUrl", ""), default_model=config.get("defaultModel", ""),
                                       api_key="" if body.get("clearApiKey") else config.get("apiKey", ""),
+                                      reasoning_format=config.get("reasoningFormat", "auto"),
                                       default_reasoning_effort=config.get("defaultReasoningEffort", ""))
 
     def configure_llm(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -957,6 +962,7 @@ class StudioServerApp:
             if isinstance(self.llm, OpenAICompatibleClient):
                 self.llm.configure(base_url=config["baseUrl"], api_key=config["apiKey"],
                                    clear_api_key=not config["apiKey"], default_model=config["defaultModel"],
+                                   reasoning_format=config.get("reasoningFormat", "auto"),
                                    default_reasoning_effort=config["defaultReasoningEffort"])
             else:
                 self.llm = candidate
@@ -1406,6 +1412,19 @@ def _make_handler(app: StudioServerApp):
                     return self._send_json({"error": str(exc)}, code=409)
                 except OSError as exc:
                     return self._send_json({"error": str(exc)}, code=500)
+            if route == "/api/v2/llm/reasoning":
+                # Local only. A company gateway may not expose a model catalog.
+                body = self._read_json_body()
+                if body is None:
+                    return
+                model_id = body.get("model")
+                if not isinstance(model_id, str) or not model_id.strip():
+                    return self._send_json({"error": "model is required"}, code=400)
+                try:
+                    profile = reasoning_profile({}, model_id.strip(), body.get("reasoningFormat", "auto"))
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, code=400)
+                return self._send_json(profile)
             if route in {"/api/v2/llm/config", "/api/v2/llm/models"}:
                 body = self._read_json_body(allow_empty=route.endswith("/models"))
                 if body is None:

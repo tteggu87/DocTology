@@ -133,6 +133,7 @@
               <select id="model-select" aria-label="지원 모델 선택"><option value="">직접 입력</option></select>
               <input id="model-input" type="text" aria-label="모델 ID 직접 입력" placeholder="기본 모델" autocomplete="off" spellcheck="false" />
               <label for="reasoning-effort-select">추론</label>
+              <button type="button" id="reasoning-setup-btn" class="btn-sm" aria-haspopup="dialog" aria-controls="llm-settings-dialog" hidden>방식 설정</button>
               <select id="reasoning-effort-select" aria-label="추론 레벨" disabled><option value="">기본</option></select>
             </div>
             <button id="stop-chat-btn" class="btn-secondary hidden" type="button">중지</button>
@@ -423,6 +424,16 @@
           <button id="llm-fetch-models-btn" type="button">연결 확인 및 모델 불러오기</button>
           <p id="llm-models-status" role="status"></p>
         </section>
+        <label for="llm-reasoning-format">기본 모델의 추론 요청 방식</label>
+        <select id="llm-reasoning-format" aria-describedby="llm-model-capabilities">
+          <option value="auto">자동 감지 · 서버 정보 우선</option>
+          <option value="effort">OpenAI 호환 · reasoning_effort</option>
+          <option value="deepseek">DeepSeek · thinking + reasoning_effort</option>
+          <option value="thinking">DeepSeek · thinking 켜기 / 끄기</option>
+          <option value="qwen">Qwen · enable_thinking + thinking_budget</option>
+          <option value="vllm">vLLM · chat_template_kwargs</option>
+          <option value="off">추론 옵션 보내지 않기</option>
+        </select>
         <div class="model-defaults">
           <div>
             <label for="llm-default-model">기본 모델</label>

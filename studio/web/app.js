@@ -2750,16 +2750,61 @@ function setModelOptions(select, models, id) {
   select.value = models.some(model => model.id === id) ? id : "";
 }
 
-function setEffortOptions(select, model, preferred) {
-  const unsupported = model?.supportsReasoningEffort === false;
-  const levels = unsupported ? [] : (model?.reasoningEfforts || []);
-  select.replaceChildren(new Option(unsupported ? "미지원" : "기본", ""),
-    ...levels.map(level => new Option(level, level)));
-  // Keep the saved preference available while its model's catalog is offline.
-  if (!model && preferred) select.add(new Option(preferred, preferred));
-  select.disabled = !levels.length;
-  select.value = Array.from(select.options).some(option => option.value === preferred) ? preferred : "";
+const reasoningHints = {
+  qwen: "낮음·중간·높음은 Studio의 추론 토큰 예산입니다. 예산을 지원하지 않는 서버에서는 ‘켜기’를 선택하세요.",
+  deepseek: "DeepSeek 추론 모드와 강도를 함께 보냅니다.",
+  thinking: "추론 모드 켜기와 끄기를 지원합니다.",
+  vllm: "채팅 템플릿에 enable_thinking을 전달합니다.",
+  effort: "서버에 reasoning_effort를 전달합니다.",
+  off: "추론 옵션을 보내지 않습니다.",
+};
+const effortLabels = { none: "끄기", off: "끄기", on: "켜기", minimal: "최소", low: "낮음", medium: "중간",
+  high: "높음", xhigh: "매우 높음", max: "최대" };
+const budgetLabels = { low: "1,024", medium: "4,096", high: "8,192" };
+
+function setEffortOptions(select, profile, preferred) {
+  const levels = profile?.reasoningEfforts || [];
+  const mode = profile?.reasoningFormat;
+  const prefix = mode && mode !== "auto" ? mode + ":" : "";
+  const options = levels.map(level => {
+    const title = Object.hasOwn(effortLabels, level) ? effortLabels[level] : level;
+    const budget = mode === "qwen" && budgetLabels[level];
+    return new Option(budget ? title + " · " + budget + " 토큰" : title, prefix + level);
+  });
+  select.replaceChildren(new Option(levels.length || !profile ? "기본" : mode === "off" ? "사용 안 함" : "미확인", ""), ...options);
+  const match = options.find(option => option.value === preferred || option.value === prefix + preferred);
+  if (!match && !profile && preferred) select.add(new Option(preferred, preferred));
+  select.disabled = !levels.length && Boolean(profile || !preferred);
+  select.value = match?.value || (!profile && preferred) || "";
+  select.title = reasoningHints[mode] || (levels.length ? reasoningHints.effort :
+    "사내 별칭을 쓰는 경우 API 설정에서 기본 모델의 추론 요청 방식을 선택하세요.");
   return select.value;
+}
+
+// Manually typed IDs and explicit overrides use the same policy as /models.
+// Only the local Studio server receives this lookup. Ignore stale keystrokes.
+const profileRequests = new WeakMap();
+async function renderReasoning(select, model, id, format, preferred, apply) {
+  const token = {};
+  profileRequests.set(select, token);
+  let profile = model;
+  if (id && (!model || format !== "auto")) {
+    setEffortOptions(select, null, preferred);
+    select.disabled = true;
+    apply(preferred || "");
+    try {
+      const result = await apiPost("/api/v2/llm/reasoning", { model: id, reasoningFormat: format });
+      if (profileRequests.get(select) !== token) return;
+      profile = result.ok ? result.body : null;
+      // ID-only guesses must not erase a saved gateway-specific setting while /models loads.
+      if (!model && format === "auto" && preferred && (!profile?.reasoningEfforts?.length ||
+          (preferred.includes(":") && !preferred.startsWith(profile.reasoningFormat + ":")))) profile = null;
+    } catch {
+      if (profileRequests.get(select) !== token) return;
+      profile = null;
+    }
+  }
+  apply(setEffortOptions(select, profile, preferred), profile);
 }
 
 function renderComposerModel(preferred, editing = false) {
@@ -2769,7 +2814,12 @@ function renderComposerModel(preferred, editing = false) {
   const model = state.llmModels.find(item => item.id === id);
   select.value = model ? id : "";
   input.hidden = Boolean(model) && !editing;
-  state.reasoningEffort = setEffortOptions($("reasoning-effort-select"), model, preferred);
+  const format = id === state.llmConfig?.defaultModel ? state.llmConfig.reasoningFormat || "auto" : "auto";
+  const effort = $("reasoning-effort-select");
+  void renderReasoning(effort, model, id, format, preferred, (value, profile) => {
+    state.reasoningEffort = value;
+    $("reasoning-setup-btn").hidden = !(id && profile !== undefined && effort.disabled && format === "auto");
+  });
 }
 
 function updateComposerCatalog(preferred) {
@@ -2820,13 +2870,21 @@ async function loadLlmSettings() {
 function renderDraftModel(preferred) {
   const id = $("llm-custom-model").value.trim();
   const model = settingsDraft.models.find(item => item.id === id);
-  setEffortOptions($("llm-default-effort"), model, preferred);
-  const facts = [];
-  if (model?.ownedBy) facts.push("제공자 " + model.ownedBy);
-  if (model?.contextLength) facts.push("컨텍스트 " + model.contextLength.toLocaleString("ko-KR") + " 토큰");
-  if (model?.supportsReasoningEffort === false) facts.push("추론 레벨 미지원");
-  else if (model?.reasoningEfforts?.length) facts.push("추론 레벨 " + model.reasoningEfforts.join(", "));
-  $("llm-model-capabilities").textContent = facts.join(" · ");
+  const select = $("llm-default-effort");
+  if (!settingsDraft.formatEdited) {
+    const saved = state.llmConfig;
+    const same = id === saved?.defaultModel && $("llm-base-url").value.trim() === saved.baseUrl;
+    $("llm-reasoning-format").value = same ? saved.reasoningFormat || "auto" : "auto";
+  }
+  const format = $("llm-reasoning-format").value;
+  void renderReasoning(select, model, id, format, preferred, (_, profile) => {
+    const facts = [];
+    if (model?.ownedBy) facts.push("제공자 " + model.ownedBy);
+    if (model?.contextLength) facts.push("컨텍스트 " + model.contextLength.toLocaleString("ko-KR") + " 토큰");
+    if (id) facts.push(select.title);
+    if (profile?.defaultReasoningEffort) facts.push("서버 기본값 " + profile.defaultReasoningEffort);
+    $("llm-model-capabilities").textContent = facts.join(" · ");
+  });
 }
 
 function renderDraftCatalog(status, preferred = $("llm-default-effort").value) {
@@ -2891,6 +2949,7 @@ async function openLlmSettings() {
   syncPreset();
   $("llm-clear-key").disabled = !config?.hasApiKey;
   renderKeyStatus();
+  $("llm-reasoning-format").value = config?.reasoningFormat || "auto";
   $("llm-custom-model").value = config?.defaultModel || "";
   renderDraftCatalog(catalogStatus, config?.defaultReasoningEffort || "");
   $("llm-save-status").textContent = "";
@@ -2945,6 +3004,7 @@ async function saveLlmSettings(event) {
   }
   const draft = settingsDraft;
   const payload = { ...draftConnection(), defaultModel: $("llm-custom-model").value.trim(),
+    reasoningFormat: $("llm-reasoning-format").value,
     defaultReasoningEffort: $("llm-default-effort").value, persist: state.mode === "wiki" };
   $("llm-settings-fields").disabled = true;
   $("llm-settings-cancel").disabled = true;
@@ -3320,7 +3380,6 @@ async function reindexOnnx() {
 async function bootstrap() {
   $("llm-settings-btn").disabled = true;
   $("status-llm-settings-btn").disabled = true;
-  void loadLlmSettings();
   try {
     const [health, session, graphsData] = await Promise.all([
       apiGet("/api/v2/health"),
@@ -3331,6 +3390,7 @@ async function bootstrap() {
     state.mode = health.mode || "wiki";
     state.workspaceRoot = health.workspaceRoot || "";
     state.token = session.token || "";
+    void loadLlmSettings();
     $("onnx-settings-btn").hidden = state.mode !== "wiki" || !state.token || !state.workspaceRoot;
     $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
     state.graphs = graphsData.graphs || [];
@@ -3535,6 +3595,16 @@ for (const action of ["activate", "delete", "toggle"]) {
   $("onnx-" + action + "-btn").addEventListener("click", () => runOnnxAction(() => selectOnnxProfile(action)));
 }
 $("onnx-reindex-btn").addEventListener("click", () => runOnnxAction(reindexOnnx));
+$("reasoning-setup-btn").addEventListener("click", async () => {
+  const id = $("model-input").value.trim();
+  await openLlmSettings();
+  if (!settingsDraft || !$("llm-settings-dialog").open) return;
+  if (id && id !== $("llm-custom-model").value) {
+    $("llm-custom-model").value = id;
+    renderDraftCatalog(catalogStatus, "");
+  }
+  $("llm-reasoning-format").focus();
+});
 $("llm-settings-btn").addEventListener("click", openLlmSettings);
 $("status-llm-settings-btn").addEventListener("click", openLlmSettings);
 $("llm-settings-form").addEventListener("submit", saveLlmSettings);
@@ -3579,6 +3649,10 @@ $("llm-default-model").addEventListener("change", event => {
   input.hidden = Boolean(input.value);
   renderDraftModel("");
   if (!input.hidden) input.focus();
+});
+$("llm-reasoning-format").addEventListener("change", () => {
+  settingsDraft.formatEdited = true;
+  renderDraftModel("");
 });
 $("llm-custom-model").addEventListener("input", () => renderDraftModel(""));
 $("model-select").addEventListener("change", event => {

@@ -15,6 +15,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from studio.core.reasoning import reasoning_fields, reasoning_profile, validate_format
+
 
 @dataclass(frozen=True, slots=True)
 class LLMMessage:
@@ -28,7 +30,7 @@ class LLMRequest:
     model: str = ""
     temperature: float = 0.0
     max_tokens: int = 2048
-    reasoning_effort: str | None = None  # None inherits the client default; "" disables it.
+    reasoning_effort: str | None = None  # None inherits the default model's setting; "" omits controls.
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,30 +88,23 @@ def _provider_endpoint(base_url: str, suffix: str) -> str:
     return parsed._replace(path=path + suffix, fragment="").geturl()
 
 
+def _provider_error(exc: HTTPError, request: Request) -> RuntimeError:
+    # Never echo upstream error bodies (some include credentials or the prompt).
+    exc.close()
+    message = f"LLM HTTP error: status {exc.code}"
+    if exc.code in (400, 422):
+        controls = {"reasoning_effort", "thinking", "enable_thinking", "chat_template_kwargs"}
+        if controls.intersection(json.loads(request.data)):
+            message += " · API 설정에서 추론 요청 형식을 확인하거나 추론을 기본값으로 변경해 보세요."
+    return RuntimeError(message)
+
+
 def _normalize_model(item: dict[str, Any], model_id: str) -> dict[str, Any]:
     caps = item.get("capabilities")
     caps = caps if isinstance(caps, dict) else {}
-    efforts: list[str] = []
-    default = str(item.get("default_reasoning_effort") or "").strip().lower()
-    for source in (item.get("reasoning_efforts"), caps.get("reasoning_effort")):
-        if not isinstance(source, list):
-            continue
-        for option in source:
-            value = option.get("value") if isinstance(option, dict) else option
-            if isinstance(value, str) and (value := value.strip().lower()):
-                if value not in efforts:
-                    efforts.append(value)
-                if isinstance(option, dict) and option.get("default") is True:
-                    default = value
-        if efforts:
-            break
-    if not efforts and (item.get("supports_reasoning_effort") or caps.get("supports_reasoning")
-                        or model_id.lower().startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))):
-        efforts = ["low", "medium", "high"]
     length = item.get("context_length") or item.get("context_window") or caps.get("context_length")
     return {"id": model_id, "ownedBy": str(item.get("owned_by") or ""),
-            "supportsReasoningEffort": bool(efforts), "defaultReasoningEffort": default,
-            "reasoningEfforts": efforts, "contextLength": length if type(length) is int else None}
+            **reasoning_profile(item, model_id), "contextLength": length if type(length) is int else None}
 
 
 def discover_models(base_url: str, *, api_key: str = "", timeout: float = 10.0) -> list[dict[str, Any]]:
@@ -210,17 +205,20 @@ class OpenAICompatibleClient:
         api_key: str = "",
         default_model: str = "",
         default_reasoning_effort: str = "",
+        reasoning_format: str = "auto",
         timeout: float = 60.0,
     ) -> None:
         self._lock = threading.Lock()
         self._api_key = ""
-        self.configure(base_url=base_url, api_key=api_key,
+        self.configure(base_url=base_url, api_key=api_key, reasoning_format=reasoning_format,
                        default_model=default_model, default_reasoning_effort=default_reasoning_effort)
         self.timeout = float(timeout)
 
     def configure(self, *, base_url: str | None = None, api_key: str | None = None,
                   clear_api_key: bool = False, default_model: str | None = None,
-                  default_reasoning_effort: str | None = None) -> None:
+                  default_reasoning_effort: str | None = None, reasoning_format: str | None = None) -> None:
+        if reasoning_format is not None:
+            reasoning_format = validate_format(reasoning_format)
         if api_key and (not api_key.isascii() or any(not c.isprintable() for c in api_key)):
             raise ValueError("Invalid API key")
         with self._lock:
@@ -232,6 +230,8 @@ class OpenAICompatibleClient:
                 self._api_key = api_key
             if default_model is not None:
                 self.default_model = default_model.strip()
+            if reasoning_format is not None:
+                self.reasoning_format = reasoning_format
             if default_reasoning_effort is not None:
                 self.default_reasoning_effort = default_reasoning_effort.strip().lower()
 
@@ -239,7 +239,8 @@ class OpenAICompatibleClient:
         """Coherent settings for provider requests and the private config file."""
         with self._lock:
             return {"baseUrl": self.base_url, "apiKey": self._api_key,
-                    "defaultModel": self.default_model, "defaultReasoningEffort": self.default_reasoning_effort}
+                    "defaultModel": self.default_model, "defaultReasoningEffort": self.default_reasoning_effort,
+                    **({"reasoningFormat": self.reasoning_format} if self.reasoning_format != "auto" else {})}
 
     def public_config(self, *, health: bool = False) -> dict[str, Any]:
         config = self.private_config()
@@ -272,10 +273,14 @@ class OpenAICompatibleClient:
             "stream": stream,
         }
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
-        effort = config["defaultReasoningEffort"] if request.reasoning_effort is None else request.reasoning_effort
-        effort = effort.strip().lower()
-        if effort:
-            payload["reasoning_effort"] = effort
+        use_default = model == config["defaultModel"]
+        effort = request.reasoning_effort
+        if effort is None:
+            effort = config["defaultReasoningEffort"] if use_default else ""
+        mode = config.get("reasoningFormat", "auto") if use_default else "auto"
+        fields = reasoning_fields(model, effort, mode)
+        if fields:
+            payload.update(fields)
         else:
             payload["temperature"] = request.temperature
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -290,7 +295,7 @@ class OpenAICompatibleClient:
             with urlopen(http_req, timeout=self.timeout) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
-            raise RuntimeError(f"LLM HTTP error: status {exc.code}") from None
+            raise _provider_error(exc, http_req) from None
         except URLError as exc:
             raise RuntimeError(f"LLM connection failed: {exc.reason}") from None
         choices = raw.get("choices") or []
@@ -309,7 +314,7 @@ class OpenAICompatibleClient:
         try:
             resp = urlopen(http_req, timeout=self.timeout)
         except HTTPError as exc:
-            raise RuntimeError(f"LLM HTTP error: status {exc.code}") from None
+            raise _provider_error(exc, http_req) from None
         except URLError as exc:
             raise RuntimeError(f"LLM connection failed: {exc.reason}") from None
         with resp:
