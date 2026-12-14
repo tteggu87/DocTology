@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+The [standalone Classic Outlook exporter](../scripts/outlook_to_markdown.py) streams mail into a workspace's raw folder, isolates individual failures and recovers store-scoped identities from Markdown. [Studio v2](../studio/README.md) displays local images and exempts referenced raw assets from extraction checks. The ingest view follows the same visual and keyboard order, and the API settings dialog stays open during saves. Windows COM behavior still needs live verification.
+
 [Ingest](../studio/graphs/ingest_graph.py) checks wiki coverage once it knows which drafts remain. With SQLite and ONNX already configured, [preflight](../studio/core/retrieval_refresh.py) repairs missing or stale wiki vectors. Supplemental-only changes leave the primary index in place. Preflight keeps compatible raw vectors with their original source stamps and never embeds raw documents. It reports any validated search profile that falls back to baseline. Lock contention leaves lexical search available. Only semantic queries include source text and structural context. Distinct queries share a single search session. See the [retrieval review](reviews/2026-12-14-ingest-onnx-retrieval.md).
 
 Preflight rejects linked wiki paths, loads the tokenizer and CPU session before primary replacement, and can repair stale passage windows independently. A corrupt shared vector index with retained raw rows requires a full rebuild. Empty or failed batches stay lexical. Drafts check cached wiki candidates against the current file hash.

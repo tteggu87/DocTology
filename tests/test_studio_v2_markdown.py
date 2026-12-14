@@ -153,4 +153,14 @@ for (const path of ["javascript:bad", "data:text/plain,x", "https://example.com"
   assert.equal(p.children.length, 0);
   assert.equal(p.textContent, "link wiki [1] <img>");
 }
+
+const [imgPara] = renderMarkdownDom(
+  "![아키텍처](assets/diagram.png) ![외부](https://evil.example/x.png) ![탈출](../../../etc/a.png)",
+  { sourcePath: "raw/outlook/inbox/mail.md" },
+).children;
+assert.equal(imgPara.children.length, 1);
+assert.equal(imgPara.children[0].localName, "img");
+assert.equal(imgPara.children[0].className, "md-image");
+assert.equal(imgPara.children[0].attrs.src, "/api/v2/files/raw?path=raw%2Foutlook%2Finbox%2Fassets%2Fdiagram.png");
+assert.equal(imgPara.children[0].attrs.alt, "아키텍처");
 """

@@ -67,6 +67,7 @@ _ALLOWED_EXTS = TEXT_SOURCE_EXTS
 _MAX_RAW_BYTES = 30_000_000
 _INTAKE_LOCKS = tuple(threading.Lock() for _ in range(32))
 _MAX_FILE_BYTES = 2_000_000
+_DEFAULT_JSON_BODY_LIMIT = 5 * 1024 * 1024
 _PICKER_UNAVAILABLE = "이 환경에서는 기본 폴더 선택 창을 사용할 수 없습니다. 경로를 직접 입력해 주세요."
 _STRICT_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
@@ -682,7 +683,7 @@ _RAW_MIME = {
     ".hml": "text/plain; charset=utf-8", ".hwpml": "text/plain; charset=utf-8",
     ".xls": "application/vnd.ms-excel",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
     ".pdf": "application/pdf", ".doc": "application/msword", ".rtf": "application/rtf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -1229,7 +1230,7 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json(run)
             return self._send_json({"error": "Not found"}, code=404)
 
-        def _read_json_body(self, *, limit: int = 200_000, allow_empty: bool = False) -> dict[str, Any] | None:
+        def _read_json_body(self, *, limit: int = _DEFAULT_JSON_BODY_LIMIT, allow_empty: bool = False) -> dict[str, Any] | None:
             try:
                 size = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -1506,7 +1507,7 @@ def _make_handler(app: StudioServerApp):
                 if app.mode != "wiki":
                     self.close_connection = True
                     return self._send_json({"error": "Upload is disabled in read-only/project mode"}, code=403)
-                limit = {"/api/v2/files/upload": 2_100_000, "/api/v2/files/upload-batch": 40_000_000}.get(route, 200_000)
+                limit = {"/api/v2/files/upload": 2_100_000, "/api/v2/files/upload-batch": 40_000_000}.get(route, _DEFAULT_JSON_BODY_LIMIT)
                 body = self._read_json_body(limit=limit)
                 if body is None:
                     return

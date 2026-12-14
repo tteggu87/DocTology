@@ -18,7 +18,7 @@ const seconds = ms => (ms / 1000).toFixed(1) + "s";
 const section = card => (card.headingPath === "(root)" ? "" : card.headingPath) || card.title || "";
 const workerKey = n => "worker-" + n;
 const laneCount = n => Math.min(6, Math.max(2, Math.floor(Number(n)) || 6));
-const workerName = key => stages[key] || "Worker #" + key.slice(7);
+const workerName = key => stages[key] || "워커 " + key.slice(7);
 const columnOf = status => {
   if (["queued", "skipped", "omitted"].includes(status)) return "queued";
   if (status === "drafting" || status === "review") return status;
@@ -513,7 +513,7 @@ export function createPipelineDeck(hostElement, { onSelectPath, onOpenReview } =
       setText(el.detail, detail);
       if (lane) {
         const ms = status === "running" ? Date.now() - c.startedAt : c?.durationMs;
-        setText(el.stats, unknownSlots ? "—" : [lane.processed + "건", ms == null ? "" : seconds(ms)].filter(Boolean).join(" · "));
+        setText(el.stats, unknownSlots ? "–" : [lane.processed + "건", ms == null ? "" : seconds(ms)].filter(Boolean).join(" · "));
       }
       const title = [workerName(key), labels[status], detail, el.stats.textContent].filter(Boolean).join(" · ");
       setText(el.title, title);

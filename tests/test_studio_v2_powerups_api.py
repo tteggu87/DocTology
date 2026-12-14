@@ -206,7 +206,7 @@ class TestStudioPowerups(unittest.TestCase):
         large["content"] += "a"
         self.assertEqual(self.request(route, large)[0], 400)
         self.assertEqual(self.request(route, b"", headers={"Content-Length": "2100001"})[0], 400)
-        self.assertEqual(self.request("conversations/x/delete", b"", headers={"Content-Length": "200001"})[0], 400)
+        self.assertEqual(self.request("conversations/x/delete", b"", headers={"Content-Length": str(5 * 1024 * 1024 + 1)})[0], 400)
 
     def test_upload_rejects_unsafe_names_and_symlink_directories(self):
         self.serve()

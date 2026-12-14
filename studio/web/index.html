@@ -53,7 +53,6 @@
       <button id="retrieval-badge" type="button" aria-haspopup="dialog" aria-controls="status-dialog" title="검색 및 모델 상태 보기">검색 확인 중</button>
       <button id="llm-settings-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
       <button id="onnx-settings-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="onnx-settings-dialog" hidden>ONNX 설정</button>
-      <button id="copy-diag-btn" class="btn-sm" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
       <span id="health-pill" class="health-pill" role="status">연결 확인 중</span>
     </div>
   </header>
@@ -152,30 +151,8 @@
 
       <!-- Wiki Ingest View -->
       <div id="view-ingest" class="tab-view" role="tabpanel" aria-labelledby="tab-ingest">
-        <div class="ingest-layout">
-          <header class="deck-header">
-            <div class="deck-heading">
-              <h2>위키 추가 진행 상황</h2>
-              <div id="ingest-stream-status" class="ingest-progress hidden" role="status"></div>
-              <span id="loom-summary" role="status">원문 선택 대기</span>
-            </div>
-            <button id="stop-ingest-btn" type="button" class="btn-danger" hidden>작업 중단</button>
-            <button id="continue-ingest-btn" type="button" class="btn-primary" hidden>이어서 작업</button>
-            <div class="deck-view-toggle" role="group" aria-label="진행 상황 보기">
-              <button id="deck-mode-btn" type="button" aria-pressed="true" aria-controls="ingest-command-deck">관제 데크 <span>(DAG + 칸반)</span></button>
-              <button id="loom-mode-btn" type="button" aria-pressed="false" aria-controls="ingest-loom-stage">Loom</button>
-            </div>
-          </header>
-          <section id="ingest-command-deck" class="command-deck" aria-label="관제 데크">
-            <div id="ingest-deck-host"></div>
-          </section>
-          <section id="ingest-loom-stage" class="loom-stage" aria-labelledby="loom-title" hidden>
-            <header class="loom-heading">
-              <h2 id="loom-title">Living Knowledge Loom</h2>
-            </header>
-            <div id="ingest-loom-host" class="loom-host"></div>
-          </section>
-          <div class="card">
+        <div id="ingest-layout" class="ingest-layout" data-stage="idle">
+          <div id="raw-source-card" class="card">
             <div class="card-header">
               <h3>원문 선택</h3>
               <div class="board-controls">
@@ -244,10 +221,32 @@
             </div>
           </div>
 
+          <header class="deck-header">
+            <div class="deck-heading">
+              <h2>위키 추가 진행 상황</h2>
+              <div id="ingest-stream-status" class="ingest-progress hidden" role="status"></div>
+              <span id="loom-summary" role="status">원문 선택 대기</span>
+            </div>
+            <button id="stop-ingest-btn" type="button" class="btn-danger" hidden>작업 중단</button>
+            <button id="continue-ingest-btn" type="button" class="btn-primary" hidden>이어서 작업</button>
+            <div class="deck-view-toggle" role="group" aria-label="진행 상황 보기">
+              <button id="deck-mode-btn" type="button" aria-pressed="true" aria-controls="ingest-command-deck">관제 데크 <span>(DAG + 칸반)</span></button>
+              <button id="loom-mode-btn" type="button" aria-pressed="false" aria-controls="ingest-loom-stage">Loom</button>
+            </div>
+          </header>
+          <section id="ingest-command-deck" class="command-deck" aria-label="관제 데크">
+            <div id="ingest-deck-host"></div>
+          </section>
+          <section id="ingest-loom-stage" class="loom-stage" aria-labelledby="loom-title" hidden>
+            <header class="loom-heading">
+              <h2 id="loom-title">Living Knowledge Loom</h2>
+            </header>
+            <div id="ingest-loom-host" class="loom-host"></div>
+          </section>
           <div id="review-card" class="card card-warning hidden">
             <div class="card-header">
               <h3>위키 반영 전 검토</h3>
-              <span id="review-reason-badge" class="badge badge-warn">review_required</span>
+              <span id="review-reason-badge" class="badge badge-warn">검토 필요</span>
             </div>
             <div id="review-summary" class="review-summary"></div>
             <div id="review-conflicts" class="conflict-list"></div>
@@ -262,7 +261,7 @@
           <div id="ingest-result-card" class="card hidden">
             <div class="card-header">
               <h3 id="ingest-run-title">실행 상태</h3>
-              <span id="ingest-status-badge" class="badge">pending</span>
+              <span id="ingest-status-badge" class="badge">대기</span>
             </div>
             <div id="ingest-meta" class="meta-grid"></div>
             <div id="ingest-targets" class="target-chips"></div>
@@ -346,7 +345,7 @@
       <header class="reader-header">
         <div class="reader-heading">
           <h2 id="doc-title">문서</h2>
-          <form method="dialog"><button class="reader-close" aria-label="문서 닫기" autofocus>×</button></form>
+          <form method="dialog"><button class="reader-close" aria-label="문서 닫기">×</button></form>
         </div>
         <div id="doc-meta" class="doc-meta" role="status"></div>
         <div class="reader-tools">
@@ -408,6 +407,7 @@
     <header><h2 id="status-title">검색 및 모델 상태</h2><form method="dialog"><button aria-label="상태 창 닫기">닫기</button></form></header>
     <div id="status-details" role="region" aria-labelledby="status-title" tabindex="0"></div>
     <footer>
+      <button id="copy-diag-btn" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
       <button id="status-llm-settings-btn" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
       <button id="status-onnx-settings-btn" type="button" aria-haspopup="dialog" aria-controls="onnx-settings-dialog" hidden>ONNX 설정</button>
       <button id="refresh-status-btn" type="button">상태 다시 확인</button>
@@ -415,8 +415,11 @@
   </dialog>
   <dialog id="llm-settings-dialog" class="studio-dialog llm-settings" aria-labelledby="llm-settings-title">
     <header>
-      <svg viewBox="0 0 64 72" aria-hidden="true"><use href="#studio-mark"/></svg>
-      <h2 id="llm-settings-title">LLM API 설정</h2>
+      <span class="dialog-title-group">
+        <svg viewBox="0 0 64 72" aria-hidden="true"><use href="#studio-mark"/></svg>
+        <h2 id="llm-settings-title">LLM API 설정</h2>
+      </span>
+      <button id="llm-close-btn" type="button" aria-label="API 설정 닫기">닫기</button>
     </header>
     <form id="llm-settings-form">
       <fieldset id="llm-settings-fields">

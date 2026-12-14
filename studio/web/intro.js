@@ -364,6 +364,11 @@
       clearTimeout(exitTimer);
     }
 
+    const INTRO_SEEN_KEY = "doctology.v2.intro.seen";
+    function markSeen() {
+      try { localStorage.setItem(INTRO_SEEN_KEY, "1"); } catch { /* Storage optional. */ }
+    }
+
     function hide() {
       intro.hidden = true;
       intro.inert = true;
@@ -374,6 +379,7 @@
 
     function dismiss() {
       if (intro.hidden || (!session && intro.classList.contains("is-exiting"))) return;
+      markSeen();
       stop();
       document.body.classList.add("studio-ready");
       if (intro.contains(document.activeElement)) {
@@ -464,7 +470,14 @@
     }
 
     globalThis.DocTologyIntro = { replay, dismiss };
-    replay();
+    let seen = false;
+    try { seen = localStorage.getItem(INTRO_SEEN_KEY) === "1"; } catch { seen = false; }
+    if (seen || motion.matches) {
+      document.body.classList.add("studio-ready");
+      hide();
+    } else {
+      replay();
+    }
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, { once: true });

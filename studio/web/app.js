@@ -299,6 +299,26 @@ function boardOptions(sourcePaths = [...state.selectedRaw]) {
   };
 }
 
+function setIngestStage(stage) {
+  const layout = $("ingest-layout");
+  if (!layout || layout.dataset.stage === stage) return;
+  const raw = $("raw-source-card");
+  const review = $("review-card");
+  const focused = document.activeElement;
+  // Move the existing cards so keyboard navigation follows the visible order.
+  if (stage === "active") {
+    layout.insertBefore(review, $("ingest-command-deck"));
+    layout.append(raw);
+  } else {
+    layout.prepend(raw);
+    layout.insertBefore(review, $("ingest-result-card"));
+  }
+  layout.dataset.stage = stage;
+  if (focused && document.activeElement !== focused && layout.contains(focused)) {
+    focused.focus({ preventScroll: true });
+  }
+}
+
 function updateSelection(preview = true) {
   const count = state.selectedRaw.size;
   const busy = Boolean(state.ingestGraph) || promotingChat;
@@ -324,6 +344,7 @@ function updateSelection(preview = true) {
   }
   if (preview && !state.ingestGraph) {
     previewSelection = true;
+    setIngestStage("idle");
     const options = boardOptions();
     ingestLoom.reset(options);
     pipelineDeck.setIdlePreview({ selectedSources: options.sourcePaths, parallelism: options.parallelism });
@@ -346,7 +367,7 @@ function extractionNotice(issues) {
     COMPANION_CHANGED: "추출본이 수정됨", ORIGINAL_CHANGED: "원본이 수정됨", MISSING_ORIGINAL: "원본 없음",
     INVALID_EXTRACTION_META: "변환 기록 확인 필요", PARTIAL_PARSE: "일부만 추출됨", EMPTY_EXTRACTION: "추출 내용 없음",
   };
-  return issues.map(code => labels[code] || code).join(" · ") + " — 반영 보류. 원본과 추출 설정을 확인한 뒤 다시 가져오세요.";
+  return issues.map(code => labels[code] || code).join(" · ") + " · 반영 보류. 원본과 추출 설정을 확인한 뒤 다시 가져오세요.";
 }
 
 async function showSourceImpact(path, host) {
@@ -1321,12 +1342,27 @@ function syncTruss() {
     ctx.setTransform(canvas.width / 380, 0, 0, canvas.height / 156, 0, 0);
     draw(0);
   }
+  function settled() {
+    return elapsed >= 1.35 && !pointer.active && Math.abs(yaw) < 0.002 && Math.abs(pitch) < 0.002
+      && floor.every(mark => !mark.dx && !mark.dy);
+  }
   function animate(now) {
     if (!last || now - last >= 1000 / 60 - .5) {
       draw(last ? Math.min((now - last) / 1000, .05) : 0);
       last = now;
     }
+    if (settled()) {
+      frame = 0;
+      last = 0;
+      return;
+    }
     frame = requestAnimationFrame(animate);
+  }
+  function wake() {
+    if (!frame && !staticFrame) {
+      last = 0;
+      frame = requestAnimationFrame(animate);
+    }
   }
   resize();
   const observer = new ResizeObserver(entries => {
@@ -1341,8 +1377,9 @@ function syncTruss() {
       pointer.x = (e.clientX - rect.left) * 380 / rect.width;
       pointer.y = (e.clientY - rect.top) * 156 / rect.height;
       pointer.active = true;
+      wake();
     }, options);
-    const leave = () => { pointer.active = false; };
+    const leave = () => { pointer.active = false; wake(); };
     canvas.addEventListener("pointerleave", leave, options);
     canvas.addEventListener("pointercancel", leave, options);
     window.addEventListener("blur", leave, options);
@@ -1812,6 +1849,7 @@ function renderRunList() {
 function renderIngestState(runState) {
   if (state.activeRun?.run_id !== runState.run_id) $("review-feedback").value = "";
   state.activeRun = runState;
+  setIngestStage("active");
   $("continue-ingest-btn").hidden = Boolean(state.ingestGraph) || runState.status !== "cancelled";
   renderRunList();
 
@@ -1900,7 +1938,7 @@ function renderIngestState(runState) {
     for (const q of quarantinedTargets) {
       const li = document.createElement("li");
       const reason = (q.errors || []).join(" · ") || "게이트 미통과";
-      li.textContent = `격리됨(원복): ${q.targetPath} — ${reason}`;
+      li.textContent = `격리됨(원복): ${q.targetPath} · ${reason}`;
       quarantineList.appendChild(li);
     }
   } else {
@@ -2206,6 +2244,7 @@ async function runIngest(options, card = null) {
   const live = { nodes: new Map(), edges: new Map(), activeScanPaths: [], readPaths: new Set(), frame: 0 };
   state.ingestGraph = live;
   previewSelection = false;
+  setIngestStage("active");
   let certifiedRefresh;
   let drafted = resume ? state.activeRun.completed_unit_ids?.length || 0 : 0;
   live.canCancel = !state.legacyServer && !options.decision;
@@ -3213,6 +3252,7 @@ async function saveLlmSettings(event) {
     defaultReasoningEffort: $("llm-default-effort").value, persist: state.mode === "wiki" };
   $("llm-settings-fields").disabled = true;
   $("llm-settings-cancel").disabled = true;
+  $("llm-close-btn").disabled = true;
   $("llm-save-btn").disabled = true;
   $("llm-save-status").textContent = "적용 중…";
   try {
@@ -3233,6 +3273,7 @@ async function saveLlmSettings(event) {
   } finally {
     $("llm-settings-fields").disabled = false;
     $("llm-settings-cancel").disabled = false;
+    $("llm-close-btn").disabled = false;
     $("llm-save-btn").disabled = false;
   }
 }
@@ -4120,6 +4161,12 @@ $("llm-settings-btn").addEventListener("click", openLlmSettings);
 $("status-llm-settings-btn").addEventListener("click", openLlmSettings);
 $("llm-settings-form").addEventListener("submit", saveLlmSettings);
 $("llm-settings-cancel").addEventListener("click", () => $("llm-settings-dialog").close());
+$("llm-close-btn").addEventListener("click", () => {
+  if (!$("llm-save-btn").disabled) $("llm-settings-dialog").close();
+});
+$("llm-settings-dialog").addEventListener("cancel", event => {
+  if ($("llm-save-btn").disabled) event.preventDefault();
+});
 $("llm-settings-dialog").addEventListener("close", () => {
   if ($("llm-settings-dialog").open) return;
   settingsDraft = null;

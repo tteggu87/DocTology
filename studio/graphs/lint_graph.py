@@ -7,23 +7,29 @@ from dataclasses import dataclass, field
 import datetime as dt
 import os
 from pathlib import Path
+import posixpath
 import re
 from time import perf_counter_ns
 from typing import Any, TypedDict
+from urllib.parse import unquote
 import uuid
 
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 
 from studio.core.extractors import ALL_INTAKE_EXTS, CONVERTIBLE_SOURCE_EXTS, companion_extracted_relpath
-from studio.core.gates import check_extraction, file_digest
+from studio.core.gates import check_extraction, file_digest, validate_source_path
+from studio.core.retrieval import MAX_FILE_BYTES
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
 from studio.graphs.state import GraphEvent
 
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_ASSET_LINK_RE = re.compile(
+    r'(?<!\\)!?\[[^\]\n]*\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\n]*\))+))(?:\s+"[^"\n]*")?\)'
+)
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
-_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_FENCED_CODE_RE = re.compile(r"(```|~~~)[\s\S]*?\1")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _H1_RE = re.compile(r"^#\s+\S+", re.MULTILINE)
 _INDEX_CANDIDATES = ("wiki/index.md", "wiki/_meta/index.md")
@@ -32,6 +38,37 @@ _META_FILES = frozenset({"wiki/index.md", "wiki/log.md", "wiki/_meta/index.md", 
 
 def _strip_code_spans(text: str) -> str:
     return _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
+
+
+def _referenced_assets(root: Path, directory: Path, filenames: list[str]) -> set[Path]:
+    """Match links from sibling documents without opening any link destination."""
+    referenced: set[Path] = set()
+    base = directory.relative_to(root).as_posix()
+    for name in filenames:
+        if name.startswith(".") or not name.endswith(".md"):
+            continue
+        try:
+            document, _ = validate_source_path(root, f"{base}/{name}")
+            if document != directory / name:
+                continue
+            with document.open("rb") as stream:
+                data = stream.read(MAX_FILE_BYTES + 1)
+            if len(data) > MAX_FILE_BYTES:
+                continue
+            text = data.decode("utf-8").replace("\r\n", "\n")
+        except (OSError, ValueError):
+            continue
+        if text.startswith("---\n") and "\n---\n" in text:
+            text = text.partition("\n---\n")[2]
+        for match in _ASSET_LINK_RE.finditer(_strip_code_spans(text)):
+            raw = (match[1] or match[2]).partition("#")[0]
+            target = unquote(raw).replace("\\", "/")
+            if target.startswith("//") or ":" in target:
+                continue
+            relative = posixpath.normpath(posixpath.join(base, target)).removeprefix("/")
+            if relative.startswith(base + "/assets/"):
+                referenced.add(root / relative)
+    return referenced
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,12 +370,15 @@ class WikiLintGraph:
 
         issues: list[LintIssue] = []
         outcomes = source_outcomes(self.workspace_root, self.store) if self.store is not None else {}
+        referenced_assets: set[Path] = set()
 
         for dirpath, dirnames, filenames in os.walk(raw_dir, followlinks=False):
             cur = Path(dirpath)
             dirnames[:] = sorted(
                 d for d in dirnames if not d.startswith(".") and not (cur / d).is_symlink()
             )
+            if "assets" in dirnames:
+                referenced_assets.update(_referenced_assets(self.workspace_root, cur, filenames))
             for fname in sorted(filenames):
                 if fname.startswith("."):
                     continue
@@ -350,6 +390,12 @@ class WikiLintGraph:
                     companion = self.workspace_root / companion_extracted_relpath(rel)
                     if not companion.is_symlink() and companion.is_file():
                         # An original and its extracted Markdown represent one source.
+                        continue
+                    if (
+                        fpath.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+                        and fpath in referenced_assets
+                    ):
+                        # Inline/embedded visual assets owned by sibling Markdown files (e.g. exported emails).
                         continue
                 if error := check_extraction(self.workspace_root, rel):
                     issues.append(LintIssue(

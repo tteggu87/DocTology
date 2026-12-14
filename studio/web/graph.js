@@ -143,10 +143,10 @@ function addLegend(svg, height, showScan) {
     ["인용", "var(--blue, #2b54c4)"],
   ];
   if (showScan) items.push(["탐색 중", STEEL_COBALT]);
-  legend.appendChild(svgEl("rect", { x: -8, y: -12, width: items.length * 50 + 4, height: 24,
+  legend.appendChild(svgEl("rect", { x: -8, y: -12, width: items.length * 52 + (showScan ? 18 : 6), height: 24,
     rx: 3, fill: "var(--paper, white)", "fill-opacity": 0.96 }));
   items.forEach(([caption, color], i) => {
-    const center = { cx: i * 50, cy: 0 };
+    const center = { cx: i * 52, cy: 0 };
     if (i > 0) legend.appendChild(wireRing(center, 4.5, color, "kg-legend-ring"));
     if (i !== 1) legend.appendChild(svgEl("circle", { ...center, r: i === 0 ? 3 : 1.8, fill: color }));
     const label = svgEl("text", { x: center.cx + 9, y: 4, fill: "var(--slate, #3a424d)" });

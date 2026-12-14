@@ -1,0 +1,1200 @@
+#!/usr/bin/env python3
+"""Standalone Windows Classic Outlook -> Markdown exporter for DocTology Studio v2.
+
+Reads mail directly from a locally logged-in Classic Outlook desktop client via
+MAPI COM (`win32com.client.Dispatch("Outlook.Application") -> GetNamespace("MAPI")`)
+and writes Studio v2-ready Markdown files (plus optional local `assets/` images
+with rewritten `cid:` links and optional local OCR text) into a `raw/` directory.
+
+Zero runtime dependency on `studio/`. Requires `pywin32` on Windows (and
+optionally `html2text` for richer HTML-to-Markdown conversion; falls back to
+Python stdlib `html.parser` when `html2text` is absent).
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+import hashlib
+from html import escape, unescape
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import threading
+from typing import Any, Callable, Iterable, Iterator
+from urllib.parse import unquote
+
+# MAPI constants & property tags (Classic Outlook Object Model)
+OL_CLASS_MAIL = 43
+OL_ATTACH_BY_VALUE = 1
+OL_ATTACH_EMBEDDED_ITEM = 5
+OL_ATTACH_OLE = 6
+PR_ATTACH_CONTENT_ID = "http://schemas.microsoft.com/mapi/proptag/0x3712001F"
+PR_ATTACH_CONTENT_LOCATION = "http://schemas.microsoft.com/mapi/proptag/0x3713001F"
+PR_ATTACH_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x37140003"
+PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+MAX_MARKDOWN_BYTES = 2_000_000  # Studio v2 retrieval's UTF-8 document limit.
+_WINDOWS_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_UNSAFE_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_SRC_ATTR_RE = re.compile(
+    r"""(?<![\w-])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_ALT_ATTR_RE = re.compile(
+    r"""(?<![\w-])alt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.IGNORECASE,
+)
+_CID_MD_RE = re.compile(r"!\[([^\]]*)\]\((cid:[^)\s]+)\)", re.IGNORECASE)
+_FRONTMATTER_ENTRY_RE = re.compile(r'^outlook_entry_id:\s*"?([^"\r\n]+)"?\s*$', re.MULTILINE)
+_FRONTMATTER_KEY_RE = re.compile(r'^outlook_dedup_key:[ \t]*"?(sha256:[a-f0-9]{64})"?[ \t]*$', re.MULTILINE)
+_INDEX_FILENAME = ".outlook_export_index.json"
+
+
+@dataclass(frozen=True, slots=True)
+class FolderInfo:
+    """Metadata for one Classic Outlook MAPI folder."""
+
+    store_name: str
+    full_path: str
+    name: str
+    item_count: int
+    unread_count: int = 0
+    entry_id: str = ""
+    store_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "storeName": self.store_name,
+            "fullPath": self.full_path,
+            "name": self.name,
+            "itemCount": self.item_count,
+            "unreadCount": self.unread_count,
+            "entryId": self.entry_id,
+            "storeId": self.store_id,
+        }
+
+
+@dataclass(slots=True)
+class AttachmentData:
+    """Portable attachment data. Never retains an Outlook COM proxy."""
+
+    filename: str
+    content_id: str = ""
+    content_location: str = ""
+    is_inline: bool = False
+    size: int = 0
+    attach_type: int = OL_ATTACH_BY_VALUE
+    content_bytes: bytes | None = None
+
+    @property
+    def suffix(self) -> str:
+        return Path(self.filename).suffix.lower()
+
+    @property
+    def is_image(self) -> bool:
+        return self.suffix in IMAGE_EXTS
+
+    def read_bytes(self) -> bytes:
+        if self.content_bytes is None:
+            raise ValueError(f"No attachment data: {self.filename}")
+        return self.content_bytes
+
+
+@dataclass(slots=True)
+class EmailMessage:
+    """Normalized representation of a Classic Outlook MailItem."""
+
+    entry_id: str
+    store_id: str
+    folder_path: str
+    subject: str
+    sender_name: str = ""
+    sender_email: str = ""
+    to: str = ""
+    cc: str = ""
+    received_at: datetime | None = None
+    conversation_id: str = ""
+    conversation_topic: str = ""
+    body_html: str = ""
+    body_text: str = ""
+    attachments: list[AttachmentData] = field(default_factory=list)
+
+    @property
+    def dedup_key(self) -> str:
+        raw = f"{self.store_id}:{self.entry_id}" if self.store_id else self.entry_id
+        return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ExportResult:
+    """Outcome summary for an export batch."""
+
+    output_dir: str
+    scanned: int = 0
+    exported: int = 0
+    skipped: int = 0
+    failed: int = 0
+    images_saved: int = 0
+    exported_files: tuple[str, ...] = ()
+    errors: tuple[dict[str, str], ...] = ()
+    index_error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "outputDir": self.output_dir,
+            "scanned": self.scanned,
+            "exported": self.exported,
+            "skipped": self.skipped,
+            "failed": self.failed,
+            "imagesSaved": self.images_saved,
+            "exportedFiles": list(self.exported_files),
+            "errors": list(self.errors),
+            "indexError": self.index_error,
+        }
+
+
+def sanitize_filename(name: str, *, fallback: str = "untitled", max_len: int = 80) -> str:
+    """Make a Windows/macOS/Linux-safe filename component without path traversal."""
+    cleaned = _UNSAFE_FS_RE.sub("_", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        cleaned = fallback
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED:
+        cleaned = f"_{cleaned}"
+    if len(cleaned) > max_len:
+        suffix = Path(cleaned).suffix
+        if suffix and len(suffix) <= 12:
+            cleaned = cleaned[: max(1, max_len - len(suffix))].rstrip(" .") + suffix
+        else:
+            cleaned = cleaned[:max_len].rstrip(" .")
+    return cleaned or fallback
+
+
+def _normalize_dt(value: Any) -> datetime | None:
+    """Convert Outlook COM datetime / ISO string / Python datetime into UTC-aware datetime."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    if isinstance(value, datetime):
+        # pywintypes.datetime is a datetime subclass; normalize via components to drop COM quirks.
+        tz = value.tzinfo
+        base = datetime(
+            value.year, value.month, value.day,
+            value.hour, value.minute, value.second, value.microsecond,
+            tzinfo=tz, fold=value.fold,
+        )
+        return base.astimezone(timezone.utc) if tz is not None else base.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _normalize_folder_path(path: str) -> str:
+    parts = [part.strip() for part in path.replace("\\", "/").split("/") if part.strip()]
+    return "/".join(parts)
+
+
+def _check_output_path(path: Path, *, directory: bool = False) -> bool:
+    """Reject symlinks and Windows reparse points, including junctions on Python 3.11."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Linked output path is forbidden: {path}")
+    if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
+        raise ValueError(f"Unexpected output path type: {path}")
+    return True
+
+
+def _check_output_dir(directory: Path) -> None:
+    # Check parents first so a linked folder cannot redirect checks on its children.
+    for part in (*reversed(directory.parents), directory):
+        if sys.platform == "darwin" and part in (Path("/var"), Path("/tmp")) and part != directory:
+            # macOS maps these system directories to /private.
+            if part.resolve() == Path("/private") / part.name:
+                continue
+        _check_output_path(part, directory=True)
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write bytes atomically in the target directory with fsync + os.replace."""
+    _check_output_dir(target.parent)
+    _check_output_path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(target.parent),
+            prefix=".outlook-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(target))
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_text(target: Path, text: str) -> None:
+    atomic_write_bytes(target, text.encode("utf-8"))
+
+
+def _yaml_quote(value: str) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _normalize_cid(value: str) -> str:
+    cleaned = unquote((value or "").strip())
+    if cleaned.lower().startswith("cid:"):
+        cleaned = cleaned[4:]
+    cleaned = cleaned.strip("<>").strip()
+    return cleaned.lower()
+
+
+def _safe_com_prop(accessor: Any, prop_tag: str, default: Any = "") -> Any:
+    if accessor is None:
+        return default
+    try:
+        val = accessor.GetProperty(prop_tag)
+        return default if val is None else val
+    except Exception:
+        return default
+
+
+def _resolve_sender_email(item: Any) -> str:
+    sender_type = str(getattr(item, "SenderEmailType", "") or "").upper()
+    raw_addr = str(getattr(item, "SenderEmailAddress", "") or "").strip()
+    if sender_type == "EX":
+        try:
+            sender = getattr(item, "Sender", None)
+            if sender is not None:
+                ex_user = sender.GetExchangeUser()
+                if ex_user is not None:
+                    smtp = str(getattr(ex_user, "PrimarySmtpAddress", "") or "").strip()
+                    if smtp:
+                        return smtp
+                accessor = getattr(sender, "PropertyAccessor", None)
+                smtp = str(_safe_com_prop(accessor, PR_SMTP_ADDRESS, "") or "").strip()
+                if smtp:
+                    return smtp
+        except Exception:
+            pass
+    return raw_addr
+
+
+class _FallbackHTMLToMarkdown(HTMLParser):
+    """Lightweight stdlib HTML-to-Markdown fallback when `html2text` is not installed."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "head", "noscript", "title"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._out: list[str] = []
+        self._skip_depth = 0
+        self._link_stack: list[tuple[str, list[str]]] = []
+        self._in_pre = False
+        self._table_row: list[str] | None = None
+        self._table_rows: list[list[str]] = []
+
+    def _emit(self, text: str) -> None:
+        if self._link_stack:
+            self._link_stack[-1][1].append(text)
+        elif self._table_row is not None:
+            if not self._table_row:
+                self._table_row.append(text)
+            else:
+                self._table_row[-1] += text
+        else:
+            self._out.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        # Void elements (including meta and link) never open a skipped subtree.
+        if tag in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            level = min(6, int(tag[1]) + 1)
+            self._emit(f"\n\n{'#' * level} ")
+        elif tag in {"p", "div", "section", "article"}:
+            self._emit("\n\n")
+        elif tag == "br":
+            self._emit("  \n")
+        elif tag == "hr":
+            self._emit("\n\n---\n\n")
+        elif tag == "li":
+            self._emit("\n- ")
+        elif tag == "blockquote":
+            self._emit("\n\n> ")
+        elif tag == "pre":
+            self._in_pre = True
+            self._emit("\n\n```\n")
+        elif tag == "code" and not self._in_pre:
+            self._emit("`")
+        elif tag in {"strong", "b"}:
+            self._emit("**")
+        elif tag in {"em", "i"}:
+            self._emit("*")
+        elif tag == "a":
+            self._link_stack.append((attr_map.get("href", "").strip(), []))
+        elif tag == "img":
+            src = attr_map.get("src", "").strip()
+            alt = attr_map.get("alt", "").strip().replace("\n", " ")
+            if src:
+                self._emit(f"\n\n![{alt}]({src})\n\n")
+        elif tag == "table":
+            self._table_rows = []
+        elif tag == "tr":
+            self._table_row = []
+        elif tag in {"td", "th"} and self._table_row is not None:
+            self._table_row.append("")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth:
+            return
+        if tag in {"strong", "b"}:
+            self._emit("**")
+        elif tag in {"em", "i"}:
+            self._emit("*")
+        elif tag == "code" and not self._in_pre:
+            self._emit("`")
+        elif tag == "pre":
+            self._in_pre = False
+            self._emit("\n```\n\n")
+        elif tag == "a" and self._link_stack:
+            href, chunks = self._link_stack.pop()
+            label = "".join(chunks).strip()
+            if href and label and label != href:
+                self._emit(f"[{label}]({href})")
+            elif label:
+                self._emit(label)
+            elif href:
+                self._emit(href)
+        elif tag == "tr" and self._table_row is not None:
+            cleaned = [re.sub(r"\s+", " ", cell).strip().replace("|", r"\|") for cell in self._table_row]
+            if any(cleaned):
+                self._table_rows.append(cleaned)
+            self._table_row = None
+        elif tag == "table" and self._table_rows:
+            cols = max(len(r) for r in self._table_rows)
+            lines = []
+            for idx, row in enumerate(self._table_rows):
+                padded = row + [""] * (cols - len(row))
+                lines.append("| " + " | ".join(padded) + " |")
+                if idx == 0:
+                    lines.append("| " + " | ".join(["---"] * cols) + " |")
+            self._table_rows = []
+            self._emit("\n\n" + "\n".join(lines) + "\n\n")
+        elif tag in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol"}:
+            self._emit("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if self._in_pre:
+            self._emit(data)
+        else:
+            collapsed = re.sub(r"[ \t\r\n]+", " ", data)
+            if collapsed:
+                self._emit(collapsed)
+
+    def markdown(self) -> str:
+        text = "".join(self._out)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+
+def html_to_markdown(html_text: str) -> str:
+    """Convert Outlook HTML to clean UTF-8 Markdown (prefers `html2text`, falls back to stdlib)."""
+    if not html_text or not html_text.strip():
+        return ""
+    try:
+        import html2text  # type: ignore[import-not-found]
+    except ImportError:
+        parser = _FallbackHTMLToMarkdown()
+        parser.feed(html_text)
+        parser.close()
+        return parser.markdown()
+
+    converter = html2text.HTML2Text()
+    converter.body_width = 0  # Critical for Korean text, URLs, and Markdown tables.
+    converter.unicode_snob = True
+    converter.ignore_images = False
+    converter.ignore_links = False
+    converter.protect_links = True
+    converter.bypass_tables = False
+    converter.mark_code = True
+    text = converter.handle(html_text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _image_label(value: str) -> str:
+    return re.sub(r"[\[\]\r\n]", "_", value)
+
+
+def rewrite_html_cid_sources(
+    html_text: str,
+    cid_map: dict[str, str],
+    location_map: dict[str, str] | None = None,
+) -> tuple[str, set[str]]:
+    """Rewrite `<img src="cid:...">` in HTML before Markdown conversion.
+
+    Returns `(rewritten_html, used_asset_relpaths)` so callers know which saved
+    images were already embedded inline vs. attached separately.
+    """
+    used: set[str] = set()
+    loc_lookup = {k.lower(): v for k, v in (location_map or {}).items()}
+
+    def _replace_img(match: re.Match[str]) -> str:
+        tag = match.group(0)
+        src_match = _SRC_ATTR_RE.search(tag)
+        if not src_match:
+            return tag
+        raw_src = unescape(src_match.group(1) or src_match.group(2) or src_match.group(3) or "").strip()
+        replacement: str | None = None
+        if raw_src.lower().startswith("cid:"):
+            key = _normalize_cid(raw_src)
+            replacement = cid_map.get(key)
+            if replacement is None and "@" in key:
+                # Some Outlook templates drop or alter the @domain suffix in cid references.
+                short_key = key.split("@", 1)[0]
+                replacement = cid_map.get(short_key)
+        elif raw_src.lower() in loc_lookup:
+            replacement = loc_lookup[raw_src.lower()]
+        if replacement is None:
+            return tag
+        used.add(replacement)
+        start, end = src_match.span()
+        tag = f'{tag[:start]}src="{replacement}"{tag[end:]}'
+        # Keep brackets in Outlook-generated alt text from closing the Markdown label.
+        def clean_alt(attr: re.Match[str]) -> str:
+            value = unescape(attr[1] or attr[2] or attr[3] or "")
+            return f'alt="{escape(_image_label(value))}"'
+
+        return _ALT_ATTR_RE.sub(clean_alt, tag, count=1)
+
+    rewritten = _IMG_TAG_RE.sub(_replace_img, html_text)
+    return rewritten, used
+
+
+def _default_ocr_image(image_path: Path) -> str:
+    """Optional offline OCR via local `pytesseract` + `Pillow` (returns empty string if unavailable)."""
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+        import pytesseract  # type: ignore[import-not-found]
+    except ImportError:
+        return ""
+    lang = os.getenv("STUDIO_OCR_LANG", "kor+eng")
+    try:
+        with Image.open(image_path) as img:
+            text = pytesseract.image_to_string(img, lang=lang)
+    except Exception:
+        return ""
+    return re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+
+
+class OutlookMailService:
+    """Classic Outlook MAPI COM service with thread-safe CoInitialize lifecycle."""
+
+    def __init__(
+        self,
+        *,
+        coinitialize: bool | None = None,
+        app_factory: Callable[[], Any] | None = None,
+        pythoncom_module: Any | None = None,
+    ) -> None:
+        self._coinitialize_pref = coinitialize
+        self._app_factory = app_factory
+        self._pythoncom = pythoncom_module
+        self._com_initialized = False
+        self._owner_thread = threading.current_thread()
+        self._app: Any = None
+        self._namespace: Any = None
+        self._closed = False
+        self.fetch_errors: list[dict[str, str]] = []
+
+    def _check_thread(self) -> None:
+        if threading.current_thread() is not self._owner_thread:
+            raise RuntimeError("OutlookMailService must be used and closed on its creating thread")
+
+    def _ensure_connected(self) -> Any:
+        self._check_thread()
+        if self._closed:
+            raise RuntimeError("OutlookMailService is already closed")
+        if self._namespace is not None:
+            return self._namespace
+
+        factory = self._app_factory
+        if factory is None:
+            if sys.platform != "win32":
+                raise RuntimeError("Classic Outlook MAPI COM is only available on Windows (win32).")
+            try:
+                import pythoncom  # type: ignore[import-not-found]
+                import win32com.client  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError("Install pywin32 with: python -m pip install pywin32") from exc
+            self._pythoncom = pythoncom
+
+            def factory() -> Any:
+                return win32com.client.Dispatch("Outlook.Application")
+
+        need_com = self._coinitialize_pref
+        if need_com is None:
+            need_com = self._owner_thread is not threading.main_thread()
+        com = self._pythoncom
+        if need_com and com is not None:
+            # CoInitialize silently ignores RPC_E_CHANGED_MODE in pywin32.
+            if hasattr(com, "CoInitializeEx"):
+                com.CoInitializeEx(com.COINIT_APARTMENTTHREADED)
+            else:
+                com.CoInitialize()
+            self._com_initialized = True
+        try:
+            self._app = factory()
+            self._namespace = self._app.GetNamespace("MAPI")
+        except Exception as exc:
+            self.close()
+            raise RuntimeError(
+                "Failed to connect to Classic Outlook via COM. Ensure Classic Outlook "
+                "(not New Outlook) is installed and logged in on this Windows user session."
+            ) from exc
+        return self._namespace
+
+    def close(self) -> None:
+        """Release COM references and balance successful initialization on the owner thread."""
+        self._check_thread()
+        self._namespace = None
+        self._app = None
+        self._closed = True
+        if self._com_initialized:
+            self._com_initialized = False
+            self._pythoncom.CoUninitialize()
+
+    def __enter__(self) -> "OutlookMailService":
+        self._ensure_connected()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def list_folders(self) -> list[FolderInfo]:
+        """Return every accessible store folder with store name, full path, and mail count."""
+        ns = self._ensure_connected()
+        results: list[FolderInfo] = []
+
+        def _walk(folder: Any, store_name: str, prefix: str) -> None:
+            name = str(getattr(folder, "Name", "") or "")
+            full_path = f"{prefix}/{name}" if prefix else name
+            try:
+                items = getattr(folder, "Items", None)
+                item_count = int(getattr(items, "Count", 0)) if items is not None else 0
+            except Exception:
+                item_count = 0
+            try:
+                unread_count = int(getattr(folder, "UnReadItemCount", 0) or 0)
+            except Exception:
+                unread_count = 0
+            results.append(
+                FolderInfo(
+                    store_name=store_name,
+                    full_path=full_path,
+                    name=name,
+                    item_count=item_count,
+                    unread_count=unread_count,
+                    entry_id=str(getattr(folder, "EntryID", "") or ""),
+                    store_id=str(getattr(folder, "StoreID", "") or ""),
+                )
+            )
+            try:
+                subfolders = getattr(folder, "Folders", None)
+                if subfolders is not None:
+                    for sub in subfolders:
+                        _walk(sub, store_name, full_path)
+            except Exception:
+                return
+
+        for root_folder in ns.Folders:
+            store_name = str(getattr(root_folder, "Name", "") or "")
+            _walk(root_folder, store_name, "")
+        return results
+
+    def resolve_folder(self, folder_path: str) -> Any:
+        """Resolve a full folder path like `user@company.com/받은 편지함/프로젝트`."""
+        ns = self._ensure_connected()
+        target = _normalize_folder_path(folder_path)
+        if not target:
+            raise ValueError("Folder path must not be empty")
+        parts = target.split("/")
+
+        def _find_child(container: Any, name: str) -> Any | None:
+            wanted = name.casefold()
+            for child in container:
+                if str(getattr(child, "Name", "") or "").strip().casefold() == wanted:
+                    return child
+            return None
+
+        current = _find_child(ns.Folders, parts[0])
+        if current is None:
+            available = [str(getattr(f, "Name", "")) for f in ns.Folders]
+            raise FileNotFoundError(
+                f"Outlook store not found: {parts[0]!r} (available: {', '.join(available)})"
+            )
+        for segment in parts[1:]:
+            nxt = _find_child(current.Folders, segment)
+            if nxt is None:
+                raise FileNotFoundError(f"Outlook folder not found: {target!r} (missing {segment!r})")
+            current = nxt
+        return current
+
+    def fetch_messages(self, folder_path: str, **options: Any) -> list[EmailMessage]:
+        """Collect iter_messages for small callers. Inspect fetch_errors after completion."""
+        return list(self.iter_messages(folder_path, **options))
+
+    def iter_messages(
+        self,
+        folder_path: str,
+        *,
+        since_days: int | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int | None = None,
+        include_subfolders: bool = False,
+        save_images: bool = True,
+    ) -> Iterator[EmailMessage]:
+        """Yield detached mail on this thread, excluding undated items only for bounded periods."""
+        self._check_thread()
+        self.fetch_errors.clear()
+        if since_days is not None and since_days < 0:
+            raise ValueError("since_days must be >= 0")
+        if since is not None and since_days is not None:
+            raise ValueError("Specify either since_days or since, not both")
+
+        cutoff_since = _normalize_dt(since)
+        if since_days is not None:
+            cutoff_since = datetime.now(timezone.utc) - timedelta(days=since_days)
+        cutoff_until = _normalize_dt(until)
+
+        root_folder = self.resolve_folder(folder_path)
+        normalized_root = _normalize_folder_path(folder_path)
+        emitted = 0
+
+        def _collect(folder: Any, current_path: str) -> Iterator[EmailMessage]:
+            nonlocal emitted
+            items = folder.Items
+            sorted_desc = False
+            try:
+                items.Sort("[ReceivedTime]", True)
+                sorted_desc = True
+            except Exception:
+                pass  # A provider without Sort must scan the full collection.
+
+            for item in items:
+                if limit is not None and emitted >= limit:
+                    return
+                try:
+                    if getattr(item, "Class", None) != OL_CLASS_MAIL:
+                        continue
+                    received = _normalize_dt(getattr(item, "ReceivedTime", None))
+                    if received is None:
+                        if cutoff_since is not None or cutoff_until is not None:
+                            continue
+                    elif cutoff_until is not None and received > cutoff_until:
+                        continue
+                    elif cutoff_since is not None and received < cutoff_since:
+                        if sorted_desc:
+                            break
+                        continue
+                    message = self._extract_mail_item(item, current_path, received, save_images=save_images)
+                except Exception as exc:
+                    error = {"folder": current_path, "error": str(exc)}
+                    try:
+                        error["entryId"] = str(item.EntryID)
+                    except Exception:
+                        pass  # The item itself may be unreadable.
+                    self.fetch_errors.append(error)
+                    continue
+                finally:
+                    del item
+                emitted += 1
+                yield message
+                del message
+                self._ensure_connected()  # Reject resuming a suspended iterator on another thread.
+                if limit is not None and emitted >= limit:
+                    return
+
+            if include_subfolders:
+                for sub in folder.Folders:
+                    yield from _collect(sub, f"{current_path}/{sub.Name}")
+                    if limit is not None and emitted >= limit:
+                        return
+
+        yield from _collect(root_folder, normalized_root)
+
+    def _extract_mail_item(
+        self,
+        item: Any,
+        folder_path: str,
+        received_at: datetime | None,
+        *,
+        save_images: bool = True,
+    ) -> EmailMessage:
+        entry_id = str(getattr(item, "EntryID", "") or "")
+        parent = getattr(item, "Parent", None)
+        store_id = str(getattr(parent, "StoreID", "") or getattr(item, "StoreID", "") or "")
+        attachments: list[AttachmentData] = []
+        raw_attachments = getattr(item, "Attachments", None)
+        if raw_attachments is not None:
+            for att in raw_attachments:
+                att_type = int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE)
+                if att_type != OL_ATTACH_BY_VALUE:
+                    continue
+                accessor = getattr(att, "PropertyAccessor", None)
+                content_id = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_ID, "") or "").strip()
+                content_loc = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_LOCATION, "") or "").strip()
+                flags = _safe_com_prop(accessor, PR_ATTACH_FLAGS, 0)
+                is_inline = bool(content_id or content_loc or (isinstance(flags, int) and (flags & 4)))
+                fname = str(getattr(att, "FileName", "") or getattr(att, "DisplayName", "") or "attachment")
+                size = int(getattr(att, "Size", 0) or 0)
+                raw_bytes = None
+                ext = Path(fname).suffix.lower()
+                if save_images and ext in IMAGE_EXTS:
+                    with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
+                        destination = Path(tmp) / ("image" + ext)
+                        att.SaveAsFile(str(destination))
+                        raw_bytes = destination.read_bytes()
+                attachments.append(
+                    AttachmentData(
+                        filename=fname,
+                        content_id=content_id,
+                        content_location=content_loc,
+                        is_inline=is_inline,
+                        size=size,
+                        attach_type=att_type,
+                        content_bytes=raw_bytes,
+                    )
+                )
+
+        return EmailMessage(
+            entry_id=entry_id,
+            store_id=store_id,
+            folder_path=folder_path,
+            subject=str(getattr(item, "Subject", "") or "(제목 없음)").strip() or "(제목 없음)",
+            sender_name=str(getattr(item, "SenderName", "") or "").strip(),
+            sender_email=_resolve_sender_email(item),
+            to=str(getattr(item, "To", "") or "").strip(),
+            cc=str(getattr(item, "CC", "") or "").strip(),
+            received_at=received_at,
+            conversation_id=str(getattr(item, "ConversationID", "") or "").strip(),
+            conversation_topic=str(getattr(item, "ConversationTopic", "") or "").strip(),
+            body_html=str(getattr(item, "HTMLBody", "") or ""),
+            body_text=str(getattr(item, "Body", "") or ""),
+            attachments=attachments,
+        )
+
+
+def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
+    """Use store-qualified keys only. Bare EntryIDs are for legacy headers without a key."""
+    mapping: dict[str, str] = {}
+    if _check_output_path(index_path):
+        try:
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        entries = payload.get("entries") if isinstance(payload, dict) else None
+        if isinstance(entries, dict):
+            for key, name in entries.items():
+                if not (re.fullmatch(r"sha256:[a-f0-9]{64}", key)
+                        and isinstance(name, str) and name.endswith(".md")
+                        and name == sanitize_filename(name, max_len=255)
+                        and not name.startswith(".")):
+                    continue
+                try:
+                    if _check_output_path(target_dir / name):
+                        mapping[key] = name
+                except (OSError, ValueError):
+                    continue
+
+    # Recover committed documents after a lost or interrupted index write.
+    for md_file in target_dir.glob("*.md"):
+        try:
+            if not _check_output_path(md_file):
+                continue
+            with md_file.open(encoding="utf-8", errors="replace") as stream:
+                head = stream.read(8192)
+        except (OSError, ValueError):
+            continue
+        if not head.startswith("---\n"):
+            continue
+        header = head[4:].partition("\n---\n")[0]
+        if match := _FRONTMATTER_KEY_RE.search(header):
+            mapping[match[1]] = md_file.name
+        elif not re.search(r"^outlook_dedup_key:", header, re.MULTILINE):
+            if entry := _FRONTMATTER_ENTRY_RE.search(header):
+                mapping["legacy:" + entry[1].strip()] = md_file.name
+    return mapping
+
+
+def _save_export_index(index_path: Path, mapping: dict[str, str]) -> None:
+    payload = {
+        "version": 1,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+        "entries": {k: v for k, v in mapping.items() if k.startswith("sha256:")},
+    }
+    atomic_write_text(index_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _render_email_markdown(
+    msg: EmailMessage,
+    body_md: str,
+    *,
+    saved_assets: list[str],
+    extra_images: list[tuple[str, str]],
+    non_image_attachments: list[AttachmentData],
+    ocr_by_asset: dict[str, str],
+) -> str:
+    received_iso = msg.received_at.isoformat() if msg.received_at else ""
+    sender = f"{msg.sender_name} <{msg.sender_email}>" if (msg.sender_name and msg.sender_email) else (
+        msg.sender_email or msg.sender_name
+    )
+
+    frontmatter = [
+        "---",
+        'source: "outlook"',
+        f"outlook_entry_id: {_yaml_quote(msg.entry_id)}",
+        f"outlook_dedup_key: {_yaml_quote(msg.dedup_key)}",
+        f"folder: {_yaml_quote(msg.folder_path)}",
+        f"subject: {_yaml_quote(msg.subject)}",
+        f"from: {_yaml_quote(sender)}",
+        f"to: {_yaml_quote(msg.to)}",
+    ]
+    if msg.cc:
+        frontmatter.append(f"cc: {_yaml_quote(msg.cc)}")
+    if received_iso:
+        frontmatter.append(f"received_at: {_yaml_quote(received_iso)}")
+    if msg.conversation_id:
+        frontmatter.append(f"conversation_id: {_yaml_quote(msg.conversation_id)}")
+    if saved_assets:
+        frontmatter.append(f"assets: {json.dumps(saved_assets, ensure_ascii=False)}")
+    frontmatter.append("---")
+
+    def cell(value: str) -> str:
+        return value.replace("|", r"\|")
+
+    meta_lines = [
+        f"# {msg.subject}",
+        "",
+        "| 항목 | 내용 |",
+        "| --- | --- |",
+        f"| 보낸 사람 | {cell(sender)} |",
+        f"| 받는 사람 | {cell(msg.to)} |",
+    ]
+    if msg.cc:
+        meta_lines.append(f"| 참조 | {cell(msg.cc)} |")
+    if received_iso:
+        meta_lines.append(f"| 수신 시각 | {received_iso} |")
+    meta_lines.append(f"| 폴더 | {cell(msg.folder_path)} |")
+
+    sections = ["\n".join(frontmatter), "\n".join(meta_lines), "## 본문\n\n" + (body_md or "(본문 없음)")]
+
+    if ocr_by_asset:
+        inline_ocr_lines: list[str] = []
+        for rel_asset, text in ocr_by_asset.items():
+            if not text.strip():
+                continue
+            quoted = "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
+            inline_ocr_lines.append(f"### 이미지 텍스트 ({rel_asset})\n\n{quoted}")
+        if inline_ocr_lines:
+            sections.append("## 이미지 추출 텍스트\n\n" + "\n\n".join(inline_ocr_lines))
+
+    if extra_images:
+        img_lines = [f"![{alt}]({rel_path})" for alt, rel_path in extra_images]
+        sections.append("## 첨부 이미지\n\n" + "\n\n".join(img_lines))
+
+    if non_image_attachments:
+        att_lines = [
+            f"- {att.filename} ({att.size:,} bytes)" if att.size else f"- {att.filename}"
+            for att in non_image_attachments
+        ]
+        sections.append("## 첨부 파일\n\n" + "\n".join(att_lines))
+
+    return "\n\n".join(sections).rstrip() + "\n"
+
+
+def export_messages_to_raw(
+    messages: Iterable[EmailMessage],
+    output_dir: Path,
+    *,
+    save_images: bool = True,
+    min_image_bytes: int = 1024,
+    enable_ocr: bool = False,
+    ocr_fn: Callable[[Path], str] | None = None,
+    dry_run: bool = False,
+) -> ExportResult:
+    """Export normalized emails into `output_dir` (e.g. `<wiki>/raw/outlook/<folder>`)."""
+    target_dir = Path(os.path.abspath(output_dir))
+    _check_output_dir(target_dir)
+    assets_dir = target_dir / "assets"
+    _check_output_path(assets_dir, directory=True)
+    index_path = target_dir / _INDEX_FILENAME
+    existing = _load_export_index(index_path, target_dir)
+
+    scanned = 0
+    exported = 0
+    skipped = 0
+    failed = 0
+    images_saved = 0
+    exported_files: list[str] = []
+    errors: list[dict[str, str]] = []
+    ocr_runner = ocr_fn or (_default_ocr_image if enable_ocr else None)
+
+    for msg in messages:
+        scanned += 1
+        if not msg.entry_id:
+            failed += 1
+            errors.append({"subject": msg.subject, "error": "Missing EntryID"})
+            continue
+
+        if msg.dedup_key in existing or "legacy:" + msg.entry_id in existing:
+            skipped += 1
+            continue
+
+        try:
+            short_hash = hashlib.sha256(msg.dedup_key.encode("utf-8")).hexdigest()[:10]
+            date_prefix = msg.received_at.strftime("%Y-%m-%d") if msg.received_at else "undated"
+            base_slug = sanitize_filename(msg.subject, fallback="mail", max_len=64)
+            md_filename = f"{date_prefix}_{short_hash}_{base_slug}.md"
+            md_path = target_dir / md_filename
+            _check_output_path(md_path)
+
+            cid_map: dict[str, str] = {}
+            location_map: dict[str, str] = {}
+            saved_assets: list[str] = []
+            saved_image_entries: list[tuple[str, str, bytes]] = []
+            non_image_attachments: list[AttachmentData] = []
+            ocr_by_asset: dict[str, str] = {}
+
+            img_index = 0
+            for att in msg.attachments:
+                if not att.is_image:
+                    non_image_attachments.append(att)
+                    continue
+                if not save_images:
+                    continue
+                raw_bytes = att.read_bytes()
+                if min_image_bytes > 0 and len(raw_bytes) < min_image_bytes:
+                    continue
+                img_index += 1
+                ext = att.suffix
+                safe_img = re.sub(r"[^\w-]+", "_", Path(att.filename).stem)[:36] or "image"
+                asset_name = f"{short_hash}_{img_index:02d}_{safe_img}{ext}"
+                asset_rel = f"assets/{asset_name}"
+                _check_output_path(assets_dir / asset_name)
+                saved_assets.append(asset_rel)
+                saved_image_entries.append((att.filename, asset_rel, raw_bytes))
+
+                if att.content_id:
+                    norm_cid = _normalize_cid(att.content_id)
+                    cid_map[norm_cid] = asset_rel
+                    if "@" in norm_cid:
+                        cid_map.setdefault(norm_cid.split("@", 1)[0], asset_rel)
+                if att.content_location:
+                    location_map[att.content_location.strip().lower()] = asset_rel
+
+                if enable_ocr and ocr_runner is not None and not dry_run:
+                    with tempfile.TemporaryDirectory(prefix="outlook_ocr_") as tmp:
+                        preview = Path(tmp) / asset_name
+                        preview.write_bytes(raw_bytes)
+                        extracted_text = (ocr_runner(preview) or "").strip()
+                    if extracted_text:
+                        ocr_by_asset[asset_rel] = extracted_text
+
+            used_inline_assets: set[str] = set()
+            if msg.body_html.strip():
+                rewritten_html, used_inline_assets = rewrite_html_cid_sources(
+                    msg.body_html, cid_map, location_map
+                )
+                body_md = html_to_markdown(rewritten_html)
+                if not body_md.strip():
+                    body_md = msg.body_text.strip()
+                    used_inline_assets.clear()
+                # Catch any remaining cid: links that survived HTML parsing.
+                def _md_cid_sub(match: re.Match[str]) -> str:
+                    alt, cid_uri = match.group(1), match.group(2)
+                    key = _normalize_cid(cid_uri)
+                    rel = cid_map.get(key) or (cid_map.get(key.split("@", 1)[0]) if "@" in key else None)
+                    if not rel:
+                        return match.group(0)
+                    used_inline_assets.add(rel)
+                    return f"![{alt}]({rel})"
+
+                body_md = _CID_MD_RE.sub(_md_cid_sub, body_md)
+            else:
+                body_md = msg.body_text.strip()
+
+            extra_images = [
+                (_image_label(fname), rel)
+                for fname, rel, _ in saved_image_entries if rel not in used_inline_assets
+            ]
+            markdown_doc = _render_email_markdown(
+                msg,
+                body_md,
+                saved_assets=saved_assets,
+                extra_images=extra_images,
+                non_image_attachments=non_image_attachments,
+                ocr_by_asset=ocr_by_asset,
+            )
+
+            encoded = markdown_doc.encode("utf-8")
+            if len(encoded) > MAX_MARKDOWN_BYTES:
+                raise ValueError(
+                    f"Markdown size {len(encoded):,} bytes exceeds Studio limit {MAX_MARKDOWN_BYTES:,} bytes"
+                )
+            if not dry_run:
+                for _, relative, data in saved_image_entries:
+                    atomic_write_bytes(target_dir / relative, data)
+                atomic_write_bytes(md_path, encoded)
+            existing[msg.dedup_key] = md_filename
+            images_saved += len(saved_image_entries)
+            exported += 1
+            exported_files.append(md_path.as_posix())
+        except Exception as exc:
+            failed += 1
+            errors.append({"entryId": msg.entry_id, "subject": msg.subject, "error": str(exc)})
+
+    index_error = ""
+    if not dry_run and (exported or (skipped and not index_path.exists())):
+        try:
+            _save_export_index(index_path, existing)
+        except (OSError, ValueError) as exc:
+            # The documents are committed. Their headers recover the cache on the next run.
+            index_error = str(exc)
+
+    return ExportResult(
+        index_error=index_error,
+        output_dir=target_dir.as_posix(),
+        scanned=scanned,
+        exported=exported,
+        skipped=skipped,
+        failed=failed,
+        images_saved=images_saved,
+        exported_files=tuple(exported_files),
+        errors=tuple(errors),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Export local Windows Classic Outlook emails to Studio v2 Markdown under raw/."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    folders_cmd = sub.add_parser("folders", help="List Outlook stores, full folder paths, and mail counts.")
+    folders_cmd.add_argument("--json", action="store_true", help="Output JSON.")
+
+    export_cmd = sub.add_parser("export", help="Export emails from a selected Outlook folder to Markdown.")
+    export_cmd.add_argument("--folder", required=True, help='Full Outlook folder path, e.g. "user@co.com/받은 편지함".')
+    export_cmd.add_argument("--out", required=True, type=Path, help="Destination directory under raw/ (e.g. wiki/raw/outlook/inbox).")
+    period = export_cmd.add_mutually_exclusive_group()
+    period.add_argument("--days", type=int, default=None, help="Fetch only emails received in the last N days.")
+    period.add_argument("--all", action="store_true", help="Fetch emails across the entire time range.")
+    export_cmd.add_argument("--limit", type=int, default=None, help="Maximum number of emails to fetch.")
+    export_cmd.add_argument("--subfolders", action="store_true", help="Include child folders recursively.")
+    export_cmd.add_argument("--no-images", action="store_true", help="Do not save image attachments into assets/.")
+    export_cmd.add_argument(
+        "--min-image-bytes",
+        type=int,
+        default=1024,
+        help="Skip tiny images (e.g. tracking pixels) smaller than this byte threshold (0 keeps all).",
+    )
+    export_cmd.add_argument("--ocr", action="store_true", help="Run optional offline OCR on saved images.")
+    export_cmd.add_argument("--dry-run", action="store_true", help="Scan and report without writing files.")
+    export_cmd.add_argument("--json", action="store_true", help="Output JSON summary.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    with OutlookMailService() as service:
+        if args.command == "folders":
+            folders = service.list_folders()
+            if args.json:
+                print(json.dumps([f.to_dict() for f in folders], ensure_ascii=False, indent=2))
+            else:
+                for f in folders:
+                    print(f"[{f.store_name}] {f.full_path} ({f.item_count} items, {f.unread_count} unread)")
+            return 0
+
+        since_days = None if args.all else args.days
+        messages = service.iter_messages(
+            args.folder,
+            since_days=since_days,
+            limit=args.limit,
+            include_subfolders=args.subfolders,
+            save_images=not args.no_images,
+        )
+        result = export_messages_to_raw(
+            messages,
+            args.out,
+            save_images=not args.no_images,
+            min_image_bytes=max(0, args.min_image_bytes),
+            enable_ocr=args.ocr,
+            dry_run=args.dry_run,
+        )
+        if service.fetch_errors:
+            count = len(service.fetch_errors)
+            result = replace(result, scanned=result.scanned + count, failed=result.failed + count,
+                             errors=(*result.errors, *service.fetch_errors))
+        if args.json:
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Exported {result.exported} / {result.scanned} emails "
+                f"(skipped={result.skipped}, failed={result.failed}, images={result.images_saved}) -> {result.output_dir}"
+            )
+            for error in result.errors:
+                print(f"{error.get('entryId') or error.get('folder') or error.get('subject')}: {error['error']}",
+                      file=sys.stderr)
+            if result.index_error:
+                print(f"Index write failed: {result.index_error}", file=sys.stderr)
+        return 1 if result.failed or result.index_error else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

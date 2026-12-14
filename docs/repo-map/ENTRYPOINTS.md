@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Entrypoints
 
+- [Classic Outlook export](../../scripts/outlook_to_markdown.py) lists local stores with `folders` and streams mail with `export --folder <path> --out <workspace>/raw/outlook`. The [Windows instructions](../../studio/README.md) describe date filters, image handling and retry behavior.
+
 - [Studio-v2.bat](../../Studio-v2.bat) starts the [source launcher](../../scripts/run_studio.py) on a free port. The [browser](../../studio/web/app.js) starts with `GET /api/v2/session` and supports older servers through health and graph discovery. [Windows startup verification](../../.github/workflows/studio-windows-startup.yml) drives the actual BAT and Edge.
 
 - [Studio v2 API](../../studio/api/server.py) provides local model controls at `POST /api/v2/llm/reasoning`, stops pre-publication work at `POST /api/v2/ingest/cancel` and resumes a stopped run at `POST /api/v2/ingest/resume/stream` without a review decision. [Wiki file and health actions](../../studio/web/app.js) require explicit user initiation. The ONNX settings use `POST /api/v2/onnx/reindex` for both first-time setup and subsequent rebuilds.

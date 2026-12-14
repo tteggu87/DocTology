@@ -1,10 +1,12 @@
 /** Workspace links resolve against the loaded file inventory. Document text stays text. */
 const CODE_SPAN = /(?<!`)(?<ticks>`+)(?!`)(?<code>.+?)(?<!`)\k<ticks>(?!`)/;
+const IMAGE = /!\[(?<imgAlt>[^\]\n]*)\]\((?:<(?<imgAnglePath>[^>\n]+)>|(?<imgPlainPath>(?:[^()\s]|\([^()\n]*\))+))\)/;
 const LINK = /\[\[(?<wiki>[^\]\n]+)\]\]|\[(?<label>[^\]\n]+)\]\((?:<(?<anglePath>[^>\n]+)>|(?<plainPath>(?:[^()\s]|\([^()\n]*\))+))\)|\[(?<number>\d+)\]/;
-const INLINE = new RegExp([CODE_SPAN.source, LINK.source, /\*+|~~/.source].join("|"), "g");
+const INLINE = new RegExp([CODE_SPAN.source, IMAGE.source, LINK.source, /\*+|~~/.source].join("|"), "g");
 const TABLE_TOKEN = new RegExp([CODE_SPAN.source, /\\[\\|]|\|/.source].join("|"), "g");
 const FORMAT_TAG = { "*": "em", "**": "strong", "~~": "del" };
 const EXTERNAL = /^(?:[a-z][a-z\d+.-]*:|[\\/]{2})/i;
+const LOCAL_IMAGE_EXT = /\.(?:png|jpe?g|gif|webp)$/i;
 
 export function headingSlug(text) {
   return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
@@ -60,6 +62,32 @@ function resolvePath(target, ctx, wiki) {
   return null;
 }
 
+function imageNode(fields, ctx) {
+  const alt = (fields.imgAlt || "").trim();
+  const rawTarget = (fields.imgAnglePath || fields.imgPlainPath || "").trim();
+  const [encoded] = rawTarget.split("#", 2);
+  let target;
+  try {
+    target = decodeURIComponent(encoded).replace(/\\/g, "/");
+  } catch {
+    return { text: alt };
+  }
+  if (!target || EXTERNAL.test(target.trimStart()) || !LOCAL_IMAGE_EXT.test(target)) {
+    return { text: alt };
+  }
+  const directory = ctx.sourcePath ? ctx.sourcePath.split("/").slice(0, -1) : [];
+  const resolved = target.startsWith("/") ? pathWithinRoot([], target) : pathWithinRoot(directory, target);
+  if (!resolved || !/^(?:raw|wiki)\//.test(resolved)) {
+    return { text: alt };
+  }
+  const img = document.createElement("img");
+  img.className = "md-image";
+  img.setAttribute("src", "/api/v2/files/raw?path=" + encodeURIComponent(resolved));
+  img.setAttribute("alt", alt || resolved.split("/").pop());
+  img.setAttribute("loading", "lazy");
+  return { text: alt, node: img };
+}
+
 function linkNode(fields, token, ctx) {
   const { wiki, label, anglePath, plainPath, number } = fields;
   const [target, alias] = wiki ? wiki.split("|", 2) : [anglePath || plainPath, label];
@@ -103,6 +131,8 @@ function inline(parent, text, ctx, headingParts) {
       const node = document.createElement("code");
       node.textContent = match.groups.code;
       tokens.push({ text: node.textContent, node });
+    } else if (match.groups.imgAlt !== undefined) {
+      tokens.push(imageNode(match.groups, ctx));
     } else if (token.startsWith("[")) {
       tokens.push(linkNode(match.groups, token, ctx));
     } else {

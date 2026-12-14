@@ -13,9 +13,34 @@ from urllib.request import Request, urlopen
 from studio.__main__ import main as cli_main, resolve_mode
 from studio.api.server import StudioServerApp, create_server
 from studio.core.llm import CallableLLMClient
+from studio.graphs.lint_graph import WikiLintGraph
 
 
 class TestStudioV2LintAndLauncher(unittest.TestCase):
+    def test_assets_require_actual_sibling_markdown_links(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / "raw" / "mail"
+        assets = folder / "assets"
+        (assets / "nested").mkdir(parents=True)
+        for name in ("inline.png", "space name.jpg", "nested/a.webp", "orphan.png", "example.png", "code.jpg"):
+            (assets / name).touch()
+        (folder / "mail.md").write_text(
+            "---\ncomment: '![demo](assets/example.png)'\n---\n"
+            "![inline](./assets/inline.png)\n[chart](assets/space%20name.jpg)\n"
+            "![nested](<assets/nested/a.webp>)\n"
+            "![external](https://example.org/assets/orphan.png)\n"
+            "![other](other/assets/orphan.png)\n"
+            "~~~markdown\n![example](assets/example.png)\n~~~\n"
+            "`![example](assets/example.png)`\n"
+            "```md\n![code](assets/code.jpg)\n```\n",
+            encoding="utf-8",
+        )
+        graph = WikiLintGraph(workspace_root=root, mode="wiki")
+        missing = {issue.path for issue in graph._raw_source_issues() if issue.code == "extraction_required"}
+        self.assertEqual(missing, {"raw/mail/assets/" + name for name in ("orphan.png", "example.png", "code.jpg")})
+        (folder / "mail.md").write_text("# Unrelated\n")
+        self.assertEqual(sum(i.code == "extraction_required" for i in graph._raw_source_issues()), 6)
+
     def test_lint_graph_http_api_and_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

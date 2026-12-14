@@ -2,6 +2,22 @@
 
 Studio v2는 로컬 위키에서 질문에 답하고, 원문을 위키에 반영하고, 링크와 문서 상태를 점검합니다. [기존 Wiki Studio](../dashboard/README.md)는 Pi를 사용합니다. v2는 LangGraph와 OpenAI 호환 API를 사용하며 실행 파일과 대화 기록이 별도입니다.
 
+## Windows Classic Outlook 메일 가져오기
+
+로그인한 Windows Classic Outlook과 Python 3.11 이상이 있으면 저장소 루트에서 [독립 내보내기 도구](../scripts/outlook_to_markdown.py)를 실행할 수 있습니다. 새 Outlook은 지원하지 않습니다. 먼저 `folders`에서 실제 경로를 확인하세요.
+
+```powershell
+py -m pip install pywin32 html2text
+py scripts/outlook_to_markdown.py folders
+py scripts/outlook_to_markdown.py export --folder "user@company.com/받은 편지함" --days 7 --out "C:\MyWiki\raw\outlook\inbox" --json
+```
+
+- `--days 7`은 시각을 알 수 없는 메일을 제외합니다. `--all`은 해당 메일까지 포함합니다. 하위 폴더는 `--subfolders`로 선택합니다.
+- `html2text`가 없으면 표준 라이브러리를 사용합니다. PNG, JPEG, GIF, WebP 이미지는 `assets/`에 저장하며 기본적으로 1,024바이트 미만은 생략합니다. `--no-images`로 이미지 저장을 끄거나 `--ocr`로 로컬 Pillow, pytesseract 및 Tesseract를 사용할 수 있습니다.
+- Studio에서 **변경 감지**를 누르세요. 본문과 OCR 결과를 합친 Markdown이 UTF-8 기준 2,000,000바이트를 초과하면 해당 메일은 실패로 보고됩니다. 나머지 메일은 계속 처리합니다.
+- 같은 폴더에 다시 내보내면 StoreID와 EntryID 조합으로 중복을 건너뜁니다. `indexError`가 있더라도 이미 저장된 문서는 유지되며 다음 실행에서 문서 머리말로 중복 여부를 확인합니다. 출력 폴더와 파일에 심볼릭 링크나 정션을 사용하지 마세요.
+- 발신자, 수신자, 본문과 이미지에 개인정보가 포함될 수 있습니다. Studio로 질문하거나 위키를 만들기 전에 대상 폴더와 모델 서버를 확인하세요.
+
 ## 외부 임베딩 모델
 
 **ONNX 설정**에서 이 기기의 모델 폴더를 스캔하거나 `.onnx` 파일과 해당 모델의 `tokenizer.json`을 지정합니다. 앱에는 특정 임베딩 모델이 포함되지 않으며 자동 다운로드도 없습니다. 모델 없이도 키워드·링크 검색이 가능합니다. 답변용 LLM은 별도로 설정합니다.

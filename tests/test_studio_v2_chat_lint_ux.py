@@ -98,12 +98,59 @@ const get = id => {
 };
 globalThis.document = {createElement: tag => new Element(tag), createDocumentFragment: () => new Element("fragment"), getElementById: get};
 // Run production functions with the real Markdown parser, before browser event registration.
-const source = fs.readFileSync("studio/web/app.js", "utf8").split("/* ---------- Event Listeners")[0]
+const script = fs.readFileSync("studio/web/app.js", "utf8");
+const source = script.split("/* ---------- Event Listeners")[0]
   .replace(/^import .*;$/gm, "");
-const {formatAnswerForCopy, enhanceCodeBlocks, runWikiLint, nearChatBottom} =
+const {formatAnswerForCopy, enhanceCodeBlocks, runWikiLint, nearChatBottom, setIngestStage} =
   Function("markdown", "createKnowledgeLoom", "createPipelineDeck", "matchMedia", source +
-    "\nreturn {formatAnswerForCopy, enhanceCodeBlocks, runWikiLint, nearChatBottom}")(
+    "\nreturn {formatAnswerForCopy, enhanceCodeBlocks, runWikiLint, nearChatBottom, setIngestStage}")(
     markdown, () => ({}), () => ({}), () => ({}));
+
+const html = fs.readFileSync("studio/web/index.html", "utf8");
+const layout = get("ingest-layout");
+const idle = ["raw-source-card", "deck-header", "ingest-command-deck", "ingest-loom-stage", "review-card", "ingest-result-card"];
+const active = ["deck-header", "review-card", "ingest-command-deck", "ingest-loom-stage", "ingest-result-card", "raw-source-card"];
+const order = idle.map(id => html.indexOf('"' + id + '"'));
+assert.ok(order.every((v, i) => v >= 0 && (!i || v > order[i - 1])));
+layout.dataset.stage = "idle";
+layout.children = idle.map(get);
+layout.insertBefore = (node, anchor) => {
+  layout.removeChild(node);
+  layout.children.splice(anchor ? layout.children.indexOf(anchor) : layout.children.length, 0, node);
+  if (document.activeElement === node) document.activeElement = null;
+};
+layout.prepend = node => layout.insertBefore(node, layout.firstChild);
+layout.append = node => layout.insertBefore(node, null);
+layout.contains = node => layout.children.includes(node);
+const raw = get("raw-source-card");
+let selections = 0;
+raw.addEventListener("change", () => selections++);
+raw.focus = () => { document.activeElement = raw; };
+raw.focus();
+for (const [stage, ids] of [["active", active], ["active", active], ["idle", idle]]) {
+  setIngestStage(stage);
+  assert.equal(layout.dataset.stage, stage);
+  assert.equal(layout.children.length, ids.length);
+  ids.forEach((id, index) => assert.equal(layout.children[index], get(id)));
+  assert.equal(document.activeElement, raw);
+  raw.dispatchEvent(new Event("change"));
+}
+assert.equal(selections, 3);
+document.activeElement = null;
+
+const dialog = get("llm-settings-dialog");
+const headerClose = get("llm-close-btn");
+const save = get("llm-save-btn");
+let closes = 0;
+dialog.close = () => { closes++; };
+Function("$", script.slice(script.indexOf('$("llm-close-btn").addEventListener'),
+                           script.indexOf('$("llm-settings-dialog").addEventListener("close"')))(get);
+for (const saving of [true, false]) {
+  save.disabled = saving;
+  headerClose.dispatchEvent(new Event("click"));
+  assert.equal(closes, saving ? 0 : 1);
+  assert.equal(dialog.dispatchEvent(new Event("cancel", {cancelable:true})), !saving);
+}
 const receipts = [{path:"wiki/A.md"}, {path:"wiki/B note.md"}, {path:"wiki/B note.md"}];
 const body = "[기존](wiki/A.md#intro) and " + String.fromCharCode(96) + "[code](wiki/B%20note.md)" + String.fromCharCode(96);
 assert.equal(formatAnswerForCopy(body, receipts), body + "\n\n### 참고 출처\n\n1. [wiki/B note.md](<wiki/B%20note.md>)");

@@ -1,0 +1,575 @@
+"""Tests for scripts/outlook_to_markdown.py and Studio v2 raw/assets integration."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone, tzinfo
+import io
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from urllib.parse import quote
+from urllib.request import urlopen
+
+from scripts import outlook_to_markdown as outlook
+from scripts.outlook_to_markdown import (
+    AttachmentData,
+    EmailMessage,
+    OL_ATTACH_BY_VALUE,
+    OL_CLASS_MAIL,
+    PR_ATTACH_CONTENT_ID,
+    PR_ATTACH_FLAGS,
+    OutlookMailService,
+    export_messages_to_raw,
+    sanitize_filename,
+)
+from studio.api.server import StudioServerApp, _build_raw_source_board, create_server
+from studio.core.llm import CallableLLMClient
+from studio.core.units import split_source_units
+from studio.graphs.lint_graph import WikiLintGraph
+
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"0" * 2048
+_TINY_PIXEL = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+class _FakePropertyAccessor:
+    def __init__(self, props: dict[str, object]) -> None:
+        self._props = props
+
+    def GetProperty(self, tag: str) -> object:
+        if tag not in self._props:
+            raise KeyError(tag)
+        return self._props[tag]
+
+
+class _FakeAttachment:
+    def __init__(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        content_id: str = "",
+        flags: int = 0,
+        attach_type: int = OL_ATTACH_BY_VALUE,
+    ) -> None:
+        self.FileName = filename
+        self.DisplayName = filename
+        self.Size = len(data)
+        self.Type = attach_type
+        self._data = data
+        props: dict[str, object] = {}
+        if content_id:
+            props[PR_ATTACH_CONTENT_ID] = content_id
+        if flags:
+            props[PR_ATTACH_FLAGS] = flags
+        self.PropertyAccessor = _FakePropertyAccessor(props)
+
+    def SaveAsFile(self, dest: str) -> None:
+        Path(dest).write_bytes(self._data)
+
+
+class _FakeExchangeUser:
+    def __init__(self, smtp: str) -> None:
+        self.PrimarySmtpAddress = smtp
+
+
+class _FakeSender:
+    def __init__(self, smtp: str) -> None:
+        self._smtp = smtp
+
+    def GetExchangeUser(self) -> _FakeExchangeUser:
+        return _FakeExchangeUser(self._smtp)
+
+
+class _FakeMailItem:
+    def __init__(
+        self,
+        *,
+        entry_id: str,
+        store_id: str,
+        subject: str,
+        received: datetime,
+        html_body: str = "",
+        text_body: str = "",
+        attachments: list[_FakeAttachment] | None = None,
+        item_class: int = OL_CLASS_MAIL,
+        sender_name: str = "홍길동",
+        sender_email: str = "/O=EXCHANGELABS/OU=EXCHANGE/CN=HONG",
+        sender_type: str = "EX",
+        smtp_email: str = "hong@example.com",
+    ) -> None:
+        self.Class = item_class
+        self.EntryID = entry_id
+        self.StoreID = store_id
+        self.Subject = subject
+        self.ReceivedTime = received
+        self.HTMLBody = html_body
+        self.Body = text_body
+        self.Attachments = attachments or []
+        self.SenderName = sender_name
+        self.SenderEmailAddress = sender_email
+        self.SenderEmailType = sender_type
+        self.Sender = _FakeSender(smtp_email) if sender_type == "EX" else None
+        self.To = "team@example.com"
+        self.CC = "lead@example.com"
+        self.ConversationID = "CONV-001"
+        self.ConversationTopic = subject
+
+
+class _FakeItems(list):
+    @property
+    def Count(self) -> int:
+        return len(self)
+
+    def Sort(self, prop: str, descending: bool = False) -> None:
+        if prop == "[ReceivedTime]":
+            self.sort(key=lambda m: m.ReceivedTime, reverse=descending)
+
+
+class _FakeFolder:
+    def __init__(
+        self,
+        name: str,
+        *,
+        store_id: str = "STORE-1",
+        items: list[object] | None = None,
+        subfolders: list["_FakeFolder"] | None = None,
+        unread: int = 0,
+    ) -> None:
+        self.Name = name
+        self.EntryID = f"FOLDER-{name}"
+        self.StoreID = store_id
+        self.Items = _FakeItems(items or [])
+        self.Folders = subfolders or []
+        self.UnReadItemCount = unread
+
+
+class _FakeNamespace:
+    def __init__(self, stores: list[_FakeFolder]) -> None:
+        self.Folders = stores
+
+
+class _FakeOutlookApp:
+    def __init__(self, stores: list[_FakeFolder]) -> None:
+        self._ns = _FakeNamespace(stores)
+
+    def GetNamespace(self, kind: str) -> _FakeNamespace:
+        assert kind == "MAPI"
+        return self._ns
+
+
+class _FakePythonCom:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, int]] = []
+
+    def CoInitialize(self) -> None:
+        self.events.append(("init", threading.get_ident()))
+
+    def CoUninitialize(self) -> None:
+        self.events.append(("uninit", threading.get_ident()))
+
+
+class TestOutlookToMarkdown(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.out = self.root / "raw" / "mail"
+        self.index = self.out / ".outlook_export_index.json"
+
+    def test_fallback_void_tags_empty_conversion_and_table_cells(self) -> None:
+        html = (
+            '<head><meta charset="utf-8"><link rel="stylesheet"><title>secret</title></head>'
+            '<body><input><area><base><col><embed><param><source><track><wbr>'
+            '<p>계약 내용<br>마감일</p><hr><img src="cid:a"></body>'
+        )
+        image = AttachmentData("사진.png", "a", content_bytes=_PNG_BYTES)
+        msgs = [
+            EmailMessage("1", "A", "folder|name", "first", sender_name="a|b", to="x|y",
+                         cc="c|d", body_html=html, attachments=[image]),
+            EmailMessage("2", "A", "folder", "second", body_html="<head><meta></head>",
+                         body_text="일반 텍스트 복원"),
+        ]
+        with patch.dict(sys.modules, {"html2text": None}):
+            result = export_messages_to_raw(msgs, self.out)
+        first, second = [Path(path).read_text(encoding="utf-8") for path in result.exported_files]
+        for expected in ("계약 내용", "마감일", "](assets/", r"a\|b", r"x\|y", r"c\|d", r"folder\|name"):
+            self.assertIn(expected, first)
+        self.assertNotIn("secret", first)
+        self.assertIn("일반 텍스트 복원", second)
+
+    def test_store_scoped_recovery_and_legacy_entry_fallback(self) -> None:
+        a, b, c = [EmailMessage("SAME", store, "folder", "note") for store in "ABC"]
+        self.assertEqual(export_messages_to_raw([a, b, a], self.out, dry_run=True).exported, 2)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(export_messages_to_raw([a], self.out).exported, 1)
+        old = json.loads(self.index.read_text())
+        old["entries"]["SAME"] = old["entries"][a.dedup_key]
+        self.index.write_text(json.dumps(old))
+        self.assertEqual(export_messages_to_raw([a, b], self.out).exported, 1)
+        self.index.unlink()
+        result = export_messages_to_raw([a, b, c], self.out)
+        self.assertEqual((result.exported, result.skipped), (1, 2))
+        self.assertEqual(set(json.loads(self.index.read_text())["entries"]), {a.dedup_key, b.dedup_key, c.dedup_key})
+        (self.out / "legacy.md").write_text('---\noutlook_entry_id: "OLD"\n---\nbody\n')
+        legacy = EmailMessage("OLD", "D", "folder", "legacy")
+        self.assertEqual(export_messages_to_raw([legacy], self.out).skipped, 1)
+
+    def test_stream_detaches_images_and_isolates_mail_errors(self) -> None:
+        now = datetime.now(timezone.utc)
+
+        class Broken:
+            Class = OL_CLASS_MAIL
+            ReceivedTime = now
+            EntryID = "bad"
+
+            @property
+            def HTMLBody(self):
+                raise RuntimeError("HTMLBody unavailable")
+
+        image = _FakeAttachment("inline.jpg", _PNG_BYTES)
+        good = _FakeMailItem(entry_id="good", store_id="S", subject="ok", received=now, attachments=[image])
+        folder = _FakeFolder("root", items=[good, Broken()])
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([folder])) as service:
+            iterator = service.iter_messages("root")
+            msg = next(iterator)
+            self.assertEqual(service.fetch_errors, [])
+            self.assertEqual(list(iterator), [])
+            self.assertIn("HTMLBody unavailable", service.fetch_errors[0]["error"])
+        image._data = b"changed"
+        self.assertEqual(msg.attachments[0].read_bytes(), _PNG_BYTES)
+        self.assertFalse(hasattr(msg.attachments[0], "_saver"))
+        service = OutlookMailService(app_factory=lambda: _FakeOutlookApp([folder]))
+        output = io.StringIO()
+        with patch.object(outlook, "OutlookMailService", return_value=service), redirect_stdout(output), \
+                patch.object(image, "SaveAsFile", side_effect=AssertionError("unexpected save")) as save:
+            code = outlook.main(["export", "--folder", "root", "--out", str(self.out), "--all", "--no-images", "--json"])
+        save.assert_not_called()
+        report = json.loads(output.getvalue())
+        self.assertEqual((code, report["scanned"], report["exported"], report["failed"]), (1, 2, 1, 1))
+        self.assertIn("HTMLBody", report["errors"][0]["error"])
+        self.assertEqual(report["errors"][0]["entryId"], "bad")
+
+    def test_com_owner_and_balanced_initialization_on_failures(self) -> None:
+        com = _FakePythonCom()
+        svc = OutlookMailService(coinitialize=True, app_factory=lambda: _FakeOutlookApp([]), pythoncom_module=com)
+        svc.list_folders()
+        errors = []
+
+        def wrong_thread():
+            for action in (svc.list_folders, svc.close):
+                try:
+                    action()
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+
+        thread = threading.Thread(target=wrong_thread)
+        thread.start()
+        thread.join()
+        self.assertEqual(len(errors), 2)
+        svc.close()
+        svc.close()
+        self.assertEqual([name for name, _ in com.events], ["init", "uninit"])
+
+        class ComEx(_FakePythonCom):
+            COINIT_APARTMENTTHREADED = 2
+
+            def CoInitializeEx(self, mode):
+                self.events.append(("ex", mode))
+                raise RuntimeError("changed mode")
+
+        ex = ComEx()
+        svc = OutlookMailService(coinitialize=True, app_factory=lambda: None, pythoncom_module=ex)
+        with self.assertRaisesRegex(RuntimeError, "changed mode"):
+            svc.list_folders()
+        svc.close()
+        self.assertEqual(ex.events, [("ex", 2)])
+        com.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "connect"):
+            with OutlookMailService(coinitialize=True, app_factory=lambda: None, pythoncom_module=com):
+                self.fail("namespace creation should fail")
+        self.assertEqual([name for name, _ in com.events], ["init", "uninit"])
+
+    def test_fold_and_undated_mail_with_unsorted_items(self) -> None:
+        class FoldZone(tzinfo):
+            def utcoffset(self, dt):
+                return timedelta(hours=-5 if dt.fold else -4)
+
+        dt = datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=FoldZone())
+        self.assertEqual(outlook._normalize_dt(dt), datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc))
+        now = datetime.now(timezone.utc)
+        mails = [_FakeMailItem(entry_id=str(i), store_id="s", subject="s", received=t)
+                 for i, t in enumerate([now - timedelta(days=12), None, now])]
+        root = _FakeFolder("root", items=mails)
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([root])) as svc, \
+                patch.object(root.Items, "Sort", side_effect=RuntimeError("unsupported")):
+            for bounds, expected in [({}, ["0", "1", "2"]), ({"since_days": 7}, ["2"]),
+                                     ({"since": now}, ["2"]), ({"until": now}, ["0", "2"])]:
+                self.assertEqual([m.entry_id for m in svc.fetch_messages("root", **bounds)], expected)
+
+    def test_asset_names_formats_and_bmp_metadata(self) -> None:
+        attachments = [AttachmentData(f"도표 100% #(1) [note].{ext}", content_bytes=_PNG_BYTES)
+                       for ext in ("PNG", "JPG", "JPEG", "GIF", "WEBP", "BMP")]
+        attachments[0].content_id = "<img@local>"
+        html = '<img data-src="thumb" src="cid:img%40local" alt="[도표]">'
+        result = export_messages_to_raw(
+            [EmailMessage("a", "s", "f", "test", body_html=html, attachments=attachments)], self.out)
+        text = Path(result.exported_files[0]).read_text(encoding="utf-8")
+        self.assertEqual(result.images_saved, 5)
+        self.assertIn("![_도표_](assets/", text)
+        self.assertIn("## 첨부 파일", text)
+        self.assertIn(".BMP", text)
+        for image in (self.out / "assets").iterdir():
+            self.assertRegex(image.name, r"^[\w-]+\.(png|jpg|jpeg|gif|webp)$")
+            self.assertIn(f"](assets/{image.name})", text)
+
+    def test_batch_index_and_utf8_byte_limit(self) -> None:
+        big = EmailMessage("big", "s", "f", "too large", body_text="한" * 670_000,
+                           attachments=[AttachmentData("img.png", content_bytes=_PNG_BYTES)])
+        a, b = [EmailMessage(key, "s", "f", key) for key in "ab"]
+        with patch.object(outlook, "_save_export_index", wraps=outlook._save_export_index) as save:
+            result = export_messages_to_raw([a, big, b], self.out)
+        self.assertEqual((result.exported, result.failed, result.images_saved, save.call_count), (2, 1, 0, 1))
+        self.assertIn("2,000,000", result.errors[0]["error"])
+        self.assertFalse((self.out / "assets").exists())
+        self.assertEqual(set(json.loads(self.index.read_text())["entries"]), {a.dedup_key, b.dedup_key})
+        self.assertEqual(len(list(self.out.glob("*.md"))), 2)
+
+    def test_locked_index_is_distinct_from_failed_mail_and_can_recover(self) -> None:
+        msg = EmailMessage("x", "s", "f", "mail")
+        with patch.object(outlook, "_save_export_index", side_effect=PermissionError("locked")):
+            result = export_messages_to_raw([msg], self.out)
+        self.assertEqual((result.exported, result.failed, result.index_error), (1, 0, "locked"))
+        self.assertEqual(export_messages_to_raw([msg], self.out).skipped, 1)
+        self.assertIn(msg.dedup_key, json.loads(self.index.read_text())["entries"])
+        other = EmailMessage("y", "s", "f", "other")
+        with patch.object(outlook.os, "replace", side_effect=PermissionError("locked")):
+            self.assertEqual(export_messages_to_raw([other], self.out).failed, 1)
+        self.assertEqual(list(self.out.glob("*.tmp")), [])
+        self.assertEqual(export_messages_to_raw([other], self.out).exported, 1)
+
+    def test_bad_index_basenames_and_windows_reparse_point(self) -> None:
+        self.out.mkdir(parents=True)
+        outside = self.out.parent / "elsewhere.md"
+        outside.touch()
+        (self.out / "folder.md").mkdir()
+        msg = EmailMessage("a", "s", "f", "mail")
+        for bad in ("../elsewhere.md", str(outside), r"..\elsewhere.md", "folder.md", "CON.md", "file:alt.md"):
+            self.index.write_text(json.dumps({"entries": {msg.dedup_key: bad}}))
+            self.assertEqual(export_messages_to_raw([msg], self.out, dry_run=True).exported, 1)
+        with patch.object(Path, "lstat") as check:
+            check.return_value.st_mode = stat.S_IFDIR
+            check.return_value.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+            with self.assertRaisesRegex(ValueError, "Linked"):
+                outlook._check_output_path(self.out, directory=True)
+
+    def test_linked_destinations_and_index_targets_rejected(self) -> None:
+        self.out.parent.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        msg = EmailMessage("k", "s", "f", "note", attachments=[AttachmentData("a.png", content_bytes=_PNG_BYTES)])
+        try:
+            self.out.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaisesRegex(ValueError, "Linked"):
+            export_messages_to_raw([msg], self.out)
+        with self.assertRaisesRegex(ValueError, "Linked"):
+            export_messages_to_raw([msg], self.out / "child")
+        self.out.unlink()
+        self.out.mkdir()
+        assets = self.out / "assets"
+        assets.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "Linked"):
+            export_messages_to_raw([msg], self.out)
+        assets.unlink()
+        outside_file = outside / "other.md"
+        outside_file.write_text("original")
+        self.index.symlink_to(outside_file)
+        with self.assertRaisesRegex(ValueError, "Linked"):
+            export_messages_to_raw([msg], self.out)
+        self.index.unlink()
+        (self.out / "link.md").symlink_to(outside_file)
+        self.index.write_text(json.dumps({"entries": {msg.dedup_key: "link.md"}}))
+        md = Path(export_messages_to_raw([msg], self.out, dry_run=True).exported_files[0])
+        md.symlink_to(outside_file)
+        self.assertEqual(export_messages_to_raw([msg], self.out).failed, 1)
+        md.unlink()
+        assets.mkdir()
+        (assets / (md.name.split("_")[1] + "_01_a.png")).symlink_to(outside_file)
+        self.assertEqual(export_messages_to_raw([msg], self.out).failed, 1)
+        self.assertEqual(outside_file.read_text(), "original")
+        self.assertEqual(list(outside.iterdir()), [outside_file])
+
+    def _build_fixture_stores(self) -> list[_FakeFolder]:
+        now = datetime.now(timezone.utc)
+        m1 = _FakeMailItem(
+            entry_id="ENTRY-001",
+            store_id="STORE-A",
+            subject="Q4 아키텍처 점검: 설계안 공유",
+            received=now - timedelta(days=1),
+            html_body=(
+                "<html><body>"
+                "<p>안녕하세요. 아래 다이어그램을 확인해 주세요.</p>"
+                '<p><img src="cid:img001@outlook.local" alt="아키텍처 다이어그램"></p>'
+                '<p><img src="cid:pixel@tracker" alt="pixel"></p>'
+                "</body></html>"
+            ),
+            attachments=[
+                _FakeAttachment("image001.png", _PNG_BYTES, content_id="img001@outlook.local", flags=4),
+                _FakeAttachment("pixel.png", _TINY_PIXEL, content_id="pixel@tracker", flags=4),
+                _FakeAttachment("extra_chart.jpg", _PNG_BYTES),
+                _FakeAttachment("spec.pdf", b"%PDF-1.4\n..."),
+            ],
+        )
+        m2 = _FakeMailItem(
+            entry_id="ENTRY-002",
+            store_id="STORE-A",
+            subject="동명 이미지 테스트",
+            received=now - timedelta(days=2),
+            html_body='<p>두 번째 메일</p><img src="cid:img001@outlook.local" alt="두 번째 그림">',
+            attachments=[
+                _FakeAttachment("image001.png", _PNG_BYTES + b"X", content_id="img001@outlook.local", flags=4),
+            ],
+        )
+        old_mail = _FakeMailItem(
+            entry_id="ENTRY-OLD",
+            store_id="STORE-A",
+            subject="작년 회의록",
+            received=now - timedelta(days=120),
+            text_body="오래된 메일 본문입니다.",
+        )
+        meeting_invite = _FakeMailItem(
+            entry_id="MEET-1",
+            store_id="STORE-A",
+            subject="일정 초대",
+            received=now - timedelta(hours=2),
+            item_class=53,  # olMeetingRequest, not olMail
+        )
+        inbox = _FakeFolder("받은 편지함", store_id="STORE-A", items=[old_mail, m2, m1, meeting_invite], unread=2)
+        project = _FakeFolder("프로젝트", store_id="STORE-A", items=[], unread=0)
+        inbox.Folders.append(project)
+        store = _FakeFolder("user@company.com", store_id="STORE-A", subfolders=[inbox])
+        return [store]
+
+    def test_folders_period_filtering_and_worker_thread_com(self) -> None:
+        stores = self._build_fixture_stores()
+        fake_com = _FakePythonCom()
+
+        # Worker thread should automatically CoInitialize & CoUninitialize.
+        thread_result: dict[str, object] = {}
+
+        def worker() -> None:
+            with OutlookMailService(
+                app_factory=lambda: _FakeOutlookApp(stores),
+                pythoncom_module=fake_com,
+            ) as svc:
+                thread_result["folders"] = svc.list_folders()
+                thread_result["recent"] = svc.fetch_messages("user@company.com/받은 편지함", since_days=7)
+                thread_result["all"] = svc.fetch_messages("user@company.com/받은 편지함")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual([ev[0] for ev in fake_com.events], ["init", "uninit"])
+        self.assertEqual(fake_com.events[0][1], fake_com.events[1][1])
+
+        folders = thread_result["folders"]
+        paths = [(f.store_name, f.full_path, f.item_count) for f in folders]
+        self.assertIn(("user@company.com", "user@company.com/받은 편지함", 4), paths)
+        self.assertIn(("user@company.com", "user@company.com/받은 편지함/프로젝트", 0), paths)
+
+        recent = thread_result["recent"]
+        all_msgs = thread_result["all"]
+        self.assertEqual([m.entry_id for m in recent], ["ENTRY-001", "ENTRY-002"])
+        self.assertEqual([m.entry_id for m in all_msgs], ["ENTRY-001", "ENTRY-002", "ENTRY-OLD"])
+        # Exchange EX address resolved to SMTP
+        self.assertEqual(recent[0].sender_email, "hong@example.com")
+
+    def test_export_cid_rewrite_dedup_ocr_and_studio_v2_compatibility(self) -> None:
+        stores = self._build_fixture_stores()
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp(stores)) as svc:
+            messages = svc.fetch_messages("user@company.com/받은 편지함", since_days=7)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            (workspace / "wiki").mkdir()
+            (workspace / "wiki" / "index.md").write_text("# Index\n", encoding="utf-8")
+            out_dir = workspace / "raw" / "outlook" / "inbox"
+
+            first = export_messages_to_raw(
+                messages,
+                out_dir,
+                save_images=True,
+                min_image_bytes=1024,
+                enable_ocr=True,
+                ocr_fn=lambda p: f"OCR:{p.name}",
+            )
+            self.assertEqual((first.scanned, first.exported, first.skipped, first.failed), (2, 2, 0, 0))
+            # m1: image001.png + extra_chart.jpg (pixel.png skipped); m2: image001.png => 3 images total
+            self.assertEqual(first.images_saved, 3)
+
+            asset_files = sorted(p.name for p in (out_dir / "assets").glob("*"))
+            self.assertEqual(len(asset_files), 3)
+
+            md_files = sorted(out_dir.glob("*.md"))
+            self.assertEqual(len(md_files), 2)
+            md_text = "\n".join(p.read_text(encoding="utf-8") for p in md_files)
+            self.assertNotIn("cid:img001@outlook.local", md_text)
+            self.assertIn("](assets/", md_text)
+            self.assertIn("## 이미지 추출 텍스트", md_text)
+            self.assertIn("OCR:", md_text)
+            self.assertIn("## 첨부 이미지", md_text)
+            self.assertIn("## 첨부 파일", md_text)
+            self.assertIn("spec.pdf", md_text)
+
+            # Re-run skips identical EntryIDs cleanly.
+            second = export_messages_to_raw(messages, out_dir, save_images=True)
+            self.assertEqual((second.exported, second.skipped, second.failed), (0, 2, 0))
+
+            # Even if index JSON is deleted, frontmatter fallback still skips already-exported EntryIDs.
+            (out_dir / ".outlook_export_index.json").unlink()
+            third = export_messages_to_raw(messages, out_dir, save_images=True)
+            self.assertEqual((third.exported, third.skipped, third.failed), (0, 2, 0))
+
+            # Studio v2 unit splitter recognizes exported Markdown cleanly.
+            for md_file in md_files:
+                units = split_source_units(workspace, md_file.relative_to(workspace).as_posix())
+                self.assertGreaterEqual(len(units), 1)
+
+            # Studio v2 Lint must NOT flag raw/outlook/inbox/assets/*.png as extraction_required errors.
+            lint = WikiLintGraph(workspace_root=workspace, mode="wiki").run()
+            codes = [issue.code for issue in lint.issues]
+            self.assertNotIn("extraction_required", codes)
+
+            # Studio v2 raw source board lists only the 2 .md files and serves assets inline via /api/v2/files/raw.
+            app = StudioServerApp(workspace_root=workspace, mode="wiki", llm=CallableLLMClient(lambda _: "ok"))
+            self.addCleanup(app.close)
+            board = _build_raw_source_board(app)
+            self.assertEqual(len(board["sources"]), 2)
+            self.assertTrue(all(item["path"].endswith(".md") for item in board["sources"]))
+
+            server = create_server(app, port=0)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+
+            img_rel = f"raw/outlook/inbox/assets/{asset_files[0]}"
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/v2/files/raw?path={quote(img_rel)}") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("image/", resp.headers.get("Content-Type", ""))
+                self.assertTrue(resp.read().startswith(b"\x89PNG"))
+
+    def test_sanitize_filename_windows_safety(self) -> None:
+        self.assertTrue(sanitize_filename("CON.md").startswith("_"))
+        self.assertNotIn(":", sanitize_filename("Re: [공유] A/B*C?"))
+
+
+if __name__ == "__main__":
+    unittest.main()

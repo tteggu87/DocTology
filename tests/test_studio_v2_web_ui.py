@@ -246,6 +246,56 @@ assert.equal(get("file-pager").hidden, true);
                 server.server_close()
                 app.close()
 
+    def test_default_json_body_limit_allows_above_200kb_and_caps_at_5mb(self) -> None:
+        from urllib.request import Request
+        from studio.api.server import _DEFAULT_JSON_BODY_LIMIT
+
+        self.assertEqual(_DEFAULT_JSON_BODY_LIMIT, 5 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            app = StudioServerApp(workspace_root=root, mode="wiki", llm=CallableLLMClient(lambda _req: "ok"))
+            self.addCleanup(app.close)
+            server = create_server(app, port=0)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            # > 200KB JSON body should now pass the JSON body size guard (no 400 "size out of range")
+            payload = json.dumps({"padding": "a" * 300_000, "expectedRoot": str(app.workspace_root)}).encode("utf-8")
+            req = Request(
+                f"{base}/api/v2/lint/run",
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Studio-Token": app.token,
+                },
+            )
+            with urlopen(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+
+            # > 5MB JSON body must still be rejected with 400
+            import http.client
+
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            self.addCleanup(conn.close)
+            conn.request(
+                "POST",
+                "/api/v2/lint/run",
+                body=b"",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(_DEFAULT_JSON_BODY_LIMIT + 1),
+                    "X-Studio-Token": app.token,
+                },
+            )
+            resp_over = conn.getresponse()
+            self.assertEqual(resp_over.status, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
