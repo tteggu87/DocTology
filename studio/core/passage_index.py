@@ -230,11 +230,16 @@ def build_passages(root: Path) -> dict:
                 with closing(sqlite3.connect(name)) as out, out:
                     info = _build(conn, out, provider, mod, path)
                 status = mod.lightweight_health(root, conn)
+                # Windows already checked the exact corpus in lightweight_health.
+                # Preserve the specific failure and avoid hashing every page twice.
+                if "corpus_fingerprint" in status.get("stale_reasons", ()):
+                    raise ValueError("Source contents changed during passage generation")
                 if status["state"] != "ready" or status["semantic_lane"] != "ready":
                     raise ValueError("Index changed during passage generation")
-                threshold = int(mod.metadata(conn)["chunk_threshold_bytes"])
-                if mod.indexer.corpus_fingerprint_from_disk(root, threshold) != status["corpus_fingerprint"]:
-                    raise ValueError("Source contents changed during passage generation")
+                if status.get("readiness_check") != "metadata_and_markdown_content":
+                    threshold = int(mod.metadata(conn)["chunk_threshold_bytes"])
+                    if mod.indexer.corpus_fingerprint_from_disk(root, threshold) != status["corpus_fingerprint"]:
+                        raise ValueError("Source contents changed during passage generation")
                 provider.verify_artifacts(before_use=True)
                 if path.is_symlink() or path.parent.is_symlink():
                     raise ValueError("Unsafe passage destination")
