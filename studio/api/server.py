@@ -1001,6 +1001,20 @@ class StudioServerApp:
 
 
 def _make_handler(app: StudioServerApp):
+    # The route table belongs to this process. Keep its small, allowlisted
+    # browser assets from the same launch even if a checkout is updated in place.
+    # Workspace documents and settings are always read separately.
+    web_root = _WEB_DIR.resolve()
+    assets = {}
+    for filename, _ in set(_STATIC_ASSETS.values()):
+        try:
+            asset = (web_root / filename).resolve()
+            if asset.is_relative_to(web_root) and asset.is_file():
+                assets[filename] = asset.read_bytes()
+        except (OSError, RuntimeError):
+            # A missing optional module must not prevent the server from starting.
+            continue
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1037,10 +1051,9 @@ def _make_handler(app: StudioServerApp):
                 self.close_connection = True
 
         def _send_static(self, filename: str, content_type: str) -> None:
-            asset = (_WEB_DIR / filename).resolve()
-            if not asset.is_relative_to(_WEB_DIR.resolve()) or not asset.is_file():
+            data = assets.get(filename)
+            if data is None:
                 return self._send_json({"error": "Static asset not found"}, code=404)
-            data = asset.read_bytes()
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
@@ -1113,7 +1126,13 @@ def _make_handler(app: StudioServerApp):
                     }
                 )
             if route == "/api/v2/session":
-                return self._send_json({"token": app.token})
+                # Only in-memory data here. Optional OCR, PATH and model probes
+                # must not delay the first interactive controls in the browser.
+                return self._send_json({
+                    "token": app.token,
+                    "startup": {"workspaceRoot": str(app.workspace_root), "mode": app.mode,
+                                "graphs": app.registry.list_specs(mode=app.mode)},
+                })
             if route == "/api/v2/llm/config":
                 return self._send_json(app.llm_config())
             if route == "/api/v2/llm/models":

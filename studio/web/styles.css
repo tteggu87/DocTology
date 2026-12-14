@@ -49,6 +49,14 @@ body {
 .workbench :is(input:not([type="checkbox"]),textarea) {
   background: var(--white); border: 1px solid var(--wire); border-radius: 5px;
 }
+#startup-notice {
+  position: fixed; z-index: 1001; top: 72px; left: 50%; transform: translateX(-50%);
+  width: min(92vw, 500px); display: grid; gap: 6px; padding: 18px;
+  border: 1px solid var(--wire); border-radius: 10px; background: var(--white);
+  box-shadow: 0 8px 32px #1b202622; color: var(--slate); overflow-wrap: anywhere;
+}
+#startup-notice strong { color: var(--rust); }
+#startup-notice a { color: var(--blue); justify-self: start; }
 .topbar {
   height: 58px;
   display: flex;

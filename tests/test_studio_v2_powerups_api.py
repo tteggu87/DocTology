@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from studio.api.server import StudioServerApp, create_server
 from studio.core import kordoc, local_ocr
@@ -263,6 +264,28 @@ class TestStudioPowerups(unittest.TestCase):
             {"path": "raw/mapped.md", "title": "Mapped"}, {"path": "raw/older.md", "title": "older"}, origin
         ])
         self.assertEqual(rel["incoming"], [{"path": f"wiki/from{i:02}.md", "title": f"From {i}"} for i in range(24)])
+
+    def test_startup_session_does_not_probe_engines_or_expose_provider_details(self):
+        self.serve(llm=OpenAICompatibleClient("https://example.org/company", api_key="test-secret"))
+        with (patch.object(kordoc, "engine_identity") as parser,
+              patch.object(local_ocr, "ocr_identity") as ocr,
+              patch.object(self.app.llm, "public_config") as config):
+            code, session = self.request("session")
+            self.assertEqual(code, 200)
+            self.assertEqual(session, {
+                "token": self.app.token,
+                "startup": {"mode": "wiki", "workspaceRoot": str(self.root),
+                            "graphs": self.request("graphs")[1]["graphs"]},
+            })
+            for probe in (parser, ocr, config):
+                probe.assert_not_called()
+
+    def test_project_session_cannot_enable_ingest(self):
+        self.serve(mode="project")
+        code, session = self.request("session")
+        self.assertEqual(code, 200)
+        self.assertEqual(session["startup"]["mode"], "project")
+        self.assertNotIn("wiki_ingest", {g["id"] for g in session["startup"]["graphs"]})
 
     def test_health_reports_configuration_without_revealing_credentials(self):
         client = OpenAICompatibleClient("https://user:password@example.org/private-secret?key=query-secret#hidden",

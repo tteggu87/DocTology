@@ -6,7 +6,6 @@
 import { renderKnowledgeGraph } from "/graph.js";
 import { createKnowledgeLoom } from "/loom.js";
 import { createPipelineDeck } from "/pipeline_deck.js";
-import { lintAction, lintSelection } from "/lint_actions.js";
 import * as markdown from "/markdown.js";
 const { renderMarkdownDom } = markdown;
 
@@ -35,6 +34,7 @@ const state = {
   llmConfig: null,
   llmModels: [],
   reasoningEffort: "",
+  legacyServer: false,
   latestLint: null,
   lintFilter: "all",
   activeConversationId: null,
@@ -152,13 +152,22 @@ async function copyText(text, notify = true) {
   }
 }
 
-async function apiGet(path) {
-  const resp = await fetch(path, { headers: { Accept: "application/json" } });
-  const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(body.error || `HTTP ${resp.status}`);
+async function apiGet(path, timeoutMs = 0) {
+  const controller = timeoutMs ? new AbortController() : null;
+  const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(path, { headers: { Accept: "application/json" }, signal: controller?.signal });
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      throw new Error(body.error || `HTTP ${resp.status}`);
+    }
+    return await resp.json();
+  } catch (err) {
+    if (controller?.signal.aborted) throw new Error(`응답 시간 초과 (${path})`);
+    throw err;
+  } finally {
+    if (controller) clearTimeout(timer);
   }
-  return body;
 }
 
 async function apiPost(path, payload, includeRoot = true) {
@@ -515,6 +524,19 @@ function completeLintReport(report) {
   renderLintReport(report);
 }
 
+// An older server can serve an updated app.js from disk without knowing
+// the new helper's URL. Keep the read-only report available in that case.
+let lintTools = null;
+let lintUnavailable = false;
+async function loadLintTools() {
+  try {
+    lintTools = await import("/lint_actions.js");
+  } catch {
+    lintUnavailable = true;
+  }
+  if (state.latestLint) renderLintReport(state.latestLint);
+}
+
 let handingOff = false;
 function updateLintButtons() {
   const busy = handingOff || Boolean(state.ingestGraph) || promotingChat;
@@ -523,7 +545,7 @@ function updateLintButtons() {
 }
 
 async function takeLintAction(report, issues, review = false) {
-  if (handingOff || state.ingestGraph || promotingChat || state.mode !== "wiki" ||
+  if (!lintTools || handingOff || state.ingestGraph || promotingChat || state.mode !== "wiki" ||
       report.mode !== "wiki" || report !== state.latestLint || $("tab-ingest").disabled) return;
   handingOff = true;
   updateLintButtons();
@@ -533,7 +555,7 @@ async function takeLintAction(report, issues, review = false) {
     const data = await apiGet("/api/v2/ingest/sources");
     if (state.workspaceRoot !== root || state.latestLint !== report || state.ingestGraph || promotingChat) return;
     const sources = data.sources || [];
-    const { paths, skipped } = lintSelection(issues, sources, state.mode);
+    const { paths, skipped } = lintTools.lintSelection(issues, sources, state.mode);
     const notice = skipped ? ` · 상태 변경 또는 확인 필요 ${skipped}개 제외` : "";
     if (!review && !paths.length) {
       $("lint-next-note").textContent = "선택 가능한 원문이 없습니다. 다시 점검하세요." + notice;
@@ -545,7 +567,7 @@ async function takeLintAction(report, issues, review = false) {
     previewSelection = true;
     switchTab("ingest");
     document.querySelector('.filter-btn[data-filter="attention"]').click();
-    const message = review ? issues[0].path + " · " + lintAction(issues[0], report.mode).hint
+    const message = review ? issues[0].path + " · " + lintTools.lintAction(issues[0], report.mode).hint
       : `점검한 원문 ${paths.length}개 선택${notice}. 확인 후 ‘선택한 원문으로 위키 만들기’를 누르세요.`;
     $("lint-next-note").textContent = message;
     showToast(message);
@@ -600,7 +622,8 @@ function renderLintReport(report) {
   }
 
   const mode = state.mode === "wiki" && !$("tab-ingest").disabled ? report.mode : "project";
-  const candidates = issues.filter(issue => lintAction(issue, mode).kind === "ingest");
+  const candidates = issues.filter(issue => lintTools?.lintAction(issue, mode).kind === "ingest");
+  if (lintUnavailable && mode === "wiki") meta.textContent += " · 원문 선택 연동을 사용할 수 없습니다. Studio를 다시 실행하세요.";
   if (candidates.length) {
     $("lint-next").hidden = false;
     const button = $("lint-select-btn");
@@ -624,8 +647,8 @@ function renderLintReport(report) {
       if (issue.path) openDocument(issue.path);
     });
 
-    const action = lintAction(issue, mode);
-    if (action.kind === "review" || issue.code === "missing_index") pathBtn.disabled = true;
+    const action = lintTools?.lintAction(issue, mode);
+    if (action?.kind === "review" || issue.code === "missing_index") pathBtn.disabled = true;
     const [sevText, sevClass] = LINT_SEV_LABELS[issue.severity] || [issue.severity || "참고", ""];
     const sevBadge = document.createElement("span");
     sevBadge.className = `badge ${sevClass}`;
@@ -640,10 +663,10 @@ function renderLintReport(report) {
 
     li.appendChild(head);
     li.appendChild(detail);
-    li.append(element("p", action.hint, "lint-hint"));
-    if (action.kind === "document") {
+    if (action) li.append(element("p", action.hint, "lint-hint"));
+    if (action?.kind === "document") {
       li.append(actionButton(action.label, () => openDocument(action.path)));
-    } else if (["ingest", "review"].includes(action.kind)) {
+    } else if (["ingest", "review"].includes(action?.kind)) {
       const button = actionButton(action.label, () =>
         takeLintAction(report, [issue], action.kind === "review").catch(reportError));
       button.classList.add("lint-source-action");
@@ -2167,7 +2190,7 @@ async function runIngest(options, card = null) {
   previewSelection = false;
   let certifiedRefresh;
   let drafted = resume ? state.activeRun.completed_unit_ids?.length || 0 : 0;
-  live.canCancel = !options.decision;
+  live.canCancel = !state.legacyServer && !options.decision;
   live.stopButtons = [$("stop-ingest-btn")];
   if (card && live.canCancel) {
     live.chatStop = actionButton("작업 중단", stopIngest, "btn-danger");
@@ -2929,7 +2952,7 @@ async function renderReasoning(select, model, id, format, preferred, apply) {
   const token = {};
   profileRequests.set(select, token);
   let profile = model;
-  if (id && (!model || format !== "auto")) {
+  if (!state.legacyServer && id && (!model || format !== "auto")) {
     setEffortOptions(select, null, preferred);
     select.disabled = true;
     apply(preferred || "");
@@ -2959,7 +2982,7 @@ function renderComposerModel(preferred, editing = false) {
   const effort = $("reasoning-effort-select");
   void renderReasoning(effort, model, id, format, preferred, (value, profile) => {
     state.reasoningEffort = value;
-    $("reasoning-setup-btn").hidden = !(id && profile !== undefined && effort.disabled && format === "auto");
+    $("reasoning-setup-btn").hidden = state.legacyServer || !id || profile === undefined || !effort.disabled || format !== "auto";
   });
 }
 
@@ -2994,7 +3017,7 @@ async function refreshModelCatalog() {
 
 async function loadLlmSettings() {
   try {
-    state.llmConfig = await apiGet("/api/v2/llm/config");
+    state.llmConfig = await apiGet("/api/v2/llm/config", 8000);
     if (!composerEdited) {
       $("model-input").value = state.llmConfig.defaultModel || "";
       updateComposerCatalog(state.llmConfig.defaultReasoningEffort || "");
@@ -3070,7 +3093,7 @@ function syncPreset() {
 async function openLlmSettings() {
   if (!state.llmConfig) {
     try {
-      state.llmConfig = await apiGet("/api/v2/llm/config");
+      state.llmConfig = await apiGet("/api/v2/llm/config", 8000);
     } catch (err) {
       if ($("status-dialog").open) $("status-dialog").close();
       showToast("저장된 API 설정을 읽을 수 없습니다 · " + err.message, "error");
@@ -3523,60 +3546,86 @@ async function reindexOnnx() {
   }
 }
 
+async function readStartup() {
+  const session = await apiGet("/api/v2/session", 8000);
+  let info = session.startup;
+  if (!info) {
+    // Support a server that was already running when the checkout changed.
+    const [health, registry] = await Promise.all([
+      apiGet("/api/v2/health", 8000), apiGet("/api/v2/graphs", 8000),
+    ]);
+    info = { mode: health.mode, workspaceRoot: health.workspaceRoot, graphs: registry.graphs };
+    state.health = health;
+  }
+  if (!session.token || !info.workspaceRoot || !["wiki", "project"].includes(info.mode) ||
+      !Array.isArray(info.graphs)) throw new Error("작업실 세션 정보가 올바르지 않습니다.");
+  state.mode = info.mode;
+  state.workspaceRoot = info.workspaceRoot;
+  state.graphs = info.graphs;
+  state.token = session.token;
+  state.legacyServer = !session.startup;
+}
+
+async function loadEngineStatus() {
+  const health = state.health || await apiGet("/api/v2/health", 8000);
+  state.health = health;
+  const engines = health.extraction;
+  if (!engines) return;
+  const engine = /^kordoc-\d/.test(engines.kordoc) ? "kordoc 연결됨" : "kordoc 필요";
+  const ocr = engines.ocr === "off" ? "OCR 꺼짐" : engines.ocr === "unavailable" ? "OCR 설치 확인 필요" : "로컬 OCR 켜짐";
+  $("optional-formats").textContent = `HWP · HWPX · HML · HWPML · XLS · XLSX (${engine}) · PNG · JPG · WebP (${ocr})`;
+}
+
 async function bootstrap() {
+  document.dispatchEvent(new Event("studio:boot"));
   $("llm-settings-btn").disabled = true;
   $("status-llm-settings-btn").disabled = true;
   try {
-    const [health, session, graphsData] = await Promise.all([
-      apiGet("/api/v2/health"),
-      apiGet("/api/v2/session"),
-      apiGet("/api/v2/graphs"),
-    ]);
-    state.health = health;
-    state.mode = health.mode || "wiki";
-    state.workspaceRoot = health.workspaceRoot || "";
-    state.token = session.token || "";
-    void loadLlmSettings();
-    $("onnx-settings-btn").hidden = state.mode !== "wiki" || !state.token || !state.workspaceRoot;
-    $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
-    state.graphs = graphsData.graphs || [];
-
-    const modeBadge = $("mode-badge");
-    modeBadge.textContent = state.mode === "wiki" ? "위키" : "읽기 전용";
-    modeBadge.classList.toggle("readonly", state.mode !== "wiki");
-    $("workspace-root").textContent = state.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || state.workspaceRoot;
-    $("workspace-root").title = state.workspaceRoot;
-    $("health-pill").textContent = "연결됨";
-    $("health-pill").classList.add("ok");
-
-    const hasIngest = state.graphs.some((g) => g.id === "wiki_ingest");
-    $("tab-ingest").disabled = !hasIngest;
-    $("raw-dropzone").hidden = state.mode !== "wiki";
-    const engines = health.extraction;
-    if (engines) {
-      const engine = /^kordoc-\d/.test(engines.kordoc)
-        ? "kordoc 연결됨" : "kordoc 필요";
-      const ocr = engines.ocr === "off" ? "OCR 꺼짐" : engines.ocr === "unavailable" ? "OCR 설치 확인 필요" : "로컬 OCR 켜짐";
-      $("optional-formats").textContent = `HWP · HWPX · HML · HWPML · XLS · XLSX (${engine}) · PNG · JPG · WebP (${ocr})`;
-    }
-    setIntakeBusy(false);
-    $("runs-section").classList.toggle("hidden", !hasIngest);
-
-    await Promise.all([
-      refreshFiles(),
-      refreshConversations(),
-      refreshRetrievalStatus(),
-      refreshGraph(),
-      refreshLatestLint(),
-      hasIngest ? refreshRuns() : Promise.resolve(),
-      hasIngest ? refreshRawBoard() : Promise.resolve(),
-    ]);
-    updatePromoteButtonVisibility();
+    await readStartup();
   } catch (err) {
-    $("health-pill").textContent = `연결 실패: ${err.message}`;
-    $("health-pill").classList.remove("ok");
+    $("health-pill").textContent = "연결 실패";
     $("health-pill").classList.add("error");
+    $("workspace-root").textContent = "작업실 연결 실패";
+    $("startup-message").textContent = `서버 연결을 확인할 수 없습니다. ${err.message}`;
+    $("startup-notice").hidden = false;
+    return;
   }
+
+  const modeBadge = $("mode-badge");
+  modeBadge.textContent = state.mode === "wiki" ? "위키" : "읽기 전용";
+  modeBadge.classList.toggle("readonly", state.mode !== "wiki");
+  $("workspace-root").textContent = state.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || state.workspaceRoot;
+  $("workspace-root").title = state.workspaceRoot;
+  $("health-pill").textContent = "연결됨";
+  $("health-pill").classList.add("ok");
+  const hasIngest = state.mode === "wiki" && state.graphs.some(g => g.id === "wiki_ingest");
+  $("tab-ingest").disabled = !hasIngest;
+  $("raw-dropzone").hidden = !hasIngest;
+  $("runs-section").classList.toggle("hidden", !hasIngest);
+  $("onnx-settings-btn").hidden = state.mode !== "wiki";
+  $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
+  setIntakeBusy(false);
+  if (state.legacyServer) {
+    $("llm-reasoning-format").disabled = true;
+    showToast("이전 버전의 서버에 연결됐습니다. 새 기능을 사용하려면 Studio를 다시 실행하세요.");
+  }
+
+  // Load each panel independently. An optional failure must not relabel
+  // a valid session as disconnected or prevent the other controls working.
+  void loadLlmSettings();
+  void loadLintTools();
+  void loadEngineStatus().catch(() => {
+    $("optional-formats").textContent = "선택 문서 형식과 OCR 상태를 확인하지 못했습니다.";
+  });
+  const panels = [
+    ["문서", refreshFiles], ["대화", refreshConversations], ["검색", refreshRetrievalStatus],
+    ["지식 맵", refreshGraph], ["건강 점검", refreshLatestLint],
+  ];
+  if (hasIngest) panels.push(["위키 추가 기록", refreshRuns], ["원문", refreshRawBoard]);
+  for (const [label, refresh] of panels) {
+    void refresh().catch(err => showToast(`${label} 불러오기 실패 · ${err.message}`, "error"));
+  }
+  updatePromoteButtonVisibility();
 }
 
 /* ---------- Event Listeners ---------- */

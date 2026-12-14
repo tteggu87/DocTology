@@ -1,3 +1,43 @@
+// This classic script runs independently of the app's ES module graph.
+// A missing dependency can stop app.js before any listeners are registered.
+(() => {
+  const script = document.querySelector('script[src="/app.js"]');
+  const pill = document.getElementById("health-pill");
+  if (!script || !pill) return;
+  const notice = document.getElementById("startup-notice");
+  const timer = setTimeout(failed, 12000);
+  let reported = false;
+
+  function failed() {
+    if (reported || pill.classList.contains("ok")) return;
+    reported = true;
+    clearTimeout(timer);
+    pill.textContent = "화면 로드 실패";
+    pill.classList.add("error");
+    document.getElementById("workspace-root").textContent = "작업실 시작 실패";
+    if (notice) {
+      notice.hidden = false;
+    } else {
+      // A tab can still have the previous version of index.html.
+      const retry = document.createElement("a");
+      retry.href = "/";
+      retry.textContent = "화면 다시 불러오기";
+      pill.append(" · ", retry);
+    }
+  }
+
+  script.addEventListener("error", failed, { once: true });
+  // A module can finish downloading and then throw before calling bootstrap.
+  script.addEventListener("load", failed, { once: true });
+  document.addEventListener("studio:boot", () => {
+    clearTimeout(timer);
+    script.removeEventListener("error", failed);
+    script.removeEventListener("load", failed);
+    if (notice) notice.hidden = true;
+    pill.classList.remove("error");
+  }, { once: true });
+})();
+
 // DocTology's opening plate. All scene coordinates and timings are in CSS pixels and seconds.
 (() => {
   "use strict";

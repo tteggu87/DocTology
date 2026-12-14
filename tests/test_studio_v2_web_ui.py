@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import urlopen
@@ -114,6 +115,40 @@ assert.equal(get("file-pager").hidden, true);
         subprocess.run(["node", "--input-type=module"], cwd=Path(__file__).resolve().parents[1],
                        text=True, input=script, check=True, timeout=15)
 
+    def test_running_server_keeps_matching_scripts_across_checkout_update(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        web = root / "web"
+        web.mkdir()
+        app = StudioServerApp(workspace_root=root, mode="project", llm=CallableLLMClient(lambda _: "ok"))
+        self.addCleanup(app.close)
+
+        def start():
+            with patch("studio.api.server._WEB_DIR", web):
+                server = create_server(app)
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(worker.join)
+            self.addCleanup(server.shutdown)
+            return f"http://127.0.0.1:{server.server_port}"
+
+        (web / "index.html").write_bytes(b"old HTML")
+        (web / "app.js").write_bytes(b"old script")
+        old = start()
+        (web / "index.html").write_bytes(b"new HTML")
+        (web / "app.js").write_bytes(b"new script")
+        (web / "lint_actions.js").write_bytes(b"new actions")
+        new = start()
+        for base, path, expected in [(old, "/", b"old HTML"), (old, "/app.js", b"old script"),
+                                     (new, "/", b"new HTML"), (new, "/app.js", b"new script"),
+                                     (new, "/lint_actions.js", b"new actions")]:
+            with urlopen(base + path, timeout=5) as response:
+                self.assertEqual(response.read(), expected)
+        with self.assertRaises(HTTPError) as failure:
+            urlopen(old + "/lint_actions.js", timeout=5)
+        with failure.exception as response:
+            self.assertEqual(response.code, 404)
+
     def test_static_ui_assets_csp_and_no_xss_sinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -152,7 +187,8 @@ assert.equal(get("file-pager").hidden, true);
                             self.assertIn("/api/v2/ingest/start", body)
                             self.assertIn("/api/v2/ingest/resume", body)
                             self.assertIn("/api/v2/ingest/cancel", body)
-                            self.assertIn('from "/lint_actions.js"', body)
+                            self.assertNotIn('from "/lint_actions.js"', body)
+                            self.assertIn('import("/lint_actions.js")', body)
             finally:
                 server.shutdown()
                 server.server_close()
