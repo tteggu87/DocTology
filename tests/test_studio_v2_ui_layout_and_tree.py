@@ -298,3 +298,27 @@ class StudioV2UILayoutAndTreeTests(unittest.TestCase):
             self.assertIn(f"max-width:min(100%,{width}px);", rule(f"{collapsed} :is(.msg,.msg-body)"))
             self.assertIn(f",{width}px);", rule(f"{collapsed} .chat-composer"))
         self.assertIn(",960px);", rule(".chat-composer"))
+
+    def test_knowledge_graph_tier_is_collapsible_and_expands_citations_space(self):
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        css = (WEB / "styles.css").read_text(encoding="utf-8")
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+
+        self.assertRegex(
+            html,
+            r'<button\b[^>]*\bid="graph-collapse-btn"[^>]*\baria-expanded="true"[^>]*\baria-controls="graph-frame"',
+        )
+        self.assertIn('id="graph-frame"', html)
+        self.assertIn('id="graph-title-copy"', html)
+
+        match = re.search(
+            r"(?m)^#inspector-graph-view\.active\.graph-collapsed\s*\{([^{}]*)\}",
+            css,
+        )
+        self.assertIsNotNone(match)
+        self.assertIn("grid-template-rows:autominmax(0,1fr);", re.sub(r"\s+", "", match[1]))
+
+        self.assertIn('LAYOUT_STORAGE_PREFIX + "graph-collapsed"', js)
+        self.assertIn('if ($("inspector-graph-view").classList.contains("graph-collapsed")) return;', js)
+        self.assertIn('$("graph-collapse-btn").addEventListener("click", toggleGraphCollapsed);', js)
+        self.assertIn('$("graph-title-copy").addEventListener("click", toggleGraphCollapsed);', js)

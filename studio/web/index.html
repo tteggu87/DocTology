@@ -395,15 +395,23 @@
         <button id="inspector-tab-doc" class="btn-sm recent-doc" aria-haspopup="dialog" aria-controls="document-dialog" type="button" disabled>최근 문서 ↗</button>
       </div>
       <div id="inspector-graph-view" class="inspector-view active">
-        <section class="graph-tier" aria-labelledby="graph-title">
+        <section id="graph-tier" class="graph-tier" aria-labelledby="graph-title">
           <div class="graph-toolbar">
-            <div><h2 id="graph-title">전체 지식 그래프</h2><span id="graph-meta" class="doc-meta">그래프를 불러오는 중…</span></div>
+            <div class="graph-heading-group">
+              <button id="graph-collapse-btn" class="btn-icon graph-collapse-btn" type="button" aria-expanded="true" aria-controls="graph-frame" aria-label="전체 지식 그래프 접기" title="전체 지식 그래프 접기">
+                <span class="graph-collapse-chevron" aria-hidden="true"></span>
+              </button>
+              <div id="graph-title-copy" class="graph-title-copy">
+                <h2 id="graph-title">전체 지식 그래프</h2>
+                <span id="graph-meta" class="doc-meta">그래프를 불러오는 중…</span>
+              </div>
+            </div>
             <div class="graph-controls">
               <button id="graph-focus-toggle" class="btn-sm" type="button" aria-pressed="false">인용 포커스</button>
               <button id="refresh-graph-btn" class="btn-icon" type="button" aria-label="그래프 새로고침" title="그래프 새로고침">↻</button>
             </div>
           </div>
-          <div class="graph-frame"><div id="graph-canvas" class="graph-canvas"></div></div>
+          <div id="graph-frame" class="graph-frame"><div id="graph-canvas" class="graph-canvas"></div></div>
         </section>
         <section id="inspector-references-section" aria-labelledby="references-title">
           <h2 id="references-title">검증된 인용 <span id="reference-count" class="count">0</span><span id="reference-reads" class="count"></span></h2>

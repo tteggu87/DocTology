@@ -835,6 +835,7 @@ function renderGraphPanel() {
     `노드 ${nodes.length} · 연결 ${edges.length}${focusCount ? ` · 인용 ${focusCount}개` : ""}`;
   $("graph-focus-toggle").disabled = !focusCount || streaming;
   $("graph-focus-toggle").setAttribute("aria-pressed", String(Boolean(focusCount) && state.graphFocusOnly && !streaming));
+  if ($("inspector-graph-view").classList.contains("graph-collapsed")) return;
   renderKnowledgeGraph($("graph-canvas"), {
     nodes,
     edges,
@@ -2403,6 +2404,32 @@ for (const [id, className, inverted] of [
     }
   });
 }
+
+const GRAPH_COLLAPSE_PREF = LAYOUT_STORAGE_PREFIX + "graph-collapsed";
+function setGraphCollapsed(collapsed, { persist = false } = {}) {
+  const view = $("inspector-graph-view");
+  const frame = $("graph-frame");
+  const btn = $("graph-collapse-btn");
+  const next = Boolean(collapsed);
+  view.classList.toggle("graph-collapsed", next);
+  frame.hidden = next;
+  btn.setAttribute("aria-expanded", String(!next));
+  const label = next ? "전체 지식 그래프 펼치기" : "전체 지식 그래프 접기";
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  if (persist) {
+    try { localStorage.setItem(GRAPH_COLLAPSE_PREF, String(next)); } catch { /* Session layout remains available. */ }
+  }
+  if (!next && view.classList.contains("active")) {
+    requestAnimationFrame(() => renderGraphPanel());
+  }
+}
+try { setGraphCollapsed(localStorage.getItem(GRAPH_COLLAPSE_PREF) === "true"); } catch { setGraphCollapsed(false); }
+function toggleGraphCollapsed() {
+  setGraphCollapsed(!$("inspector-graph-view").classList.contains("graph-collapsed"), { persist: true });
+}
+$("graph-collapse-btn").addEventListener("click", toggleGraphCollapsed);
+$("graph-title-copy").addEventListener("click", toggleGraphCollapsed);
 
 panelResizers = setupPanelResizers({
   $,
