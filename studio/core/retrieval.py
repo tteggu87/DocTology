@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -74,21 +74,23 @@ def _linked(path: Path) -> bool:
     return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
 
 
-def _fts_query(conn: sqlite3.Connection) -> tuple[str, str] | None:
+def _fts_query(conn: sqlite3.Connection, *, restrict_paths: bool = False) -> tuple[str, str] | None:
     """Resolve only supported FTS5 layouts. Raw paths live in the document table."""
     tables = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
     for table in ("document_fts", "chunk_fts", "raw_chunk_fts", "chunks_fts", "documents_fts"):
         if not re.search(r"\bUSING\s+fts5\s*\(", tables.get(table) or "", re.I):
             continue
         if table == "raw_chunk_fts":
-            sql = """
+            allowed = " AND studio_path_allowed(d.path)" if restrict_paths else ""
+            sql = f"""
                 SELECT DISTINCT d.path FROM raw_chunk_fts
                 JOIN raw_chunks c ON c.rowid = raw_chunk_fts.rowid
                 JOIN raw_documents d ON d.id = c.document_id
-                WHERE raw_chunk_fts MATCH ? ORDER BY raw_chunk_fts.rank LIMIT ?
+                WHERE raw_chunk_fts MATCH ?{allowed} ORDER BY raw_chunk_fts.rank LIMIT ?
             """
         else:
-            sql = f"SELECT DISTINCT path FROM {table} WHERE {table} MATCH ? ORDER BY rank LIMIT ?"
+            allowed = " AND studio_path_allowed(path)" if restrict_paths else ""
+            sql = f"SELECT DISTINCT path FROM {table} WHERE {table} MATCH ?{allowed} ORDER BY rank LIMIT ?"
         # Compile the actual lookup even for health probes to reject malformed schemas.
         conn.execute(sql, ("probe", 0))
         return table, sql
@@ -393,6 +395,8 @@ class WikiBootstrapBinding:
         query: str,
         limit: int,
         scope: str = "all",
+        *,
+        allowed_paths: Collection[str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Run read-only ONNX semantic candidate retrieval when configured and current."""
         if disabled(workspace_root):
@@ -408,7 +412,7 @@ class WikiBootstrapBinding:
                 return [], None
             with closing(mod.open_current_index(workspace_root)) as conn:
                 args = argparse.Namespace(query=query, limit=max(limit * 2, 12), scope=scope)
-                rows = semantic_candidates(conn, args, config, mod)
+                rows = semantic_candidates(conn, args, config, mod, allowed_paths=allowed_paths)
                 return list(rows or []), None
         except Exception as exc:
             return [], f"ONNX 의미 검색 폴백: {exc}"
@@ -675,6 +679,8 @@ class UnifiedRetrieval:
         inv: Mapping[str, Path],
         scope: str,
         limit: int,
+        *,
+        allowed_paths: Collection[str] | None = None,
     ) -> tuple[dict[str, str], list[str]]:
         """Probe existing read-only SQLite indexes without creating or mutating any DB."""
         hits: dict[str, str] = {}
@@ -695,7 +701,13 @@ class UnifiedRetrieval:
                 warnings.append(f"Skipped unreadable or unsafe index: {db_path.name}")
                 continue
             try:
-                lookup = _fts_query(conn)
+                allowed = ""
+                if allowed_paths is not None:
+                    # A scalar predicate avoids SQLite's bound-parameter limit
+                    # and keeps the existing global FTS rank among admitted paths.
+                    conn.create_function("studio_path_allowed", 1, allowed_paths.__contains__)
+                    allowed = " AND studio_path_allowed(path)"
+                lookup = _fts_query(conn, restrict_paths=allowed_paths is not None)
                 if lookup:
                     table, sql = lookup
                     # The generated unicode61 indexes also admit short Korean words.
@@ -708,7 +720,7 @@ class UnifiedRetrieval:
                     if table == "document_fts" and short:
                         where = " OR ".join("instr(content, ?) > 0" for _ in short)
                         for (rel,) in conn.execute(
-                            f"SELECT path FROM document_fts WHERE {where} LIMIT ?", (*short, limit * 3)
+                            f"SELECT path FROM document_fts WHERE ({where}){allowed} LIMIT ?", (*short, limit * 3)
                         ):
                             if rel in inv:
                                 hits.setdefault(rel, "sqlite_literal")
@@ -716,7 +728,7 @@ class UnifiedRetrieval:
                     where = " OR ".join("instr(lower(title), ?) > 0 OR instr(lower(path), ?) > 0" for _ in terms)
                     params = [val for t in terms for val in (t, t)]
                     rows = conn.execute(
-                        f"SELECT path FROM documents WHERE ({where}) LIMIT ?",
+                        f"SELECT path FROM documents WHERE ({where}){allowed} LIMIT ?",
                         (*params, limit * 3),
                     ).fetchall()
                     for row in rows:
@@ -737,19 +749,26 @@ class UnifiedRetrieval:
         passages: dict[str, PassageRef] | None = None,
         scope: str = "all",
         extra_hits: set[str] | None = None,
+        *,
+        allowed_paths: Collection[str] | None = None,
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
         if not query.strip() or disabled(self.workspace_root):
             return {}, []
         warnings: list[str] = []
         raw_rows: list[dict[str, Any]] = []
+        probe_limit = max(limit * 2, 12)
         if self._semantic_search_fn is not None:
             try:
-                raw_rows = list(self._semantic_search_fn(query, max(limit * 2, 12)) or [])
+                # Legacy scorer callbacks accept a count and return ranked documents.
+                fetch_limit = max(probe_limit, len(self.inventory())) if allowed_paths is not None else probe_limit
+                raw_rows = list(self._semantic_search_fn(query, fetch_limit) or [])
             except Exception as exc:
                 warnings.append(f"ONNX 의미 검색 폴백: {exc}")
                 return {}, warnings
         else:
-            raw_rows, warn = WikiBootstrapBinding.query_semantic(self.workspace_root, query, limit, scope)
+            raw_rows, warn = WikiBootstrapBinding.query_semantic(
+                self.workspace_root, query, limit, scope, allowed_paths=allowed_paths,
+            )
             if warn:
                 warnings.append(warn)
 
@@ -758,10 +777,11 @@ class UnifiedRetrieval:
             warnings.append("긴 문서 구간 색인을 확인할 수 없어 기본 벡터만 사용했습니다.")
         if raw_rows and raw_rows[0].get("extra_unavailable"):
             warnings.append("원문·추가 위키 벡터 색인을 확인할 수 없습니다. 재임베딩이 필요합니다.")
-        for row in raw_rows:
-            rel = str(row.get("path") or "").replace("\\", "/").lstrip("/")
-            if rel not in inv:
-                continue
+        rows = ((str(row.get("path") or "").replace("\\", "/").lstrip("/"), row) for row in raw_rows)
+        admitted = ((rel, row) for rel, row in rows if rel in inv and (allowed_paths is None or rel in allowed_paths))
+        if self._semantic_search_fn is not None and allowed_paths is not None:
+            admitted = islice(admitted, probe_limit)
+        for rel, row in admitted:
             score = float(row.get("semantic_score", row.get("score", 0.0)) or 0.0)
             if score <= 0.0:
                 continue
@@ -816,22 +836,20 @@ class UnifiedRetrieval:
                 inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
             return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
+        filtered_subset = inventory is not None and not getattr(inventory, "_full_workspace", False)
+        allowed_paths = frozenset(inv.keys()) if filtered_subset else None
         # The length penalty is for competition among many partial matches.
         # Small, fully scanned wikis retain the earlier technical scoring.
         use_fields = profile["id"] == "ko_precision" and len(inv) > max_scan_files
         mixed = profile["id"] == "ko_mixed"
         extra_hits: set[str] = set()
         passages: dict[str, PassageRef] = {}
-        filtered_subset = inventory is not None and not getattr(inventory, "_full_workspace", False)
         if lexical_only:
             semantic_hits, sem_warnings = {}, []
         else:
-            sem_limit = max(limit, 20) if use_fields or mixed else limit
-            if filtered_subset:
-                sem_limit = min(200, max(sem_limit * 4, 48))
             semantic_hits, sem_warnings = self._probe_semantic_candidates(
-                query, inv, sem_limit, passages,
-                "wiki" if self.mode == "project" else scope, extra_hits,
+                query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
+                "wiki" if self.mode == "project" else scope, extra_hits, allowed_paths=allowed_paths,
             )
         if mixed:
             # Choose the lexical policy from the leading source types. Both
@@ -868,9 +886,7 @@ class UnifiedRetrieval:
         if precise:
             lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
         probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
-        if filtered_subset:
-            probe_limit = min(200, max(probe_limit * 4, 48))
-        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
+        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit, allowed_paths=allowed_paths)
         warnings.extend(sem_warnings)
 
         # File names are already in the inventory. An explicitly named file

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Collection
 import hashlib
 from contextlib import closing
 import os
@@ -185,7 +186,7 @@ def _open_meta(db, provider):
     return meta
 
 
-def extra_blocks(conn, provider, dimensions, block_size, scope):
+def extra_blocks(conn, provider, dimensions, block_size, scope, *, allowed_paths: Collection[str] | None = None):
     """Read only admitted, unchanged sources. Reject a partial or corrupt index as a unit."""
     from studio.core.retrieval import UnifiedRetrieval
 
@@ -209,6 +210,8 @@ def extra_blocks(conn, provider, dimensions, block_size, scope):
         for row in _checked_rows(db, meta):
             rel = row["chunk_id"]
             if not _eligible(rel) or not engine._in_scope(rel, scope):
+                continue
+            if allowed_paths is not None and rel not in allowed_paths:
                 continue
             if rel not in checked:
                 checked[rel] = docs[rel][0] if _current(engine, inv, rel, docs[rel]) else None
