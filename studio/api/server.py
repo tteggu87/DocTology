@@ -131,7 +131,7 @@ class StudioServerApp:
         self.ingest_controls = IngestControls()
         self.token = token or secrets.token_urlsafe(24)
         self.registry = GraphRegistry.default(
-            lambda: WikiChatGraph(self.retrieval, self.llm, skills=self.skills),
+            lambda: WikiChatGraph(self.retrieval, self.llm, skills=self.skills, store=self.store),
             ingest_factory=self.create_ingest_graph,
             lint_factory=lambda: WikiLintGraph(
                 self.workspace_root,

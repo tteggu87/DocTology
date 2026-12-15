@@ -1,9 +1,11 @@
 """WikiChatGraph: native LangGraph StateGraph Q&A pipeline with actual-read citation verification."""
 from __future__ import annotations
 
+from dataclasses import replace
 import re
 import threading
 from typing import Any, Iterator, TypedDict
+from urllib.error import HTTPError
 import uuid
 
 from langgraph.config import get_stream_writer
@@ -13,27 +15,40 @@ from studio.core.citations import CitationIndex, answer_links, normalize_citatio
 from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
+from studio.core.passage_windows import PassageRef
+from studio.core.reasoning import reasoning_profile
 from studio.core.retrieval import (
     DocumentInventory,
     ReadReceipt,
     UnifiedRetrieval,
     is_full_source_scope,
+    is_outlook_path,
     normalize_source_scope,
     path_matches_source_scope,
 )
-from studio.core.passage_windows import PassageRef
 from studio.core.skills import SkillLoader
+from studio.core.source_status import outlook_wiki_targets
+from studio.core.store import StudioStore
 from studio.graphs.state import ChatState, GraphEvent
 
 _OVERVIEW_RE = re.compile(r"(전체|요약|개요|구조|목록|무슨\s*내용|overview|summary|structure)", re.IGNORECASE)
 _SOURCE_RE = re.compile(r"(원문|출처|근거|raw|source)", re.IGNORECASE)
+_REASONING_REJECTION = re.compile(r"^LLM HTTP error: status (?:400|422)\b")
 
 
 class CancelledError(RuntimeError):
     """Raised when a graph execution is cooperatively cancelled."""
 
 
-def _filter_history_for_scope(history: list[dict] | None, scope: dict[str, bool]) -> list[dict]:
+def _path_in_scope(path: str, scope: dict[str, bool], legacy_email_targets: set[str]) -> bool:
+    if path in legacy_email_targets:
+        return scope["email"] and scope["wiki"]
+    return path_matches_source_scope(path, scope)
+
+
+def _filter_history_for_scope(
+    history: list[dict] | None, scope: dict[str, bool], legacy_email_targets: set[str],
+) -> list[dict]:
     """Drop prior turns whose read/cited paths conflict with (or lack provenance for) a restricted sourceScope."""
     if not history or is_full_source_scope(scope):
         return list(history or ())
@@ -51,7 +66,7 @@ def _filter_history_for_scope(history: list[dict] | None, scope: dict[str, bool]
                     r["path"] for r in assistant["receipts"]
                     if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
                 )
-            if paths and all(path_matches_source_scope(p, scope) for p in paths):
+            if paths and all(_path_in_scope(path, scope, legacy_email_targets) for path in paths):
                 filtered.extend((msg, assistant))
             idx += 2
         else:
@@ -100,10 +115,12 @@ class WikiChatGraph:
         llm: LLMClient,
         *,
         skills: SkillLoader | None = None,
+        store: StudioStore | None = None,
     ) -> None:
         self.retrieval = retrieval
         self.llm = llm
         self.skills = skills
+        self.store = store
         self._active_runs: dict[str, dict[str, Any]] = {}
         self.compiled_graph = self._build_graph()
 
@@ -152,16 +169,27 @@ class WikiChatGraph:
         self._emit(GraphEvent("node_start", {"node": "hybrid_retrieve"}))
         full_inv = self.retrieval.inventory()
         source_scope = normalize_source_scope(ctx.get("source_scope"))
-        ctx["history"] = _filter_history_for_scope(ctx.get("history"), source_scope)
+        ctx["full_inventory"] = full_inv
         if is_full_source_scope(source_scope):
             ctx["inventory"] = full_inv
-            ctx["full_inventory"] = full_inv
         else:
-            ctx["inventory"] = DocumentInventory(
-                self.retrieval,
-                {rel: path for rel, path in full_inv.items() if path_matches_source_scope(rel, source_scope)},
-            )
-            ctx["full_inventory"] = full_inv
+            legacy_email_targets = outlook_wiki_targets(self.retrieval.workspace_root, self.store)
+            history = ctx["history"]
+            if (
+                self.store is not None and history is not None and source_scope["wiki"]
+                and source_scope["general"] != source_scope["email"]
+                and any(not is_outlook_path(path) for path in legacy_email_targets)
+            ):
+                # The route's path-based filter can drop legacy mail turns and omit read paths.
+                # Reload persisted provenance before applying the receipt-backed classification.
+                conversation = self.store.get_conversation(state.conversation_id)
+                if conversation and conversation["workspaceRoot"] == state.workspace_root:
+                    history = [
+                        {**message, "content": message["content"][:1500]}
+                        for message in conversation["messages"][-6:]
+                    ]
+            ctx["history"] = _filter_history_for_scope(history, source_scope, legacy_email_targets)
+            ctx["inventory"] = self._scoped_inventory(full_inv, source_scope, legacy_email_targets)
             state.retrieval_usage["sourceScope"] = dict(source_scope)
         ctx["scoped_empty"] = not is_full_source_scope(source_scope) and len(ctx["inventory"]) == 0
         state, retrieve_events = self.hybrid_retrieve(
@@ -239,6 +267,14 @@ class WikiChatGraph:
             state.intent = "lookup"
         return state
 
+    def _scoped_inventory(
+        self, full_inv: DocumentInventory, scope: dict[str, bool], legacy_email_targets: set[str],
+    ) -> DocumentInventory:
+        return DocumentInventory(
+            self.retrieval,
+            {path: file for path, file in full_inv.items() if _path_in_scope(path, scope, legacy_email_targets)},
+        )
+
     def hybrid_retrieve(
         self,
         state: ChatState,
@@ -256,10 +292,9 @@ class WikiChatGraph:
             if is_full_source_scope(scope_cfg):
                 inv = full_inv
             else:
-                inv = DocumentInventory(
-                    self.retrieval,
-                    {rel: path for rel, path in full_inv.items() if path_matches_source_scope(rel, scope_cfg)},
-                )
+                legacy_email_targets = outlook_wiki_targets(self.retrieval.workspace_root, self.store)
+                inv = self._scoped_inventory(full_inv, scope_cfg, legacy_email_targets)
+                history = _filter_history_for_scope(history, scope_cfg, legacy_email_targets)
                 state.retrieval_usage["sourceScope"] = dict(scope_cfg)
         else:
             inv = inventory
@@ -543,37 +578,57 @@ class WikiChatGraph:
             self._check_cancel(cancel_event)
             chunks.append(token)
             yield GraphEvent("token", {"text": token, "provisional": True})
-        if not "".join(chunks).strip() and hasattr(self.llm, "last_stream_meta"):
+        state.draft_answer = "".join(chunks)
+        if state.draft_answer.strip() or not hasattr(self.llm, "last_stream_meta"):
+            return
+
+        self._check_cancel(cancel_event)
+        meta = self.llm.last_stream_meta()
+        diagnostic = f"finishReason={meta.get('finishReason')}, sawReasoning={meta.get('sawReasoning')}"
+        try:
+            state.draft_answer = self._recover_empty_answer(request)
+        except LLMCancelledError:
+            raise
+        except Exception as exc:
             self._check_cancel(cancel_event)
-            meta = self.llm.last_stream_meta()
-            recovered = ""
-            recovery_error = ""
+            state.status = "failed"
+            raise RuntimeError(f"빈 스트림 복구 호출도 실패했습니다 · {exc} ({diagnostic})") from exc
+        self._check_cancel(cancel_event)
+        if not state.draft_answer.strip():
+            state.status = "failed"
+            raise RuntimeError(f"모델 서버가 복구 요청에도 빈 본문을 반환했습니다 ({diagnostic}).")
+        yield GraphEvent("token", {"text": state.draft_answer, "provisional": True})
+
+    def _recover_empty_answer(self, request: LLMRequest) -> str:
+        default_model = getattr(self.llm, "default_model", "")
+        model = (request.model or default_model).strip()
+        mode = getattr(self.llm, "reasoning_format", "auto") if model == default_model else "auto"
+        effort = request.reasoning_effort
+        if effort is None and model == default_model:
+            effort = getattr(self.llm, "default_reasoning_effort", "")
+        prefix, separator, _level = (effort or "").strip().lower().partition(":")
+        if separator and mode != "off":
+            mode = prefix
+        profile = reasoning_profile({}, model, mode)
+        level = next((level for level in ("off", "none", "low") if level in profile["reasoningEfforts"]), "")
+        mode = profile.get("reasoningFormat")
+        override = f"{mode}:{level}" if mode and level else level
+
+        try:
+            return self.llm.complete(replace(request, reasoning_effort=override)).content.strip()
+        except (HTTPError, RuntimeError) as exc:
+            rejected = exc.code in (400, 422) if isinstance(exc, HTTPError) else _REASONING_REJECTION.match(str(exc))
+            if not override or not rejected:
+                raise
             try:
-                fallback_req = LLMRequest(
-                    messages=messages,
-                    model=state.model,
-                    reasoning_effort="",
-                    cancel_check=cancel_fn,
-                )
-                recovered = self.llm.complete(fallback_req).content.strip()
+                answer = self.llm.complete(replace(request, reasoning_effort="")).content.strip()
             except LLMCancelledError:
                 raise
-            except Exception as exc:
-                recovery_error = str(exc)
-            if recovered:
-                chunks = [recovered]
-                yield GraphEvent("token", {"text": recovered, "provisional": True})
-            elif recovery_error:
-                state.warnings.append(f"빈 스트림 복구 호출도 실패했습니다 · {recovery_error}")
-            elif meta.get("sawReasoning") or meta.get("finishReason") == "length":
-                state.warnings.append(
-                    "모델이 추론 과정에 출력 토큰 한도를 소진해 본문을 생성하지 못했습니다. 추론 강도를 낮추거나 질문 범위를 좁혀 다시 시도해 주세요."
-                )
-            else:
-                state.warnings.append(
-                    "모델 서버가 빈 본문을 반환했습니다. API 설정의 모델·추론 형식을 확인해 주세요."
-                )
-        state.draft_answer = "".join(chunks)
+            except Exception as retry_error:
+                raise RuntimeError(f"{exc} · 기본 설정 재시도 실패: {retry_error}") from retry_error
+            if answer:
+                return answer
+            raise RuntimeError(f"{exc} · 기본 설정으로 재시도했지만 본문이 비어 있습니다.") from exc
 
     def verify_citations(self, state: ChatState, excerpts: dict[str, ReadReceipt]) -> ChatState:
         bridge_set = set(state.retrieval_usage.get("bridgePaths") or [])

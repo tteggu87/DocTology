@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from studio.core.gates import file_digest, validate_wiki_target_path
+from studio.core.retrieval import is_outlook_path
 from studio.core.store import StudioStore
 
 
@@ -75,6 +76,15 @@ def complete_receipt(
         return False
 
 
+def _run_coverage(state: dict[str, Any]):
+    receipts = {r.get("rawPath"): r for r in state.get("coverage_receipts") or []}
+    quarantined = {uid for q in state.get("quarantined_targets") or [] for uid in q.get("unitIds", [])}
+    mappings = defaultdict(list)
+    for mapping in state.get("unit_mappings") or []:
+        mappings[mapping.get("sourcePath")].append(mapping)
+    return receipts, mappings, quarantined
+
+
 def source_outcomes(
     root: Path, store: StudioStore, paths: list[str] | None = None,
 ) -> dict[str, SourceOutcome]:
@@ -82,11 +92,7 @@ def source_outcomes(
     outcomes = {}
     for run in store.latest_ingest_runs(paths):
         state = run["state"]
-        receipts = {r.get("rawPath"): r for r in state.get("coverage_receipts") or []}
-        quarantined = {uid for q in state.get("quarantined_targets") or [] for uid in q.get("unitIds", [])}
-        mappings = defaultdict(list)
-        for mapping in state.get("unit_mappings") or []:
-            mappings[mapping.get("sourcePath")].append(mapping)
+        receipts, mappings, quarantined = _run_coverage(state)
         for path in run["paths"]:
             receipt = receipts.get(path, {})
             digest = state["source_hashes"][path]
@@ -95,3 +101,26 @@ def source_outcomes(
             )
             outcomes[path] = SourceOutcome(run["id"], digest, receipt, certified)
     return outcomes
+
+
+def outlook_wiki_targets(workspace_root: Path, store: StudioStore | None) -> set[str]:
+    """Identify wiki targets from Outlook coverage without rehashing live files."""
+    targets: set[str] = set()
+    if store is None:
+        return targets
+    for run in store.latest_ingest_runs():
+        outlook_sources = [path for path in run["paths"] if is_outlook_path(path)]
+        if run["status"] != "certified" or not outlook_sources:
+            continue
+        state = run["state"]
+        receipts, mappings, quarantined = _run_coverage(state)
+        for path in outlook_sources:
+            if complete_receipt(
+                workspace_root, state["source_hashes"][path], receipts.get(path, {}),
+                mappings[path], quarantined, require_live_targets=False,
+            ):
+                targets.update(
+                    PurePosixPath(mapping["targetPath"].replace("\\", "/").lstrip("/")).as_posix()
+                    for mapping in mappings[path] if mapping["status"] == "projected"
+                )
+    return targets
