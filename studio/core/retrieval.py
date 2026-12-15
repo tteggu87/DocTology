@@ -855,8 +855,9 @@ class UnifiedRetrieval:
             return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
         filtered_subset = inventory is not None and not getattr(inventory, "_full_workspace", False)
         allowed_paths = frozenset(inv.keys()) if filtered_subset else None
-        # The length penalty is for competition among many partial matches.
-        # Small, fully scanned wikis retain the earlier technical scoring.
+        # Precision uses field scoring when the whole inventory cannot be scanned.
+        technical_profile = profile["id"] in ("ko_technical", "ko_precision")
+        full_technical_scan = technical_profile and len(inv) <= max_scan_files
         use_fields = profile["id"] == "ko_precision" and len(inv) > max_scan_files
         mixed = profile["id"] == "ko_mixed"
         extra_hits: set[str] = set()
@@ -999,7 +1000,10 @@ class UnifiedRetrieval:
                     context.observe(rel, norm_title, norm_headings, norm_body)
                     doc_snippets[rel] = precise.preview(rel, text)
                 elif groups:
-                    score += concept_score(groups, norm_title, norm_headings, norm_body)
+                    translation = concept_score(groups, norm_title, norm_headings, norm_body)
+                    if full_technical_scan:
+                        translation /= 1.0 + len(norm_body) / 14000.0
+                    score += translation
                 if rel in sqlite_hits and score > 0:
                     score += 5.0
                 for term in sorted(local.codes):
@@ -1114,7 +1118,7 @@ class UnifiedRetrieval:
             limit=limit,
             rerank=self.rerank,
             mean_idf_threshold=0 if exact_code or groups or precise else policy.idf_threshold,
-            calibrate_semantic=bool(precise) and policy != PROFILES["ko_mixed"],
+            calibrate_semantic=technical_profile or (bool(precise) and policy != PROFILES["ko_mixed"]),
             lexical_weight=.75 if exact_code else policy.lexical_weight,
             ppr_min_confidence=policy.bridge_ratio,
             scr_floor_ratio=policy.anchor_floor,

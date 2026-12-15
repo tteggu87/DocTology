@@ -7,6 +7,8 @@ updated: 2026-12-15
 
 # Maintenance log
 
+- 2026-12-15 — Studio v2 검색 Step 3에서 [한영 기술 용어](../../studio/core/technical_terms.py), 전체 스캔의 문서 길이 보정, [E5 코사인 보정](../../studio/core/retrieval.py)을 채택했다. train 61문항의 종합 점수는 0.63741에서 0.77727로 올랐다. 근접도와 어휘 가중치 변경은 롤백했다. holdout 48문항을 한 번 평가해 두 프로파일 모두 0.77829, 오검증 0건을 기록했다. [현재 상태](../../docs/CURRENT_STATE.md), [모듈 맵](../../docs/repo-map/MODULES.md), [변경 요약 및 검증 범위](../../docs/IMPACT_SUMMARY.md).
+
 - 2026-12-15 — [Repo Docs CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)에 실행 환경의 인터프리터를 쓰는 `{python}` 토큰을 추가하고 [DocTology 하네스](../../intelligence/policies/harness.yaml)를 활성화했다. [기능 검증 지도](../../docs/FEATURES.md)는 사용자 진입점과 검증 명령을 연결한다. [Studio 스모크 테스트](../../tests/test_studio_v2_e2e_smoke.py)는 격리 위키에서 승인·반영, 메타 갱신, 검색·인용, 재시작을 확인한다. 검증 범위는 [현재 상태](../../docs/CURRENT_STATE.md)와 [변경 요약](../../docs/IMPACT_SUMMARY.md)에 기록했다.
 
 - 2026-12-15 — Studio v2의 [이미지 OCR 설정](../../studio/README.md#이미지-ocr-설정)에 멀티모달 LLM과 로컬 Tesseract를 추가했다. [OCR 모듈](../../studio/core/vision_ocr.py)은 위키에만 전사 결과를 캐시한다. [통합 테스트](../../tests/test_studio_v2_vision_ocr.py)에서 별도 주소의 키 격리, 문서 재추출, 메일 내보내기를 확인했다. [구현 계획과 검증 범위](../../docs/plans/2026-12-15-studio-v2-vision-llm-ocr.md).

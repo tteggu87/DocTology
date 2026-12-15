@@ -9,6 +9,46 @@ superseded_by: N/A
 
 ## Changed
 
+Studio v2 Step 3 adopted broader Korean–English technical vocabulary, length
+normalization for translated matches on full scans, and E5 cosine calibration
+for `ko_technical` and `ko_precision`. The local co-occurrence bonus and fusion
+weight change were evaluated together and rolled back. The composite is the
+arithmetic mean of `top1`, `recallAtK`, `mrr`, `allEntityRecall`,
+`evidenceRecall`, and `allEvidenceRecall`.
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/MODULES.md`
+- `studio/core/retrieval.py`
+- `studio/core/technical_terms.py`
+- `tests/test_studio_v2_precision.py`
+- `wiki/_meta/log.md`
+
+| Training candidate, 61 questions | Composite before | Candidate composite | Decision |
+| --- | ---: | ---: | --- |
+| Korean–English vocabulary | 0.63741 | 0.69677 | Adopted |
+| Length normalization and E5 calibration | 0.69677 | 0.77727 | Adopted |
+| Local co-occurrence and lexical weight | 0.77727 | 0.77135 | Rolled back |
+
+The final holdout ran once on the pinned 48-document corpus with 48 questions,
+the local `model_O4.onnx` bundle, and reranking disabled. Both profiles returned
+the same metrics.
+
+| Top 1 | Recall@5 | MRR | All-entity recall | Evidence recall | All-evidence recall | Composite |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.66667 | 0.83333 | 0.73438 | 0.81250 | 0.81034 | 0.81250 | 0.77829 |
+
+The sealed [scale evaluator](../scripts/bench_studio_scale.py) normally loads
+both splits to check their disjointness. The train runs intercepted that loader
+in memory and guarded the held-out path against reads. The final unmodified CLI
+validated both splits and scored the holdout. Sealed-file hashes passed before
+each round and after the final run. Across all candidates and both final
+profiles, false verifications stayed at zero and 22 of 40 unanswerable probes
+were classified as insufficient. The other 18 were classified as uncertain.
+Full per-round metrics are stored locally in `state/step3-loop-ledger.json`.
+
+## Previous DocTology harness activation
+
 The [active DocTology harness](../intelligence/policies/harness.yaml) runs project
 checks with the interpreter selected by the Repo Docs CLI. The
 [feature verification map](FEATURES.md) lists eight workflows and the commands
@@ -136,21 +176,22 @@ Option C adds the [standard-library Repo Docs Agent CLI](../.agents/skills/repo-
 
 ## Checked Not Changed
 
-The [skill](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md) and
-[AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
-are 255 and 68 lines. The [skill manager](../scripts/manage_skills.py) checks
-and installs three source directories. The [validator](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
-owns the existing finalization receipt schema.
+The [Repo Docs skill](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md)
+and [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
+remain 255 and 68 lines. The sealed manifest covers five label and audit files
+and four evaluation scripts. The [search profile definitions](../studio/core/search_profiles.py)
+match the starting commit after the Round 3 rollback.
 
 ## Remaining Drift
 
-The smoke test requires LangGraph to exercise Studio and uses a deterministic
-LLM fixture. Live model providers and Windows COM remain outside its coverage.
+Step 3 measured the pinned corpus at size 0. Search at larger scales and a
+separate baseline holdout measurement are outside this evaluation.
 
 ## Validator Summary
 
-The full gate runs five harness checks before Repo Docs validation. The lexical
-benchmark measures recall at five on the bundled offline corpus with an
-accepted range of 0.9–1.0. Finalization seals the Git change list when the
-harness and validator pass. Read-only verification checks the list and
-fingerprint against the final contents.
+The full gate passed before each train benchmark. Those runs used the default
+advisory validator mode, which reports that no changed-file list was supplied.
+The [focused regressions](../tests/test_studio_v2_precision.py) exercise
+translated matching, length normalization and cosine calibration. Finalizing
+the full gate seals the exact Git change list and checks the new docs. Read-only
+verification checks the receipt against the final contents.

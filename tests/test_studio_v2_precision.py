@@ -40,6 +40,42 @@ class PrecisionSearchTests(unittest.TestCase):
             self.assertFalse(result.metadata["fieldScoring"])
             self.assertEqual(result.candidates, other.search(query, scope="wiki").candidates)
 
+    def test_korean_technical_concepts_match_whole_english_terms(self):
+        self.write("a.md", "# Notes\nworkflowsuffix merger")
+        self.write("z.md", "# Notes\nworkflow merge")
+        engine = UnifiedRetrieval(self.root, profile="ko_technical")
+
+        result = engine.search("워크플로 병합", lexical_only=True)
+
+        self.assertEqual([candidate.path for candidate in result.candidates], ["wiki/z.md"])
+
+    def test_full_scan_favors_compact_documents_with_equal_concept_hits(self):
+        self.write("a.md", "# Notes\nworkflow merge\n" + "general notes\n" * 1400)
+        self.write("z.md", "# Notes\nworkflow merge")
+
+        for profile in ("ko_technical", "ko_precision"):
+            with self.subTest(profile=profile):
+                engine = UnifiedRetrieval(self.root, profile=profile)
+                result = engine.search("워크플로 병합", lexical_only=True)
+                self.assertEqual([candidate.path for candidate in result.candidates], ["wiki/z.md", "wiki/a.md"])
+
+    def test_full_scan_calibrates_close_semantic_scores_in_lexical_blend(self):
+        self.write("a.md", "# Notes\nworkflow workflow")
+        self.write("b.md", "# Notes\nunrelated details")
+        self.write("c.md", "# Notes\nunrelated details")
+        self.write("z.md", "# Notes\nworkflow examples")
+        cosines = [("z", .90), ("b", .87), ("c", .86), ("a", .84)]
+
+        def provider(_query, count):
+            return [{"path": f"wiki/{name}.md", "semantic_score": score} for name, score in cosines[:count]]
+
+        for profile in ("ko_technical", "ko_precision"):
+            with self.subTest(profile=profile):
+                engine = UnifiedRetrieval(self.root, profile=profile, semantic_search_fn=provider)
+                result = engine.search("워크플로")
+                self.assertEqual(result.metadata["fusionMode"], "lexical_blend")
+                self.assertEqual(result.candidates[0].path, "wiki/z.md")
+
     def test_locality_and_exact_identifiers(self):
         fields = FieldScores("api ab-12 검색")
         for path, body in {"a": "api ab_12 검색" + " " * 1100,
