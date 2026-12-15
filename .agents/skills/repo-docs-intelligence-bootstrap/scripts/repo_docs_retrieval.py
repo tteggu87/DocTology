@@ -11,6 +11,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 from bisect import bisect_right
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -387,6 +388,19 @@ def database_path(repo_root: Path, override: str | None) -> Path:
     return path if path.is_absolute() else repo_root / path
 
 
+def atomic_replace(src: Path, dst: Path) -> None:
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    for delay in (0.02, 0.04, 0.08, 0.16):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def rebuild(
     repo_root: Path, db_path: Path, byte_limit: int, trigram: bool = True
 ) -> dict[str, object]:
@@ -495,7 +509,7 @@ def rebuild(
             raise RetrievalError(
                 "Markdown changed during rebuild; prior index was not replaced"
             )
-        os.replace(temporary, db_path)
+        atomic_replace(temporary, db_path)
         Path(f"{db_path}-wal").unlink(missing_ok=True)
         Path(f"{db_path}-shm").unlink(missing_ok=True)
     finally:
@@ -522,7 +536,7 @@ def open_read_only(db_path: Path) -> sqlite3.Connection:
         header = handle.read(len(SQLITE_HEADER))
     if header != SQLITE_HEADER:
         raise RetrievalError("derived retrieval index is malformed")
-    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -909,6 +923,12 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
     args = parser().parse_args()
     repo_root = Path(args.repo_root).resolve()
     db_path = database_path(repo_root, args.database)

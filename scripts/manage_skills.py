@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import os
 import shutil
+import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -17,6 +20,15 @@ SKILLS = (
 )
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / ".agents" / "skills"
+
+
+def configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 def validate_source() -> list[str]:
@@ -41,6 +53,17 @@ def same_tree(left: Path, right: Path) -> bool:
     if any(not filecmp.cmp(left / name, right / name, shallow=False) for name in comparison.common_files):
         return False
     return all(same_tree(left / name, right / name) for name in comparison.common_dirs)
+
+
+def atomic_replace(src: Path, dst: Path) -> None:
+    if os.name == "nt":
+        for delay in (0.02, 0.04, 0.08, 0.16):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                time.sleep(delay)
+    os.replace(src, dst)
 
 
 def install(target: Path, dry_run: bool) -> int:
@@ -68,14 +91,14 @@ def install(target: Path, dry_run: bool) -> int:
             shutil.copytree(source, staged, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
             backup = Path(temporary) / f"{name}.previous"
             if destination.exists() or destination.is_symlink():
-                destination.replace(backup)
+                atomic_replace(destination, backup)
             try:
-                staged.replace(destination)
+                atomic_replace(staged, destination)
             except Exception:
                 if (backup.exists() or backup.is_symlink()) and not (
                     destination.exists() or destination.is_symlink()
                 ):
-                    backup.replace(destination)
+                    atomic_replace(backup, destination)
                 raise
             if backup.exists() or backup.is_symlink():
                 if backup.is_dir() and not backup.is_symlink():
@@ -86,6 +109,7 @@ def install(target: Path, dry_run: bool) -> int:
 
 
 def main() -> int:
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "install"))
     parser.add_argument("--target", type=Path, default=Path.home() / ".codex" / "skills")

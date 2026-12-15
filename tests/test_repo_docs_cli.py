@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import argparse
+import importlib.util
+import io
 import json
 import os
 import shlex
@@ -8,7 +11,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,12 +24,18 @@ FIXTURE = SKILL / "evals" / "files" / "fixture_repo_mapping_manifest_with_wiki"
 STATUSES = ("ok", "error", "usage_error", "drift_detected", "gate_blocked", "stale_receipt")
 COMMANDS = {"orient", "impact", "drift", "gate", "bootstrap", "search", "traverse", "index", "dogfood"}
 
+SPEC = importlib.util.spec_from_file_location("repo_docs_cli_test_module", CLI)
+assert SPEC is not None and SPEC.loader is not None
+repo_docs = importlib.util.module_from_spec(SPEC)
+with mock.patch.object(sys, "dont_write_bytecode", True):
+    SPEC.loader.exec_module(repo_docs)
+
 
 class RepoDocsCliTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="repo-docs-cli-")
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve() / "repo with spaces"
+        self.root = Path(temporary.name).resolve() / "repo with spaces 한글"
         self.root.mkdir()
 
     def run_cli(
@@ -39,6 +51,8 @@ class RepoDocsCliTests(unittest.TestCase):
             [sys.executable, "-S", str(CLI), *arguments],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30,
         )
@@ -149,6 +163,39 @@ class RepoDocsCliTests(unittest.TestCase):
         self.envelope(conflict, "gate", "[L]")
         impossible = self.envelope(self.run_cli("orient", "--max-chars", "1", code=2), "orient", "[R]")
         self.assertEqual(impossible["error"]["code"], "max_chars_too_small")
+
+    def test_windows_next_actions_use_cmd_commands(self) -> None:
+        agents = self.write("한글 작업/AGENTS.md", "# Agent instructions\n")
+        orient_args = argparse.Namespace(log_entries=0, task=None, search_limit=0, paths=None)
+        impact_args = argparse.Namespace(changed_files="changed.txt", write_changed_list=None)
+        self.write("한글 작업/changed.txt", "src/feature.py\n")
+        with mock.patch.object(repo_docs, "os", SimpleNamespace(name="nt")):
+            _, _, _, orient_actions = repo_docs.orient(agents.parent, orient_args)
+            _, _, _, impact_actions = repo_docs.impact(agents.parent, impact_args)
+        self.assertEqual(orient_actions[0]["command"], f'type "{agents}"')
+        self.assertEqual(impact_actions[0]["command"], "python -m unittest <focused-tests>")
+
+    def test_emit_text_uses_cp949_safe_separator(self) -> None:
+        packet = repo_docs.envelope(
+            "orient", "[R]", self.root, "ok",
+            next_actions=[repo_docs.action('type "한글 경로"', "문서 읽기", "[R]")],
+        )
+        output = io.BytesIO()
+        with io.TextIOWrapper(output, encoding="cp949", errors="strict") as stream:
+            with redirect_stdout(stream):
+                repo_docs.emit_text(packet)
+            stream.flush()
+            self.assertIn('  [R] type "한글 경로" - 문서 읽기', output.getvalue().decode("cp949"))
+
+    def test_atomic_replace_retries_windows_permission_errors(self) -> None:
+        source = self.write("replacement.txt", "new\n")
+        destination = self.write("locked.txt", "old\n")
+        replace = mock.Mock(side_effect=[PermissionError()] * 4 + [None])
+        with mock.patch.object(repo_docs, "os", SimpleNamespace(name="nt", replace=replace)):
+            with mock.patch.object(repo_docs.time, "sleep") as sleep:
+                repo_docs.atomic_replace(source, destination)
+        self.assertEqual(replace.call_args_list, [mock.call(source, destination)] * 5)
+        self.assertEqual(sleep.call_args_list, [mock.call(delay) for delay in (0.02, 0.04, 0.08, 0.16)])
 
     def test_orient_compiles_read_only_context_and_respects_output_budget(self) -> None:
         self.populate_entrypoints()
@@ -336,7 +383,8 @@ class RepoDocsCliTests(unittest.TestCase):
             "    raise SystemExit(7)\n"
             "else:\n"
             "    assert Path.cwd().name == 'checks'\n"
-            "    print(action + ': passed')\n",
+            "    print(action + ': passed')\n"
+            "    print('한글 하네스')\n",
         )
         commands = {}
         for name in ("fast", "full", "benchmark", "failure"):
@@ -371,6 +419,7 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertEqual(fast["gear"], "fast")
         self.assertEqual([row["name"] for row in fast["harness"]["checks"]], ["Fast check"])
         self.assertIn("fast: passed", fast["harness"]["checks"][0]["stdout_tail"])
+        self.assertIn("한글 하네스", fast["harness"]["checks"][0]["stdout_tail"])
         self.assertTrue(summary_path.is_file())
 
         result = self.run_cli("gate", "--gear", "full")

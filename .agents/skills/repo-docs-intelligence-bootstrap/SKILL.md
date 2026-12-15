@@ -24,8 +24,8 @@ and milestone closeout. Sync affected surfaces and finalize after the last edit.
 - The target repository owns its naming and layout. Bundled files are starting
   points for an initial scaffold or a missing document.
 
-`<SKILL_DIR>` is the directory containing this `SKILL.md`. Use the unified
-CLI for orientation, impact classification, drift checks, and the completion gate.
+`<SKILL_DIR>` is the directory containing this `SKILL.md`.
+On Windows, use your active environment's `python` in place of `python3`.
 
 ```bash
 python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help-json

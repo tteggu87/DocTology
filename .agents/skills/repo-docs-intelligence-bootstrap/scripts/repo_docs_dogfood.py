@@ -212,6 +212,13 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
     args = parser().parse_args(argv)
     root = Path(args.repo_root).resolve()
     validator = Path(args.validator).resolve()
@@ -231,6 +238,9 @@ def main(argv: list[str] | None = None) -> int:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
     )
     after = fingerprint(root, args.include_build_dirs)
     try:

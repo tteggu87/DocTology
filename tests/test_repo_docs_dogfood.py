@@ -83,8 +83,8 @@ class RepoDocsDogfoodTests(unittest.TestCase):
             "import json\nimport os\nfrom pathlib import Path\nimport sys\n"
             "root = Path(sys.argv[sys.argv.index('--repo-root') + 1])\n"
             f"{mutation}\n"
-            f"print(json.dumps({{'summary': {{'status': '{status}'}}, "
-            f"'errors': {errors!r}, 'warnings': []}}))\n"
+            f"print(json.dumps({{'summary': {{'status': '{status}', 'repo_root': str(root)}}, "
+            f"'errors': {errors!r}, 'warnings': []}}, ensure_ascii=False))\n"
             f"raise SystemExit({returncode})\n",
             encoding="utf-8",
         )
@@ -111,11 +111,13 @@ class RepoDocsDogfoodTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
     def test_inventory_is_read_only_and_validates_all_legacy_surfaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
+            root = Path(tmp) / "한글 저장소 — 테스트"
             root.mkdir()
             self.make_repo(root)
             validator = self.make_validator(root, returncode=0)
@@ -131,6 +133,8 @@ class RepoDocsDogfoodTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "passed")
+        self.assertEqual(payload["repo_root"], str(root.resolve()))
+        self.assertEqual(payload["validator"]["summary"]["repo_root"], str(root.resolve()))
         self.assertTrue(payload["read_only"])
         self.assertEqual(payload["surface_validation"]["status"], "passed")
         self.assertTrue(

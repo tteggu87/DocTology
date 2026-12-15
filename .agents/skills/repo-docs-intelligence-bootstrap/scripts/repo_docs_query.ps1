@@ -50,7 +50,6 @@ if ($Command -eq "search") {
     if ($hopsValue -lt 1 -or $hopsValue -gt 2) {
         throw "repo docs query error: hops must be between 1 and 2"
     }
-    $mode = "literal"
     $sqlPath = Join-Path $PSScriptRoot "repo_docs_traverse.sql"
 }
 
@@ -72,40 +71,101 @@ if ($null -eq $sqliteCommand) {
     throw "repo docs query error: sqlite3.exe is required for the native fast path"
 }
 
-$schemaVersion = & $sqliteCommand.Source -readonly $databasePath "SELECT value FROM index_metadata WHERE key = 'schema_version';" | Out-String
-if ($LASTEXITCODE -ne 0) {
+$utf8 = [Text.UTF8Encoding]::new($false)
+
+function Invoke-ReadOnlySqlite([string]$SqlScript) {
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $sqliteCommand.Source
+    if ($startInfo.PSObject.Properties["ArgumentList"]) {
+        $startInfo.ArgumentList.Add("-readonly")
+        $startInfo.ArgumentList.Add($databasePath)
+    } else {
+        # A Windows file path cannot contain double quotes or end in a separator.
+        $startInfo.Arguments = '-readonly "{0}"' -f $databasePath
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = $utf8
+    $startInfo.StandardErrorEncoding = $utf8
+
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    try {
+        $restoreInputEncoding = $null
+        if ($startInfo.PSObject.Properties["StandardInputEncoding"]) {
+            $startInfo.StandardInputEncoding = $utf8
+        } else {
+            # .NET Framework uses Console.InputEncoding and can emit its BOM during Start().
+            $consoleInputEncoding = [Console]::InputEncoding
+            if ($consoleInputEncoding.GetPreamble().Length -gt 0) {
+                [Console]::InputEncoding = $utf8
+                $restoreInputEncoding = $consoleInputEncoding
+            }
+        }
+        try {
+            [void]$process.Start()
+        } finally {
+            if ($null -ne $restoreInputEncoding) {
+                [Console]::InputEncoding = $restoreInputEncoding
+            }
+        }
+
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $bytes = $utf8.GetBytes($SqlScript)
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.Close()
+        $process.WaitForExit()
+        [Console]::Error.Write($stderr.Result)
+        return [PSCustomObject]@{ Output = $stdout.Result; ExitCode = $process.ExitCode }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+$schema = Invoke-ReadOnlySqlite "SELECT value FROM index_metadata WHERE key = 'schema_version';`n"
+if ($schema.ExitCode -ne 0) {
     throw "repo docs query error: derived index is malformed; run rebuild"
 }
-if ($schemaVersion.Trim() -ne "repo-docs-heading-index-v3") {
+if ($schema.Output.Trim() -ne "repo-docs-heading-index-v3") {
     throw "repo docs query error: derived index schema is incompatible; run rebuild"
 }
 
-$escaped = $Value.Replace("\", "\\").Replace('"', '\"')
+$hex = [BitConverter]::ToString($utf8.GetBytes($Value)).Replace("-", "")
 if ($Command -eq "search") {
     $parameters = @(
-        ".parameter set :query `"$escaped`"",
-        ".parameter set :mode $mode",
-        ".parameter set :limit $limitValue"
+        ".parameter set :query `"CAST(X'$hex' AS TEXT)`"",
+        ".parameter set :mode $mode"
     )
 } else {
     $parameters = @(
-        ".parameter set :start `"$escaped`"",
-        ".parameter set :hops $hopsValue",
-        ".parameter set :limit $limitValue"
+        ".parameter set :start `"CAST(X'$hex' AS TEXT)`"",
+        ".parameter set :hops $hopsValue"
     )
 }
 
-$utf8 = [Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = $utf8
-$OutputEncoding = $utf8
-$sqlPathForSqlite = $sqlPath.Replace("\", "/")
+$sqlPathForSqlite = $sqlPath.Replace("\", "/").Replace('"', '\"')
+$lines = @(".parameter init") + $parameters + @(
+    ".parameter set :limit $limitValue",
+    ".read `"$sqlPathForSqlite`""
+)
 
-$output = & $sqliteCommand.Source -readonly $databasePath ".parameter init" @parameters ".read `"$sqlPathForSqlite`"" | Out-String
-if ($LASTEXITCODE -ne 0) {
+$queryResult = Invoke-ReadOnlySqlite (($lines -join "`n") + "`n")
+if ($queryResult.ExitCode -ne 0) {
     [Console]::Error.WriteLine("repo docs query error: native SQLite query failed")
     exit 2
 }
-$output = $output.TrimEnd()
+$output = $queryResult.Output.TrimEnd()
+if ([Console]::IsOutputRedirected -and [Console]::OutputEncoding.CodePage -ne $utf8.CodePage) {
+    # Preserve Unicode JSON values when a legacy host encodes redirected output.
+    $output = [regex]::Replace($output, '[^\x00-\x7F]', {
+        param($match)
+        '\u{0:x4}' -f [int][char]$match.Value
+    })
+}
 Write-Output $output
 $payload = $output | ConvertFrom-Json
 if ($null -ne $payload.error) {

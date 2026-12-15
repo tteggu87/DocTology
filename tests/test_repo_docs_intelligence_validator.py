@@ -78,6 +78,8 @@ class RepoDocsIntelligenceValidatorTest(unittest.TestCase):
                 "json",
             ],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -96,6 +98,8 @@ class RepoDocsIntelligenceValidatorTest(unittest.TestCase):
                 *args,
             ],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -391,6 +395,8 @@ class RepoDocsIntelligenceValidatorTest(unittest.TestCase):
                     "json",
                 ],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 check=False,
             )
@@ -647,6 +653,8 @@ evidence_refs:
                     "json",
                 ],
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 check=False,
             )
@@ -1667,10 +1675,15 @@ source_of_truth: true
             (root / "one.txt").write_text("same\n", encoding="utf-8")
             (root / "two.txt").write_text("same\n", encoding="utf-8")
             link = root / "link.txt"
-            link.symlink_to("one.txt")
-            first_link = self.validator.state_fingerprint(root, ["link.txt"])
-            link.unlink()
-            link.symlink_to("two.txt")
+            try:
+                link.symlink_to("one.txt")
+                first_link = self.validator.state_fingerprint(root, ["link.txt"])
+                link.unlink()
+                link.symlink_to("two.txt")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("symlink privilege unavailable on Windows")
+                raise
             second_link = self.validator.state_fingerprint(root, ["link.txt"])
             self.assertNotEqual(first_link, second_link)
 
@@ -1787,7 +1800,7 @@ source_of_truth: true
         self.assertIn("finalize.changed_files_incomplete", codes)
 
     def test_git_coverage_supports_repo_profile_below_git_root(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(prefix="Repo Docs 한글 ") as tmp:
             git_root = Path(tmp)
             profile_root = git_root / "profile"
             profile_root.mkdir()

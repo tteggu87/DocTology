@@ -56,8 +56,10 @@ superseded_by: N/A
 - `.agents/skills/repo-docs-intelligence-bootstrap/` owns templates, validation,
   portable docs indexing, optional native SQLite readers, shared SQL, and dogfood tooling.
   [`repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
-  owns Agent CLI output, orientation, impact classification, drift findings and
-  gate orchestration. The [harness template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
+  owns Agent CLI output (including CP949-safe text, Windows `cmd.exe` next actions, and
+  lock-retried atomic writes), orientation, impact classification, drift findings and
+  gate orchestration. [PowerShell SQLite retrieval](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
+  binds UTF-8 hex parameters over stdin, and the [harness template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
   supplies project check examples. The [validator](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
   owns validation and receipt verification. The [YAML fallback](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_yaml.py)
   supports the CLI without site packages.

@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from functools import cache
 from pathlib import Path
@@ -142,7 +143,7 @@ def emit_text(payload):
         print("Diagnostics")
         emit_json(payload["diagnostics"], compact=False)
     for item in payload["next_actions"]:
-        print(f"  {item['safety']} {item['command']} — {item['intent']}")
+        print(f"  {item['safety']} {item['command']} - {item['intent']}")
 
 
 def nonnegative_int(value):
@@ -323,7 +324,7 @@ def run_script(root, basename, argv):
     completed = subprocess.run(
         [*python, str(SCRIPTS / basename), "--repo-root", str(root), *argv],
         cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
     )
     diagnostics = {"delegate_exit_code": completed.returncode}
     if completed.stderr:
@@ -349,17 +350,28 @@ def state_path(root, path):
     return resolved
 
 
+def atomic_replace(src: Path, dst: Path):
+    if os.name == "nt":
+        for delay in (0.02, 0.04, 0.08, 0.16):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                time.sleep(delay)
+    os.replace(src, dst)
+
+
 def atomic_write(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
-                                     prefix=f".{path.name}.", delete=False) as handle:
-        temporary = Path(handle.name)
-        try:
+    handle = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+                                         prefix=f".{path.name}.", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
             handle.write(content)
-            handle.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def normalized_changes(root, paths):
@@ -474,8 +486,9 @@ def impact(root, args):
     if data["recommended_gear"] == "full_gate":
         actions = [action("repo_docs.py gate --finalize", "Sync the listed surfaces, then run the full gate.", "[L]")]
     else:
+        python = "python" if os.name == "nt" else "python3"
         actions = [
-            action("python3 -m unittest <focused-tests>", "Run the tests that cover the local edit.", "[R]"),
+            action(f"{python} -m unittest <focused-tests>", "Run the tests that cover the local edit.", "[R]"),
             action("repo_docs.py drift", "Check current docs and code without writing state.", "[R]"),
             action("repo_docs.py gate --gear fast --skip-harness", "Run the Repo Docs validator alone.", "[L]"),
         ]
@@ -696,10 +709,14 @@ def orient(root, args):
         "retrieval": orient_retrieval(root, args.task, args.search_limit, diagnostics),
         "target_paths_context": target_context(root, args.paths or (), entries),
     }
-    next_actions = [
-        action(f"cat {shlex.quote(str(root / path))}", f"Read {path}.", "[R]")
-        for path in reading_order
-    ]
+    next_actions = []
+    for path in reading_order:
+        absolute_path = str(root / path)
+        if os.name == "nt":
+            command = f"type {subprocess.list2cmdline([absolute_path])}"
+        else:
+            command = f"cat {shlex.quote(absolute_path)}"
+        next_actions.append(action(command, f"Read {path}.", "[R]"))
     next_actions.append(action("repo_docs.py drift", "Check documentation against live code.", "[R]"))
     return "ok", data, diagnostics, next_actions
 
@@ -1038,6 +1055,7 @@ def run_harness_check(root, section, check):
         completed = subprocess.run(
             check["cmd"], shell=True, cwd=cwd, timeout=check["timeout_seconds"],
             capture_output=True, encoding="utf-8", errors="replace",
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         )
     except subprocess.TimeoutExpired as exc:
         result.update(
@@ -1230,6 +1248,12 @@ def dispatch(root, args):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
     argv = sys.argv[1:] if argv is None else argv
     common = common_parser()
     parser, sub = build_parser(common)

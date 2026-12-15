@@ -124,6 +124,7 @@ from the source tree or installed skill. It runs under `python3 -S` and wraps
 the existing scaffold, validator, retrieval, and dogfood commands in the
 `repo-docs-cli/v1` JSON envelope. `<SKILL_DIR>` is the directory containing
 the Repo Docs `SKILL.md`.
+On Windows, use your active environment's `python` in place of `python3`.
 
 ```bash
 python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help-json
@@ -169,7 +170,9 @@ before synthesis and reads Markdown directly when derived structure is off,
 unavailable, or stale. Tree leaves never become a second coverage ledger.
 
 Repo Docs ships a portable Python CLI, POSIX and PowerShell native SQLite
-readers, and shared search and traversal SQL. Both `search` and `search-batch`
+readers, and shared search and traversal SQL. The `repo_docs_query.ps1` reader
+passes parameters to `sqlite3.exe` over UTF-8 stdin, preserving Korean text and
+quotes on Windows PowerShell 5.1. Both `search` and `search-batch`
 in `repo_docs_retrieval.py` support `--mode literal|terms`. The default `terms`
 mode uses token search. The `literal` mode matches the native SQLite readers'
 trigram and token fallback behavior. Use `status` for a quick freshness check,

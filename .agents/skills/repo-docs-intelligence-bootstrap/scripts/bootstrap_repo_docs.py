@@ -71,7 +71,10 @@ def detect_legacy(root: Path) -> dict[str, object]:
         if not base.is_dir() or base.is_symlink():
             return []
         matches = base.rglob(pattern) if recursive else base.glob(pattern)
-        return sorted(path for path in matches if path.is_file() and not path.is_symlink())
+        return sorted(
+            (path for path in matches if path.is_file() and not path.is_symlink()),
+            key=Path.as_posix,
+        )
 
     intelligence_files = files("intelligence", "*", recursive=True)
     markdown = [
@@ -150,7 +153,10 @@ def scaffold_files(
 
     if retrieval == "on":
         for name in RETRIEVAL_FILES:
-            files[f"scripts/{name}"] = (SCRIPTS / name).read_bytes()
+            contents = (SCRIPTS / name).read_bytes()
+            if name.endswith(".sh"):
+                contents = contents.replace(b"\r\n", b"\n")
+            files[f"scripts/{name}"] = contents
     return files
 
 
@@ -205,6 +211,9 @@ def validate(root: Path) -> dict[str, object]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
             check=False,
         )
         report = json.loads(process.stdout)
@@ -250,6 +259,13 @@ def print_result(result: dict[str, object], output_format: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--profile", choices=("full", "minimal"), default="full")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGER = ROOT / "scripts" / "manage_skills.py"
@@ -18,6 +19,7 @@ class DistributionTests(unittest.TestCase):
     def run_manager(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(MANAGER), *args], cwd=ROOT, text=True,
+            encoding="utf-8", errors="replace",
             capture_output=True, check=False,
         )
 
@@ -38,7 +40,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_install_is_complete_and_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            target = Path(temporary) / "skills"
+            target = Path(temporary) / "skills 한글"
             bootstrap = target / "llm-wiki-bootstrap"
             removed = (
                 bootstrap / "scripts" / "refresh_duckdb_analytics.py",
@@ -52,6 +54,7 @@ class DistributionTests(unittest.TestCase):
             second = self.run_manager("install", "--target", str(target))
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            self.assertIn(str(target.resolve()), first.stdout)
             self.assertEqual({path.name for path in target.iterdir()}, SKILLS)
             self.assertEqual(second.stdout.count("CURRENT "), len(SKILLS))
             for stale in removed:
@@ -113,6 +116,25 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("must not be the canonical source tree", result.stdout)
 
+    def test_atomic_replace_retries_windows_locks(self) -> None:
+        spec = importlib.util.spec_from_file_location("manage_skills", MANAGER)
+        assert spec is not None and spec.loader is not None
+        manager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(manager)
+        src = Path("pending")
+        dst = Path("installed")
+        delays = (0.02, 0.04, 0.08, 0.16)
+        with (
+            patch.object(manager.os, "name", "nt"),
+            patch.object(manager.os, "replace") as replace,
+            patch.object(manager.time, "sleep") as sleep,
+        ):
+            replace.side_effect = [PermissionError("sharing violation")] * len(delays) + [None]
+            manager.atomic_replace(src, dst)
+        self.assertEqual(replace.call_count, 5)
+        replace.assert_called_with(src, dst)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], list(delays))
+
     def test_install_replaces_file_or_symlink_destination(self) -> None:
         for kind in ("file", "symlink"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
@@ -122,7 +144,12 @@ class DistributionTests(unittest.TestCase):
                 if kind == "file":
                     destination.write_text("stale", encoding="utf-8")
                 else:
-                    destination.symlink_to(target / "missing-skill")
+                    try:
+                        destination.symlink_to(target / "missing-skill")
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 1314:
+                            self.skipTest("symlink privilege unavailable on Windows")
+                        raise
                 result = self.run_manager("install", "--target", str(target))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue((destination / "SKILL.md").is_file())

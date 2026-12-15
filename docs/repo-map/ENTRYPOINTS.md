@@ -31,7 +31,7 @@ superseded_by: N/A
 - Studio gate binding: `runtime/wiki_loop_adapter.py` resolves the repository loop skill root and delegates to its unchanged `wiki_loop.py` gates.
 - Studio launchers: `runtime/start_dashboard.command` and `runtime/start_dashboard.bat`; root `Wiki-Studio.command` and `Wiki-Studio.bat` are thin compatibility forwarders.
 - Skill entrypoints: each retained `.agents/skills/*/SKILL.md` and its documented sibling scripts.
-- [Repo Docs Agent CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py) runs under `python3 -S`. Use `--help-json` for the command schema, `orient` before edits, `impact` and `drift` for verification scope, and `gate --finalize` and `gate --verify-finalized` for closeout.
+- [Repo Docs Agent CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py) runs under `python3 -S` (and `python -S` on Windows `cmd.exe`/PowerShell with CP949-safe output and lock-retry atomic writes, verified by the `windows-repo-docs` job in [CI](../../.github/workflows/ci.yml)). Use `--help-json` for the command schema, `orient` before edits, `impact` and `drift` for verification scope, and `gate --finalize` and `gate --verify-finalized` for closeout.
 - Standalone LLM Wiki loop gates: `llm-wiki-loop/scripts/wiki_loop.py --repo-root <vault> preflight|workflow|batch|check` runs reusable gates without copying executables into the vault.
 - Verification: `python3 -m unittest discover -s tests` and the bundled Repo Docs validator.
 

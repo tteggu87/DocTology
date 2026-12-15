@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import runpy
+import shutil
 import stat
 import subprocess
 import sys
@@ -68,7 +69,7 @@ MINIMAL_FILES = ROLE_INDEXES | WIKI_MARKERS | {
 
 class BootstrapTests(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="repo-docs-bootstrap-")
+        temporary = tempfile.TemporaryDirectory(prefix="Repo Docs 한글 ")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
@@ -76,6 +77,8 @@ class BootstrapTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-S", str(script), "--repo-root", str(self.root), *args],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -117,7 +120,10 @@ class BootstrapTests(unittest.TestCase):
             for today in utc_dates
         ))
         for file in RETRIEVAL_FILES:
-            self.assertEqual((self.root / file).read_bytes(), (SKILL / file).read_bytes())
+            expected_contents = (SKILL / file).read_bytes()
+            if file.endswith(".sh"):
+                expected_contents = expected_contents.replace(b"\r\n", b"\n")
+            self.assertEqual((self.root / file).read_bytes(), expected_contents)
         self.assertFalse((self.root / "state").exists())
 
         validation = self.checked_output(self.run_cli(VALIDATOR, "--format", "json"))
@@ -128,6 +134,18 @@ class BootstrapTests(unittest.TestCase):
         doctor = self.checked_output(self.run_cli(retrieval, "doctor"))
         self.assertEqual(doctor["state"], "ready")
         self.assertEqual(doctor["freshness"], "content")
+
+    def test_bootstrap_normalizes_crlf_shell_wrapper_to_lf(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="repo-docs-skill-") as temporary:
+            skill = Path(temporary) / "한글 스킬"
+            shutil.copytree(SKILL, skill)
+            wrapper = Path("scripts/repo_docs_query.sh")
+            expected = (skill / wrapper).read_bytes().replace(b"\r\n", b"\n")
+            (skill / wrapper).write_bytes(expected.replace(b"\n", b"\r\n"))
+            report = self.checked_output(self.run_cli(skill / BOOTSTRAP.relative_to(SKILL)))
+        self.assertIn(wrapper.as_posix(), report["created"])
+        self.assertEqual(report["repo_root"], str(self.root.resolve()))
+        self.assertEqual((self.root / wrapper).read_bytes(), expected)
 
     def test_minimal_profile_defaults_to_no_intelligence(self) -> None:
         report = self.checked_output(self.run_cli(BOOTSTRAP, "--profile", "minimal"))
@@ -263,6 +281,8 @@ class BootstrapTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-S", str(BOOTSTRAP), "--repo-root", str(root), "--dry-run"],
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
                     check=False,
                 )

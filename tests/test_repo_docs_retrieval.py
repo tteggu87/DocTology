@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -62,6 +64,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(
             result.returncode, expected_returncode, result.stdout + result.stderr
@@ -82,7 +86,7 @@ class RepoDocsRetrievalTests(unittest.TestCase):
 
         rebuilt = self.payload("rebuild")
         database = self.root / "state" / "repo_docs_index.sqlite"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             paths = {row[0] for row in connection.execute("SELECT path FROM documents")}
             headings = {
                 row[0]
@@ -180,6 +184,46 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             connection = retrieval.open_read_only(database)
             connection.close()
 
+    def test_open_read_only_escapes_special_characters_in_index_path(self) -> None:
+        directory = self.root / "한글 경로 # %23"
+        if os.name == "posix":
+            directory /= "question?"
+        database = directory / "repo docs.sqlite"
+        retrieval.rebuild(self.root, database, retrieval.DEFAULT_CHUNK_BYTES)
+
+        with closing(retrieval.open_read_only(database)) as connection:
+            self.assertEqual(
+                connection.execute("SELECT count(*) FROM documents").fetchone()[0], 4
+            )
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly database"):
+                connection.execute("DELETE FROM documents")
+
+    def test_windows_atomic_replace_retries_temporary_access_denial(self) -> None:
+        temporary = self.root / "index.tmp"
+        database = self.root / "index.sqlite"
+        temporary.write_bytes(b"new index")
+        real_replace = os.replace
+        failures = 4
+
+        def replace_after_unlock(src: Path, dst: Path) -> None:
+            nonlocal failures
+            if failures:
+                failures -= 1
+                raise PermissionError("file temporarily in use")
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(retrieval.os, "name", "nt"),
+            mock.patch.object(retrieval.os, "replace", side_effect=replace_after_unlock),
+            mock.patch.object(retrieval.time, "sleep") as sleep,
+        ):
+            retrieval.atomic_replace(temporary, database)
+
+        self.assertEqual(
+            sleep.call_args_list, [mock.call(delay) for delay in (0.02, 0.04, 0.08, 0.16)]
+        )
+        self.assertEqual(database.read_bytes(), b"new index")
+
     def test_rebuild_deduplicates_links_and_keeps_peer_headings(self) -> None:
         (self.root / "docs" / "README.md").write_text(
             "## First\n\n[Architecture](ARCHITECTURE.md)\n"
@@ -188,7 +232,7 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         )
         rebuilt = self.payload("rebuild")
         database = self.root / "state" / "repo_docs_index.sqlite"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             headings = [
                 row[0]
                 for row in connection.execute(
@@ -235,7 +279,7 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.run_cli("rebuild")
 
         database = self.root / "state" / "repo_docs_index.sqlite"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.execute(
                 "UPDATE chunk_fts SET content = content || ' tampered' WHERE rowid = 1"
             )
@@ -245,7 +289,7 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertIn("fts_payload", doctor["stale_reasons"])
 
         self.run_cli("rebuild")
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.execute(
                 "UPDATE chunks SET content = content || ' coherent tamper' WHERE rowid = 1"
             )
@@ -361,7 +405,9 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertEqual(rebuilt["documents"], 4)
         self.assertEqual(retrieval.health(self.root, database)["state"], "ready")
 
-    @unittest.skipUnless(shutil.which("sqlite3"), "sqlite3 CLI is required")
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sqlite3"), "POSIX sqlite3 CLI is required"
+    )
     def test_native_terms_are_literal_and_not_raw_fts_syntax(self) -> None:
         self.run_cli("rebuild")
         native = subprocess.run(
@@ -376,6 +422,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         python = self.payload("search", "Needle OR definitelymissing")
 
@@ -406,6 +454,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
                     check=False,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
                 native_results = json.loads(native.stdout)["results"]
@@ -448,7 +498,9 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertEqual(partial["results"], [])
         self.assertEqual([row["path"] for row in terms["results"]], ["docs/README.md"])
 
-    @unittest.skipUnless(shutil.which("sqlite3"), "sqlite3 CLI is required")
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sqlite3"), "POSIX sqlite3 CLI is required"
+    )
     def test_native_traverse_error_matches_python_failure_exit(self) -> None:
         self.run_cli("rebuild")
         native = subprocess.run(
@@ -456,16 +508,20 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         self.assertEqual(native.returncode, 2)
         self.assertIn("error", json.loads(native.stdout))
 
-    @unittest.skipUnless(shutil.which("sqlite3"), "sqlite3 CLI is required")
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sqlite3"), "POSIX sqlite3 CLI is required"
+    )
     def test_native_reader_normalizes_stale_and_malformed_schema_failures(self) -> None:
         database = self.root / "state" / "repo_docs_index.sqlite"
         database.parent.mkdir()
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.execute(
                 "CREATE TABLE index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
@@ -478,6 +534,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         database.write_bytes(b"not sqlite")
         malformed = subprocess.run(
@@ -485,6 +543,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         self.assertEqual(stale.returncode, 2)
@@ -492,11 +552,13 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertEqual(malformed.returncode, 2)
         self.assertIn("malformed", malformed.stderr)
 
-    @unittest.skipUnless(shutil.which("sqlite3"), "sqlite3 CLI is required")
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sqlite3"), "POSIX sqlite3 CLI is required"
+    )
     def test_no_trigram_keeps_compact_token_search_available(self) -> None:
         rebuilt = self.payload("rebuild", "--no-trigram")
         database = self.root / "state" / "repo_docs_index.sqlite"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             trigram_rows = connection.execute(
                 "SELECT count(*) FROM chunk_trigram"
             ).fetchone()[0]
@@ -505,6 +567,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         self.assertEqual(rebuilt["trigram_index"], "disabled")
@@ -539,6 +603,100 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertIn("trap {", powershell)
         self.assertNotIn("[Validate", powershell)
         self.assertIn("TryParse", powershell)
+
+    def test_powershell_binds_utf8_hex_values_over_sqlite_stdin(self) -> None:
+        powershell = POWERSHELL_QUERY.read_text(encoding="utf-8")
+
+        self.assertIn("[Text.UTF8Encoding]::new($false)", powershell)
+        self.assertIn("[BitConverter]::ToString($utf8.GetBytes($Value))", powershell)
+        for parameter in (":query", ":start"):
+            self.assertIn(
+                f".parameter set {parameter} `\"CAST(X'$hex' AS TEXT)`\"", powershell
+            )
+        self.assertIn("[System.Diagnostics.Process]::new()", powershell)
+        self.assertIn("$startInfo.RedirectStandardInput = $true", powershell)
+        self.assertIn("$process.StandardInput.BaseStream.Write(", powershell)
+        self.assertIn('.read `"$sqlPathForSqlite`"', powershell)
+
+    @unittest.skipUnless(
+        os.name == "nt", "Windows PowerShell and sqlite3.exe are required"
+    )
+    def test_windows_powershell_reads_unicode_paths_and_quoted_queries(self) -> None:
+        powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        sqlite = shutil.which("sqlite3.exe")
+        if not (powershell and sqlite):
+            self.skipTest("Windows PowerShell and sqlite3.exe are required")
+
+        native_dir = self.root / "네이티브 도구 # %"
+        native_dir.mkdir()
+        for source in (POWERSHELL_QUERY, SEARCH_SQL, TRAVERSE_SQL):
+            shutil.copy2(source, native_dir / source.name)
+        wrapper = native_dir / POWERSHELL_QUERY.name
+        database = self.root / "검색 인덱스" / "문서 검색.sqlite"
+        query = "\"한글 검색\" 사용자'의"
+        (self.root / "docs" / "quoted.md").write_text(
+            f"# {query}\n\n{query}\n\n[Portal](README.md)\n", encoding="utf-8"
+        )
+        retrieval.rebuild(self.root, database, retrieval.DEFAULT_CHUNK_BYTES)
+
+        def literal(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        def invoke(command: str, value: str) -> subprocess.CompletedProcess[str]:
+            # Pass literals to the PowerShell script binder without relying on
+            # the separate PowerShell executable's native argument parser.
+            script = (
+                f"& {literal(str(wrapper))} {literal(command)} {literal(value)} "
+                f"-RepoRoot {literal(str(self.root))} "
+                f"-Database {literal(str(database))} -Sqlite {literal(sqlite)}\n"
+                "exit $LASTEXITCODE"
+            )
+            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+            return subprocess.run(
+                [
+                    powershell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    encoded,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+
+        searched = invoke("search", query)
+        self.assertEqual(searched.returncode, 0, searched.stdout + searched.stderr)
+        payload = json.loads(searched.stdout)
+        self.assertEqual(payload["query"], query)
+        self.assertEqual([row["path"] for row in payload["results"]], ["docs/quoted.md"])
+
+        traversed = invoke("traverse", query)
+        self.assertEqual(traversed.returncode, 0, traversed.stdout + traversed.stderr)
+        payload = json.loads(traversed.stdout)
+        self.assertEqual(payload["start"], "docs/quoted.md")
+        self.assertIn("docs/README.md", {row["path"] for row in payload["results"]})
+
+        missing = invoke("traverse", "missing")
+        self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+        self.assertEqual(
+            json.loads(missing.stdout)["error"], "start document is missing or ambiguous"
+        )
+
+        (native_dir / SEARCH_SQL.name).write_text("not valid SQL;\n", encoding="utf-8")
+        failed = invoke("search", query)
+        self.assertEqual(failed.returncode, 2, failed.stdout + failed.stderr)
+        self.assertIn("repo docs query error: native SQLite query failed", failed.stderr)
+
+        database.write_bytes(b"not sqlite")
+        malformed = invoke("search", query)
+        self.assertEqual(malformed.returncode, 2, malformed.stdout + malformed.stderr)
+        self.assertIn("repo docs query error: derived index is malformed", malformed.stderr)
 
     def test_off_state_is_valid_and_queries_do_not_create_state(self) -> None:
         database = self.root / "state" / "repo_docs_index.sqlite"
@@ -586,6 +744,8 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

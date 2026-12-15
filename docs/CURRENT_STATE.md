@@ -84,6 +84,11 @@ provides a standard-library entrypoint with the `repo-docs-cli/v1` JSON envelope
 Use `orient` for context, `impact` for the recommended workflow, `drift` for
 live findings, and `gate --finalize` followed by `gate --verify-finalized` for
 full-gate closeout. `--help-json` describes commands without opening a repository.
+On Windows, text output uses CP949-safe separators, next-action commands match `cmd.exe`,
+atomic writes retry transient file-lock permission errors across `repo_docs.py`,
+`repo_docs_retrieval.py`, and `manage_skills.py`, `bootstrap_repo_docs.py` normalizes
+shell wrappers to LF, and `repo_docs_query.ps1` binds UTF-8 hex values over SQLite stdin
+(covered by the `windows-repo-docs` CP949/UTF-8 matrix job in [CI](../.github/workflows/ci.yml)).
 Projects can copy the [optional harness](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
 to `intelligence/policies/harness.yaml` to run their tests, lint, and benchmark
 thresholds before validation. Local harness results go to

@@ -7,6 +7,8 @@ updated: 2026-12-15
 
 # Maintenance log
 
+- 2026-12-15 — Hardened `repo-docs-intelligence-bootstrap` and [manage_skills.py](../../scripts/manage_skills.py) for Windows (CP949-safe output, `cmd.exe` next actions, atomic-replace lock retries, LF normalization for shell wrappers, PowerShell UTF-8 hex SQLite stdin binding) and added the `windows-repo-docs` (`PYTHONUTF8=0/1`, `cp949`/`utf-8`, `core.autocrlf=true`) matrix job to [CI](../../.github/workflows/ci.yml).
+
 - 2026-12-15 — Repo Docs Option C에서 [통합 Agent CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)를 추가했다. `orient`로 작업 맥락을 모으고 `impact`로 검증 범위를 정한 뒤 `drift`와 `gate`로 문서와 변경분을 확인한다. [선택형 하네스](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)는 프로젝트 검사 결과를 로컬 상태에 저장하며 완료 영수증은 기존 validator가 관리한다. [현재 상태](../../docs/CURRENT_STATE.md), [변경 목록과 검증 범위](../../docs/IMPACT_SUMMARY.md).
 
 - 2026-12-15 — Added corporate rate-limit protection (tuned for 50 RPM / 500k TPM) in [llm.py](../../studio/core/llm.py): remote endpoints default to 45 RPM / 450k TPM smooth sliding-window pacing (overridable via `STUDIO_LLM_MAX_RPM` / `STUDIO_LLM_MAX_TPM`; loopback stays unthrottled), HTTP 429/502/503/504 auto-retry honors `Retry-After` / `x-ratelimit-reset-*` with shared cross-worker cooldown, adaptive interval tightening, and immediate `cancel_check` abort; wired cancellation checks through [ingest_graph.py](../../studio/graphs/ingest_graph.py) and set default ingest parallelism to 3 (`1/2/3/4/6`) in [index.html](../../studio/web/index.html).

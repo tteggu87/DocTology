@@ -36,6 +36,58 @@ jobs:
       - run: python -m unittest discover -s tests -p test_studio_v2_real_onnx.py
       - run: python -m unittest discover -s tests -p test_studio_v2_vector_search.py
 
+  windows-repo-docs:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        pythonutf8: ["0", "1"]
+    env:
+      PYTHONUTF8: ${{ matrix.pythonutf8 }}
+      # Exercise Korean legacy stream encoding on the hosted runner.
+      PYTHONIOENCODING: ${{ matrix.pythonutf8 == '0' && 'cp949' || 'utf-8' }}
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "true"
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Set up SQLite CLI
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "sqlite-tools.zip"
+          $sqliteDir = Join-Path $env:RUNNER_TEMP "sqlite-tools"
+          Invoke-WebRequest -UseBasicParsing -Uri https://www.sqlite.org/2025/sqlite-tools-win-x64-3500400.zip -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $sqliteDir
+          $sqliteDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: sqlite3.exe -version
+      - run: python scripts/manage_skills.py check
+      - name: Check CLI in cmd.exe without site packages
+        shell: cmd
+        run: python -S .agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py --help-json
+      - name: Check Korean orientation and drift without site packages
+        env:
+          REPO_DOCS_TASK: 한글 테스트
+        run: |
+          $cli = ".agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py"
+          python -S $cli --repo-root . orient --task "$env:REPO_DOCS_TASK"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -S $cli --repo-root . drift
+      - name: Run Repo Docs and distribution tests
+        run: python -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_bootstrap.py tests/test_repo_docs_dogfood.py tests/test_repo_docs_intelligence_validator.py tests/test_repo_docs_retrieval.py tests/test_distribution.py -v
+      - name: Smoke-test installed skill
+        run: |
+          $target = "$env:TEMP\doctology-skills-smoke"
+          python scripts/manage_skills.py install --target "$target"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -S "$target\repo-docs-intelligence-bootstrap\scripts\repo_docs.py" --help-json
+
   windows-fingerprints:
     runs-on: windows-2022
     timeout-minutes: 10

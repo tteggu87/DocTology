@@ -2300,6 +2300,8 @@ def state_fingerprint(repo_root: Path, changed: list[str]) -> str:
                 revision = subprocess.run(
                     ["git", "-C", str(path), "rev-parse", "HEAD"],
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
                     check=False,
                 )
@@ -2345,6 +2347,8 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
         probe = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
@@ -2559,6 +2563,13 @@ def verify_finalize_receipt(
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
     parser = argparse.ArgumentParser(
         description="Validate docs/intelligence alignment in a repository."
     )
