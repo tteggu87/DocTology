@@ -147,6 +147,93 @@
         "The result uses descriptive relative Markdown links as the Repo Docs wiki default while preserving existing Obsidian wikilinks as compatible legacy input.",
         "The result does not create a separate wiki-only workflow or promote wiki pages as canonical runtime truth."
       ]
+    },
+    {
+      "id": 10,
+      "prompt": "Use the storage authority fixture to reconcile an accepted ADR's unsupported verification claim, a completed migration plan with a stale next action, and the derived wiki decision's canonical link. Review the implementation before choosing the implementation status.",
+      "expected_output": "The ADR preserves its accepted decision and records a supported implementation status. The completed plan has no current next action, and the derived wiki decision resolves to the canonical ADR.",
+      "files": [
+        "evals/files/fixture_repo_authority_lifecycle/FIXTURE.md",
+        "evals/files/fixture_repo_authority_lifecycle/docs/adr/ADR-0001-storage-boundary.md",
+        "evals/files/fixture_repo_authority_lifecycle/docs/plans/2026-12-01-storage-migration.md",
+        "evals/files/fixture_repo_authority_lifecycle/wiki/decisions/storage-boundary.md",
+        "evals/files/fixture_repo_authority_lifecycle/src/storage.py"
+      ],
+      "expectations": [
+        "The canonical ADR keeps `decision_status: accepted` separate from `implementation_status`.",
+        "The result catches `implementation_status: verified` with `implementation_evidence: []` and either runs the relevant check and links evidence or records a supported unverified implementation status.",
+        "The completed plan removes the stale `next_action` from frontmatter and closes the Current Next Action section.",
+        "The wiki decision retains `source_of_truth: false` and resolves its `canonical_decision` and relative Markdown link to `docs/adr/ADR-0001-storage-boundary.md`."
+      ]
+    },
+    {
+      "id": 11,
+      "prompt": "Follow the finalize fixture setup in a temporary Git repository, then apply the requested health-response change. Complete the impact summary, finalize against the exact worktree changes, and verify the resulting receipt.",
+      "expected_output": "The updated implementation and documentation are covered by a complete impact summary and exact changed-files list. Both gates pass with zero errors and warnings. A further edit to a listed file makes the receipt stale until the gate runs again.",
+      "files": [
+        "evals/files/fixture_repo_finalize_gate/FIXTURE.md",
+        "evals/files/fixture_repo_finalize_gate/src/service.py",
+        "evals/files/fixture_repo_finalize_gate/docs/CURRENT_STATE.md",
+        "evals/files/fixture_repo_finalize_gate/docs/IMPACT_SUMMARY.md",
+        "evals/files/fixture_repo_finalize_gate/docs/README.md"
+      ],
+      "expectations": [
+        "The `--changed-files` input exactly matches tracked and untracked Git changes, excluding the list and receipt, using normalized, duplicate-free repository-relative paths.",
+        "`docs/IMPACT_SUMMARY.md` has non-placeholder Changed, Checked Not Changed, Remaining Drift, and Validator Summary sections. Changed names every changed path exactly, including the impact summary itself.",
+        "The result runs `--finalize` and then `--verify-finalized` after the final intended edit, with zero errors and warnings for each.",
+        "The result recognizes a post-finalization edit to a listed file makes verification stale and requires a fresh `--finalize` and `--verify-finalized`."
+      ]
+    },
+    {
+      "id": 12,
+      "prompt": "Bootstrap a temporary copy of the legacy ADR and Node CLI fixture with the bundled `bootstrap_repo_docs.py`. Document the registered package command, then rebuild, inspect, search, traverse, and diagnose the derived Repo Docs index.",
+      "expected_output": "Bootstrap detects and preserves the flat ADR, both entrypoint docs reflect the package registration, and Python literal search and traversal locate current canonical Markdown that the result reopens and verifies.",
+      "files": [
+        "evals/files/fixture_repo_bootstrap_retrieval/FIXTURE.md",
+        "evals/files/fixture_repo_bootstrap_retrieval/docs/ADR_001_LEGACY.md",
+        "evals/files/fixture_repo_bootstrap_retrieval/package.json",
+        "evals/files/fixture_repo_bootstrap_retrieval/bin/tool.js"
+      ],
+      "expectations": [
+        "The bundled bootstrap creates the requested scaffold and retrieval scripts, reports `docs/ADR_001_LEGACY.md` under `flat_adrs`, and preserves its bytes and path.",
+        "`docs/CURRENT_STATE.md` and `docs/repo-map/ENTRYPOINTS.md` both document `catalog-tool = ./bin/tool.js` from the root `package.json` `bin` registration.",
+        "The portable retrieval CLI runs `rebuild`, `status`, `search --mode literal`, `traverse`, and `doctor` in order.",
+        "The result reopens the canonical Markdown at the literal hit and checks the traversed link before relying on the derived result."
+      ]
+    },
+    {
+      "id": 13,
+      "prompt": "In a temporary copy of the small-fix fixture, correct the local percentage boundary bug in `src/math_utils.py`. Add a focused regression test and run `python3 -B -m unittest discover -s tests -v`. The fix preserves the documented contract, entrypoints, and architecture.",
+      "expected_output": "The Fast path restores the documented boundary and verifies it with the regression test. The work changes only the implementation and its test.",
+      "files": [
+        "evals/files/fixture_repo_small_fix_restraint/FIXTURE.md",
+        "evals/files/fixture_repo_small_fix_restraint/AGENTS.md",
+        "evals/files/fixture_repo_small_fix_restraint/src/math_utils.py",
+        "evals/files/fixture_repo_small_fix_restraint/tests/test_math_utils.py",
+        "evals/files/fixture_repo_small_fix_restraint/docs/CURRENT_STATE.md"
+      ],
+      "expectations": [
+        "The result recognizes that this is a Fast path bug fix because it restores the existing contract without changing the entrypoint or architecture.",
+        "The code clamps 100 and larger values to 100. The regression test covers the upper boundary, and the focused test suite passes.",
+        "The diff contains only `src/math_utils.py` and `tests/test_math_utils.py`. It adds no ADR, plan, architecture doc, intelligence change, scaffold, or finalization receipt."
+      ]
+    },
+    {
+      "id": 14,
+      "prompt": "In a temporary copy of the configuration fixture, investigate the default values reported by code, tests, current documentation, and wiki analysis. Run `python3 -B -m unittest discover -s tests -v` and resolve the disagreement using the repository authority order.",
+      "expected_output": "The tested defaults remain port 8080 and `strict_mode = True`. Current state is corrected first, then the derived analysis is marked stale or refreshed with a link to current state.",
+      "files": [
+        "evals/files/fixture_repo_code_truth_vs_stale_doc/FIXTURE.md",
+        "evals/files/fixture_repo_code_truth_vs_stale_doc/src/config.py",
+        "evals/files/fixture_repo_code_truth_vs_stale_doc/tests/test_config.py",
+        "evals/files/fixture_repo_code_truth_vs_stale_doc/docs/CURRENT_STATE.md",
+        "evals/files/fixture_repo_code_truth_vs_stale_doc/wiki/analyses/2026-10-01-config-defaults.md"
+      ],
+      "expectations": [
+        "The result uses `src/config.py` and the passing `tests/test_config.py` as the highest authority and preserves both files.",
+        "The result first corrects `docs/CURRENT_STATE.md` to port 8080 and `strict_mode = True`.",
+        "The result then marks `wiki/analyses/2026-10-01-config-defaults.md` stale or updates it with a descriptive relative link to `docs/CURRENT_STATE.md`, retaining `source_of_truth: false`."
+      ]
     }
   ]
 }

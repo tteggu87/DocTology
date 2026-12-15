@@ -79,14 +79,34 @@ The repository has no active ontology operator, root ontology pipeline, workbenc
 
 Verification uses `python3 -m unittest discover -s tests` and the validator bundled in `repo-docs-intelligence-bootstrap`.
 
-Repo Docs retrieval now separates cheap stat freshness, exact doctor verification,
-and unchecked candidate discovery. Its Python fallback returns one best heading
-chunk per document, supports one-connection `search-batch`, and checks Markdown
-again immediately before atomic index publication. Optional POSIX and PowerShell
-wrappers call native SQLite over shared search/traversal SQL without adding a
-daemon. Rebuild includes a contentless trigram literal index by default;
-`--no-trigram` retains compact token FTS for multi-gigabyte repositories.
-SQLite builds without the trigram tokenizer fall back to that compact profile.
+The Repo Docs [bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
+creates missing scaffold files, detects legacy records, and runs read-only
+post-validation. The compact [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
+keeps reading routes, authority rules, and project checks in one place. Fast path
+uses focused tests, lint, and read-only checks for local edits. Full gate syncs
+affected docs, contracts, and wiki memory and verifies the final receipt against
+the exact Git change list. The [14 evaluations](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
+include a local percentage boundary fix and a case where live code and tests supersede stale
+configuration defaults in the docs and wiki.
+
+The [validator](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
+checks Python registrations in `pyproject.toml`, root `package.json` `bin`
+and `Cargo.toml` `[[bin]]` targets. Registration coverage checks only existing
+current-state and entrypoint-map files. The validator uses Python AST checks
+for the symbols referenced by `intelligence/` `implementation` links. The
+[dogfood report](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_dogfood.py)
+counts `standard_adrs` when `docs/adr/` is a directory and excludes common build and dependency
+directories from its read-only fingerprint by default. Use `--include-build-dirs`
+to include them.
+
+[Repo Docs retrieval](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py)
+separates stat-based `status`, exact `doctor`, and unchecked discovery. Python
+`search` and one-connection `search-batch` return one best heading chunk per
+document for each query. `search --mode literal` and `search-batch --mode literal`
+match the trigram and token fallback behavior of the optional native SQLite
+wrappers for POSIX and PowerShell. Rebuild checks Markdown before atomically
+publishing the index. It uses contentless trigram indexing by default and
+keeps compact token FTS with `--no-trigram` or on builds without the tokenizer.
 
 Generated LLM Wiki retrieval now uses the same operational split without copying
 Repo Docs-specific trigram or native-wrapper policy: lexical search and bounded

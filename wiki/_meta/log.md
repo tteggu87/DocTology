@@ -264,3 +264,7 @@ updated: 2026-12-15
 - 2026-09-07: 각 답변에 복사를 추가했다. 마크다운 표·링크를 유지하고 번호 출처의 경로를 보완하며 도구·상태 UI는 제외한다. 클립보드 접근이 거부되면 원문 선택 창을 제공한다. [사용 안내](../../dashboard/README.md).
 
 - 2026-09-07: 사용자 요청으로 Pi 사용 가능한 작업용 위키의 새 대화 기본값을 Pi 기본 대화로 바꿨다. 기존 대화와 명시적 위키 읽기 선택은 유지하며 프로젝트 문서는 읽기 모드를 사용한다. Windows 동등성 검증 여부와 기본값 선택은 별개로 기록한다.
+
+- 2026-12-15: Repo Docs Batch A에서 기존 파일을 보존하는 스캐폴드, AST 기반 구현 심볼 검사, Node·Rust 등록 엔트리포인트 검사, Python 리터럴 검색과 네이티브 검색의 동작 일치, 표준 ADR 집계와 빌드 디렉터리 제외를 추가했다. Batch B에서 스킬 경로 표기를 `<SKILL_DIR>`로 통일하고 문서 권위·완료 게이트·부트스트랩 및 검색 평가 3종과 설치 검사를 추가했다. 변경 목록과 완료 검증 범위는 [영향 요약](../../docs/IMPACT_SUMMARY.md)에 기록했다. [현재 상태](../../docs/CURRENT_STATE.md), [스킬 통합](../../docs/SKILLS_INTEGRATION.md), [모듈 맵](../../docs/repo-map/MODULES.md).
+
+- 2026-12-15 — Repo Docs Batch C에서 [AGENTS 템플릿](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)을 줄이고 프로젝트 테스트·린트·벤치마크를 문서 검증과 함께 배치했다. 백분율 상한 버그를 Fast path로 검증하는 Eval 13과 코드·테스트를 기준으로 오래된 설정값을 정정하는 Eval 14를 추가했다. 표준 ADR은 `docs/adr/` 디렉터리가 있을 때 집계한다. [평가 목록](../../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json), [현재 상태](../../docs/CURRENT_STATE.md), [영향 요약](../../docs/IMPACT_SUMMARY.md).

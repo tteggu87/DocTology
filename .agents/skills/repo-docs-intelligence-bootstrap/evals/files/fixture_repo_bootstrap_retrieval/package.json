@@ -1,0 +1,7 @@
+{
+  "name": "catalog-fixture",
+  "version": "1.0.0",
+  "bin": {
+    "catalog-tool": "./bin/tool.js"
+  }
+}

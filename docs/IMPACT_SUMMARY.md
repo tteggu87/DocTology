@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
@@ -9,43 +9,66 @@ superseded_by: N/A
 
 ## Changed
 
-[Ingest](../studio/graphs/ingest_graph.py) sends pending units to parallel draft workers immediately after planning. Workers request lexical wiki candidates using the heading path and source filename. Removing the preflight also removed its lock module, automatic wiki-only refresh, query batches and per-run candidate cache.
+Batch A added the non-destructive [Repo Docs bootstrap](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py) with profile, retrieval and intelligence options. The [validator](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py) now checks root Python, Node and Cargo registrations, uses Python AST symbol exposure for intelligence implementation links and detects drift across more source extensions. [Python retrieval](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py) supports literal searches with native SQL semantics. The [dogfood runner](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_dogfood.py) counts standard ADRs and prunes common build and dependency directories from its default fingerprint.
 
+Batch B aligned the [skill contract](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md) and references, appended authority, finalization and retrieval fixtures to the [eval catalog](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json), and extended [installation coverage](../tests/test_distribution.py). The [current state](CURRENT_STATE.md), [integration guide](SKILLS_INTEGRATION.md), [module map](repo-map/MODULES.md) and [maintenance log](../wiki/_meta/log.md) record the resulting workflow.
+
+Batch C condensed the [root AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md) from 94 to 65 lines, with project checks and separate Fast path and Full gate criteria. The [workflow guide](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md) carries the detailed decisions. Evals 13 and 14 cover a local percentage boundary fix and correction of stale configuration defaults using live code and tests. The dogfood inventory now guards standard ADR collection consistently with other optional surfaces.
+
+- `.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_authority_lifecycle/FIXTURE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_authority_lifecycle/docs/adr/ADR-0001-storage-boundary.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_authority_lifecycle/docs/plans/2026-12-01-storage-migration.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_authority_lifecycle/src/storage.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_authority_lifecycle/wiki/decisions/storage-boundary.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_bootstrap_retrieval/FIXTURE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_bootstrap_retrieval/bin/tool.js`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_bootstrap_retrieval/docs/ADR_001_LEGACY.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_bootstrap_retrieval/package.json`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_code_truth_vs_stale_doc/FIXTURE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_code_truth_vs_stale_doc/docs/CURRENT_STATE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_code_truth_vs_stale_doc/src/config.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_code_truth_vs_stale_doc/tests/test_config.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_code_truth_vs_stale_doc/wiki/analyses/2026-10-01-config-defaults.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_finalize_gate/FIXTURE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_finalize_gate/docs/CURRENT_STATE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_finalize_gate/docs/IMPACT_SUMMARY.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_finalize_gate/docs/README.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_finalize_gate/src/service.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_small_fix_restraint/AGENTS.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_small_fix_restraint/FIXTURE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_small_fix_restraint/docs/CURRENT_STATE.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_small_fix_restraint/src/math_utils.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/evals/files/fixture_repo_small_fix_restraint/tests/test_math_utils.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/references/retrieval-and-templates.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_dogfood.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py`
 - `docs/CURRENT_STATE.md`
 - `docs/IMPACT_SUMMARY.md`
+- `docs/SKILLS_INTEGRATION.md`
 - `docs/repo-map/MODULES.md`
-- `docs/reviews/2026-12-14-ingest-onnx-retrieval.md`
-- `studio/README.md`
-- `studio/core/extra_index.py`
-- `studio/core/passage_index.py`
-- `studio/core/retrieval.py`
-- `studio/core/retrieval_lock.py`
-- `studio/core/retrieval_refresh.py`
-- `studio/core/vector_search.py`
-- `studio/graphs/ingest_graph.py`
-- `tests/test_studio_v2_ingest_onnx_retrieval.py`
+- `tests/test_distribution.py`
+- `tests/test_repo_docs_bootstrap.py`
+- `tests/test_repo_docs_dogfood.py`
+- `tests/test_repo_docs_intelligence_validator.py`
+- `tests/test_repo_docs_retrieval.py`
 - `wiki/_meta/log.md`
 
 ## Checked Not Changed
 
-[Chat](../studio/graphs/chat_graph.py) keeps hybrid search. [Manual reindexing](../studio/core/onnx_config.py) still reports progress and estimated time through the [server](../studio/api/server.py) and [settings dialog](../studio/web/app.js). The shared refresh updates primary, passage and supplemental vectors after apply. The three skills, intelligence contracts, UI layout, Outlook import and streaming endpoints are unchanged.
-
-## Legacy split
-
-The [Phase 1–2.5 review](reviews/2026-12-14-ingest-onnx-retrieval.md) records the previous design through `40476b5`. The default search in `c34c011` could still query ONNX, so drafts explicitly select lexical search. Source hash checks, path checks and the bootstrap SQLite write lock remain in effect.
-
-## Wiki memory
-
-The [portal](README.md), [current state](CURRENT_STATE.md), [module map](repo-map/MODULES.md), [memory index](../wiki/_meta/index.md) and [maintenance log](../wiki/_meta/log.md) distinguish the current graph from the historical review.
+Reviewed the [portal](README.md), [architecture](ARCHITECTURE.md), [layer boundaries](LAYERS.md), [entrypoint map](repo-map/ENTRYPOINTS.md), [data flow](repo-map/DATA_FLOW.md) and [wiki reading index](../wiki/_meta/index.md). Their distribution and ownership descriptions still apply. The [distribution manager](../scripts/manage_skills.py) already installs the three complete skill trees. The [shared native search SQL](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_search.sql) defines the literal semantics used by the Python search path.
 
 ## Remaining Drift
 
-The sandbox prohibits localhost TCP binding and process inspection. In-process HTTP checks exercise the handlers and streams without testing TCP binding. The Windows launcher requires a Windows host.
+The documented Repo Docs workflow and its owning implementation are aligned in this change set. Legacy flat ADRs remain supported in place. SQLite builds with token FTS alone use the documented literal fallback. Search candidates still require a canonical Markdown read.
 
 ## Validator Summary
 
-On macOS with Python 3.12, `pytest -q tests/test_studio_v2_*.py tests/test_outlook_to_markdown.py` reported 304 passes, 82 failures from denied TCP binding and one Windows skip. The same suite using in-process socket pairs passed 384 tests and 268 subtests with one Windows skip. The [ingest regression](../tests/test_studio_v2_ingest_onnx_retrieval.py) verifies that both draft prompts include a lexical wiki candidate without initializing ONNX or refreshing the index.
+The verification set includes `python3 scripts/manage_skills.py check`, the Repo Docs and distribution tests, the full unit suite, and the read-only dogfood inventory. Dogfood's validator runs without a changed-file list, so it reports an advisory about limited drift checks.
 
-With a small CPU ONNX model, a stale wiki index and a mock drafting client, three runs of 20 units each reported under 1 ms in `plan_units`. All 60 draft prompts contained wiki candidates. There were no provider or refresh calls before review. This measures planning on the fixture only.
-
-`python3 -m unittest discover -s tests` ran 911 tests with 159 errors and two skips. All 159 errors reproduced with matching test names and exceptions on the unmodified `a4de48a` sources. The three-skill check, Ruff on changed Python files, Git whitespace checks and Repo Docs validation passed.
+The final gate uses the exact tracked and untracked Git paths in `state/repo-docs-changed.txt`. `--finalize` requires zero errors and warnings and writes `state/repo_docs_finalize.json`. `--verify-finalized` checks the receipt against the final contents of every listed path.

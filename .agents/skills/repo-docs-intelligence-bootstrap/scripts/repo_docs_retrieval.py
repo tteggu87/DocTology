@@ -707,18 +707,46 @@ def fts_query(query: str) -> str:
 
 
 def search_results(
-    connection: sqlite3.Connection, query: str, limit: int
+    connection: sqlite3.Connection, query: str, limit: int, mode: str = "terms"
 ) -> list[dict[str, object]]:
     """Return exactly one best-ranked matching chunk per document."""
+    if mode == "terms":
+        matched = """
+            SELECT chunk_fts.document_path, chunk_fts.title,
+                   chunk_fts.heading_path, chunk_fts.content,
+                   chunks.line_start, chunks.line_end, chunks.chunk_index,
+                   bm25(chunk_fts) AS score
+            FROM chunk_fts JOIN chunks ON chunks.id = chunk_fts.chunk_id
+            WHERE chunk_fts MATCH ?
+        """
+        parameters = (fts_query(query), limit)
+    elif mode == "literal":
+        if not query.strip():
+            raise RetrievalError("search query must contain a non-whitespace character")
+        trigram_enabled = connection.execute(
+            "SELECT 1 FROM index_metadata WHERE key = 'trigram_index' AND value = 'enabled'"
+        ).fetchone() is not None
+        if trigram_enabled and len(query) >= 3:
+            index_table = "chunk_trigram"
+            chunk_join = "c.rowid = chunk_trigram.rowid"
+        else:
+            index_table = "chunk_fts"
+            chunk_join = "c.id = chunk_fts.chunk_id"
+        matched = f"""
+            SELECT c.document_path, d.title, c.heading_path,
+                   substr(c.content, 1, 320) AS content,
+                   c.line_start, c.line_end, c.chunk_index, bm25({index_table}) AS score
+            FROM {index_table}
+            JOIN chunks c ON {chunk_join}
+            JOIN documents d ON d.path = c.document_path
+            WHERE {index_table} MATCH ('"' || replace(?, '"', '""') || '"' || ?)
+        """
+        parameters = (query, "*" if len(query) < 3 else "", limit)
+    else:
+        raise RetrievalError(f"unsupported search mode: {mode}")
+
     rows = connection.execute(
-        """WITH matched AS (
-             SELECT chunk_fts.document_path, chunk_fts.title,
-                    chunk_fts.heading_path, chunk_fts.content,
-                    chunks.line_start, chunks.line_end, chunks.chunk_index,
-                    bm25(chunk_fts) AS score
-             FROM chunk_fts JOIN chunks ON chunks.id = chunk_fts.chunk_id
-             WHERE chunk_fts MATCH ?
-           ), ranked AS (
+        f"""WITH matched AS ({matched}), ranked AS (
              SELECT *, row_number() OVER (
                PARTITION BY document_path ORDER BY score, chunk_index
              ) AS document_rank
@@ -728,7 +756,7 @@ def search_results(
                   line_start, line_end, score
            FROM ranked WHERE document_rank = 1
            ORDER BY score, document_path LIMIT ?""",
-        (fts_query(query), limit),
+        parameters,
     ).fetchall()
     return [
         {
@@ -744,12 +772,15 @@ def search_results(
     ]
 
 
-def search(repo_root: Path, db_path: Path, query: str, limit: int) -> dict[str, object]:
+def search(
+    repo_root: Path, db_path: Path, query: str, limit: int, mode: str = "terms"
+) -> dict[str, object]:
     connection = require_ready(repo_root, db_path)
     try:
         return {
             "query": query,
-            "results": search_results(connection, query, limit),
+            "results": search_results(connection, query, limit, mode),
+            "mode": mode,
             "freshness": "unchecked",
             "canonical": False,
         }
@@ -758,7 +789,7 @@ def search(repo_root: Path, db_path: Path, query: str, limit: int) -> dict[str, 
 
 
 def search_batch(
-    repo_root: Path, db_path: Path, queries: list[str], limit: int
+    repo_root: Path, db_path: Path, queries: list[str], limit: int, mode: str = "terms"
 ) -> dict[str, object]:
     """Search related questions with one connection and document attribution."""
     if not queries:
@@ -768,7 +799,7 @@ def search_batch(
         query_results = []
         documents_by_path: dict[str, dict[str, object]] = {}
         for query in queries:
-            results = search_results(connection, query, limit)
+            results = search_results(connection, query, limit, mode)
             query_results.append({"query": query, "results": results})
             for result in results:
                 path = str(result["path"])
@@ -780,6 +811,7 @@ def search_batch(
         return {
             "queries": query_results,
             "documents": list(documents_by_path.values()),
+            "mode": mode,
             "freshness": "unchecked",
             "canonical": False,
         }
@@ -863,9 +895,11 @@ def parser() -> argparse.ArgumentParser:
     search_parser = commands.add_parser("search")
     search_parser.add_argument("query")
     search_parser.add_argument("--limit", type=int, default=10)
+    search_parser.add_argument("--mode", choices=("terms", "literal"), default="terms")
     batch_parser = commands.add_parser("search-batch")
     batch_parser.add_argument("query", nargs="+")
     batch_parser.add_argument("--limit", type=int, default=10)
+    batch_parser.add_argument("--mode", choices=("terms", "literal"), default="terms")
     traverse_parser = commands.add_parser("traverse")
     traverse_parser.add_argument("start")
     traverse_parser.add_argument("--hops", type=int, default=MAX_HOPS)
@@ -893,6 +927,7 @@ def main() -> int:
                 db_path,
                 args.query,
                 bounded(args.limit, "limit", MAX_RESULTS),
+                mode=args.mode,
             )
         elif args.command == "search-batch":
             payload = search_batch(
@@ -900,6 +935,7 @@ def main() -> int:
                 db_path,
                 args.query,
                 bounded(args.limit, "limit", MAX_RESULTS),
+                mode=args.mode,
             )
         else:
             payload = traverse(

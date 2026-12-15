@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,13 @@ class DistributionTests(unittest.TestCase):
             {path.name for path in (ROOT / ".agents" / "skills").iterdir() if path.is_dir()},
             SKILLS | {"llm-wiki-query"},
         )
+
+    def test_repo_docs_guidance_stays_within_line_limits(self) -> None:
+        skill_root = ROOT / ".agents" / "skills" / "repo-docs-intelligence-bootstrap"
+        for relative, limit in (("assets/AGENTS.template.md", 75), ("SKILL.md", 255)):
+            with self.subTest(relative=relative):
+                lines = (skill_root / relative).read_text(encoding="utf-8").splitlines()
+                self.assertLessEqual(len(lines), limit)
 
     def test_install_is_complete_and_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -58,6 +66,27 @@ class DistributionTests(unittest.TestCase):
                     (target / relative).read_bytes(),
                     (ROOT / ".agents" / "skills" / relative).read_bytes(),
                 )
+            installed_repo_docs = (target / repo_docs).resolve()
+            self.assertTrue((installed_repo_docs / "scripts" / "bootstrap_repo_docs.py").is_file())
+            repo_docs_text = (installed_repo_docs / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn('"<SKILL_DIR>/scripts/bootstrap_repo_docs.py"', repo_docs_text)
+            self.assertIn('"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"', repo_docs_text)
+            self.assertNotIn("<repo-docs-intelligence-bootstrap-skill-dir>", repo_docs_text)
+            eval_path = installed_repo_docs / "evals" / "evals.json"
+            evals = json.loads(eval_path.read_text(encoding="utf-8"))["evals"]
+            self.assertGreaterEqual(len(evals), 14)
+            self.assertEqual(
+                sorted(evaluation["id"] for evaluation in evals), list(range(1, 15))
+            )
+            for evaluation in evals:
+                for file in evaluation["files"]:
+                    with self.subTest(eval_id=evaluation["id"], file=file):
+                        relative_file = Path(file)
+                        self.assertFalse(relative_file.is_absolute())
+                        installed_file = (installed_repo_docs / relative_file).resolve()
+                        self.assertTrue(installed_file.is_relative_to(installed_repo_docs))
+                        self.assertTrue(installed_file.is_file())
+
             loop = target / "llm-wiki-loop"
             self.assertTrue((loop / "scripts" / "wiki_loop.py").is_file())
             skill_text = (loop / "SKILL.md").read_text(encoding="utf-8")

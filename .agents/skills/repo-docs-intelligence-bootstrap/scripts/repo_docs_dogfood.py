@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -22,9 +23,13 @@ CANONICAL_DOCS = (
     "ROADMAP.md",
     "IMPACT_SUMMARY.md",
 )
+DEFAULT_EXCLUDED_DIRS = frozenset(
+    {".git", "target", "node_modules", ".venv", "venv", "__pycache__"}
+)
 SURFACES = (
     "canonical_docs",
     "flat_adrs",
+    "standard_adrs",
     "plans",
     "evidence",
     "reviews",
@@ -33,11 +38,16 @@ SURFACES = (
 )
 
 
-def repository_entries(root: Path) -> list[Path]:
-    """Return every repository entry except Git's private storage."""
-    return sorted(
-        path for path in root.rglob("*") if ".git" not in path.relative_to(root).parts
-    )
+def repository_entries(root: Path, include_build_dirs: bool = False) -> list[Path]:
+    """Return repository entries, pruning Git and optionally build directories."""
+    excluded = {".git"} if include_build_dirs else DEFAULT_EXCLUDED_DIRS
+    entries: list[Path] = []
+    for parent, directories, filenames in os.walk(root):
+        directory = Path(parent)
+        directories[:] = [name for name in directories if name not in excluded]
+        entries.extend(directory / name for name in directories)
+        entries.extend(directory / name for name in filenames if name != ".git")
+    return sorted(entries)
 
 
 def documentation_files(root: Path) -> list[Path]:
@@ -51,10 +61,10 @@ def documentation_files(root: Path) -> list[Path]:
     return sorted(set(paths))
 
 
-def fingerprint(root: Path) -> str:
-    """Fingerprint all entry names, kinds, sizes, modes, mtimes, and link targets."""
+def fingerprint(root: Path, include_build_dirs: bool = False) -> str:
+    """Fingerprint selected entries, including file contents and link targets."""
     digest = hashlib.sha256()
-    for path in repository_entries(root):
+    for path in repository_entries(root, include_build_dirs):
         relative = path.relative_to(root).as_posix()
         stat = path.lstat()
         if path.is_symlink():
@@ -82,6 +92,15 @@ def inventory(root: Path) -> dict[str, object]:
     wiki = root / "wiki"
     canonical = [name for name in CANONICAL_DOCS if (docs / name).is_file()]
     flat_adrs = sorted(docs.glob("ADR*.md")) if docs.is_dir() else []
+    standard_adrs = (
+        [
+            path
+            for path in (docs / "adr").rglob("*.md")
+            if path.name.lower() != "readme.md" and path.is_file()
+        ]
+        if (docs / "adr").is_dir()
+        else []
+    )
     plan_paths = set(docs.glob("*PLAN*.md")) if docs.is_dir() else set()
     if (docs / "plans").is_dir():
         plan_paths.update((docs / "plans").rglob("*.md"))
@@ -115,6 +134,10 @@ def inventory(root: Path) -> dict[str, object]:
             "paths": [f"docs/{name}" for name in canonical],
         },
         "flat_adrs": {"count": len(flat_adrs), "paths": relative(flat_adrs)},
+        "standard_adrs": {
+            "count": len(standard_adrs),
+            "paths": relative(standard_adrs),
+        },
         "plans": {"count": len(plan_paths), "paths": relative(plan_paths)},
         "evidence": {"count": count_markdown(evidence), "paths": relative(evidence)},
         "reviews": {"count": count_markdown(reviews), "paths": relative(reviews)},
@@ -175,6 +198,11 @@ def parser() -> argparse.ArgumentParser:
         "--require-surface", action="append", choices=SURFACES, default=[]
     )
     result.add_argument(
+        "--include-build-dirs",
+        action="store_true",
+        help="Include build and dependency directories in the repository fingerprint.",
+    )
+    result.add_argument(
         "--allow-validator-error-code",
         action="append",
         default=[],
@@ -194,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 2
-    before = fingerprint(root)
+    before = fingerprint(root, args.include_build_dirs)
     observed = inventory(root)
     surface_issues = validate_inventory(root, observed)
     result = subprocess.run(
@@ -203,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         capture_output=True,
         text=True,
     )
-    after = fingerprint(root)
+    after = fingerprint(root, args.include_build_dirs)
     try:
         validation = json.loads(result.stdout)
     except json.JSONDecodeError:

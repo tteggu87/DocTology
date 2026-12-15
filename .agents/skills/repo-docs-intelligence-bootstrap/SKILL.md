@@ -12,10 +12,12 @@ the reason for the change, and the evidence for its current state.
 
 ## Scope and references
 
-Use this profile for a documentation bootstrap, an incremental refresh, or a
-drift investigation that affects several repository surfaces. An isolated fix
-with no contract or documentation impact can use the repository's usual process.
-Greenfield architecture design and application runtime redesign are separate tasks.
+Choose the workflow by impact. **Fast path** covers discovery, tests, and local
+fixes that preserve documented behavior, entrypoints, architecture, and contracts.
+Run focused tests and lint for edits. Use read-only validation and retrieval
+`status`, `search`, or `doctor` as needed. Skip scaffolding and receipts.
+**Full gate** covers bootstrapping, structural, entrypoint or contract changes,
+and milestone closeout. Sync affected surfaces and finalize after the last edit.
 
 - For discovery checklists, change-to-file mappings, validator invocations, and
   the handoff format, read the [workflow guide](references/workflow-guide.md).
@@ -23,6 +25,16 @@ Greenfield architecture design and application runtime redesign are separate tas
   use the [retrieval and template catalog](references/retrieval-and-templates.md).
 - The target repository owns its naming and layout. Bundled files are starting
   points for an initial scaffold or a missing document.
+
+Bootstrap the target with one command. `<SKILL_DIR>` is the directory containing
+this `SKILL.md`.
+
+```bash
+python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on
+```
+
+The command creates only missing files and runs read-only validation afterward.
+Use `--profile minimal` for the core scaffold or `--dry-run` to preview writes.
 
 ## Unified profile contract
 
@@ -37,9 +49,12 @@ stable identities.
 | `wiki/` | Derived analyses, source notes, decisions, open questions, and cross-session reading routes |
 
 Discover the actual package root, scripts, registrations, live imports, tests,
-CI, existing contracts, and memory pages before generating guidance. A nested
-`AGENTS.md` requires a distinct operating root with its own build, test, deploy,
-or safety rules. Document other important directories in the repo map.
+CI, contracts, and memory before writing guidance. Keep root `AGENTS.md` a
+50–70-line router pairing project tests, lint, and benchmarks with the Repo Docs
+gate. Route `docs/`, `wiki/`, and `intelligence/` to their source files from
+the root. Do not create folder-specific `AGENTS.md` files there. Reserve nested
+`AGENTS.md` for independent operating roots with their own build, test, deploy,
+or safety boundary. Map other important directories in the repo map.
 
 ## Documentation Authority Lifecycle
 
@@ -65,7 +80,7 @@ record when the work warrants it, and leave the index alone otherwise.
 
 | Change or work shape | Durable record |
 | --- | --- |
-| Small behavior or wording change | Affected canonical doc and impact summary or maintenance log |
+| Small behavior or wording change | Update the affected canonical doc when needed |
 | Reusable investigation or comparison | Sourced analysis in `wiki/analyses/` |
 | Durable structural, authority, or compatibility decision | ADR, optionally with a derived wiki explanation |
 | Multi-stage or multi-file implementation | Plan with one current next action while active |
@@ -180,21 +195,25 @@ canonical surface first.
 ## Validate and report
 
 Run the repository-local validator when available. Otherwise run the
-bundled skill validator from this skill's `scripts/` directory against the
-target repository with `--repo-root`. Supply a changed-file list when it
-can be derived. Report warnings and errors. If neither validator runs,
+bundled skill validator at `"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"`
+against the target repository with `--repo-root`. Supply a changed-file list
+when it can be derived. Report warnings and errors. If neither validator runs,
 report the cause and describe the scope of the manual check.
 
-Validation checks registered Python entrypoints, required scaffold and portal
-links, record identities, decision and implementation statuses, supersession,
-support for implementation claims, canonical decision sources, and plan next
-actions. Inspect the supporting code and records for the meaning of a claim.
+Validation checks Python entrypoints in `pyproject.toml` and performs lightweight
+target and documentation checks for root `package.json` `bin` and `Cargo.toml`
+`[[bin]]` registrations. It checks Python symbol exposure for `intelligence/`
+`implementation` links with the AST. Lifecycle checks cover the scaffold,
+portal links, record IDs, statuses, supersession, implementation evidence,
+canonical decision sources, and plan next actions. Read the code and records
+to assess what the evidence supports.
 
-Run the final gate after the last intended change.
+For the full gate, run the selected validator after the last intended change.
+The following commands use the bundle.
 
 ```bash
-python scripts/validate_repo_docs_intelligence.py --repo-root . --changed-files <path-list> --finalize
-python scripts/validate_repo_docs_intelligence.py --repo-root . --changed-files <path-list> --verify-finalized
+python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files <path-list> --finalize
+python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files <path-list> --verify-finalized
 ```
 
 Use a normalized, duplicate-free, newline-delimited list matching tracked and
@@ -230,6 +249,7 @@ from docs validation.
 Run `status` before substantial discovery. Search and traversal return
 `freshness: unchecked` candidates with source locations. Reopen the Markdown
 before relying on it. Run `doctor` for content-exact verification.
-Only `rebuild` writes the index. Use `rebuild --no-trigram` when a compact
-token index is needed. For command examples and native literal-search
-behavior, see the [retrieval guide](references/retrieval-and-templates.md#retrieval-commands).
+Python `search` and `search-batch` support `--mode terms` (the default) and
+`--mode literal`, which uses the same trigram and fallback semantics as the
+native SQLite wrappers. Only `rebuild` writes the index. Use `rebuild --no-trigram`
+when a compact token index is needed. See the [retrieval guide](references/retrieval-and-templates.md#retrieval-commands).

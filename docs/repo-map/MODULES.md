@@ -53,8 +53,13 @@ superseded_by: N/A
 - `.agents/skills/llm-wiki-loop/`: reusable agent-operated procedure, coverage,
   batch, receipt, seal, and certification gates. It has no Studio application
   copy after the approved migration.
-- `.agents/skills/repo-docs-intelligence-bootstrap/`: templates, validator,
-  portable docs-index lifecycle, optional native SQLite readers, shared SQL, and dogfood tooling.
+- `.agents/skills/repo-docs-intelligence-bootstrap/` owns templates, validation,
+  portable docs indexing, optional native SQLite readers, shared SQL, and dogfood tooling.
+  [`bootstrap_repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
+  creates missing scaffold files and installs optional retrieval helpers while preserving existing files.
+  Its [AGENTS template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
+  routes Fast Path and Full Gate work. Its [14 evaluations](../../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
+  include small-edit scope and entrypoint authority checks.
 - `scripts/manage_skills.py`: three-skill inventory validation and installation only.
 - `tests/`: application and distribution regression coverage.
 

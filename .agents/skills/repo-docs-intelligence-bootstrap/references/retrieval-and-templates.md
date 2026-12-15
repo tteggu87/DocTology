@@ -10,7 +10,8 @@ Include the dependency-light retrieval script in the Repo Docs scaffold. Keep
 its SQLite index disposable and non-blocking: a missing or stale index never
 changes documentation truth or validator completion.
 
-Copy the bundled `scripts/repo_docs_retrieval.py`, `repo_docs_query.sh`,
+Install retrieval with `bootstrap_repo_docs.py --retrieval on` or copy the
+bundled `scripts/repo_docs_retrieval.py`, `repo_docs_query.sh`,
 `repo_docs_query.ps1`, `repo_docs_search.sql`, and `repo_docs_traverse.sql` into
 the target repository's `scripts/` directory. Keep the POSIX wrapper executable.
 The Python entrypoint remains the dependency-light portable owner of rebuild,
@@ -28,7 +29,9 @@ Typical commands are:
 python scripts/repo_docs_retrieval.py --repo-root . rebuild
 python scripts/repo_docs_retrieval.py --repo-root . status
 python scripts/repo_docs_retrieval.py --repo-root . search "runtime boundary"
+python scripts/repo_docs_retrieval.py --repo-root . search --mode literal "literal text"
 python scripts/repo_docs_retrieval.py --repo-root . search-batch "runtime boundary" "storage owner"
+python scripts/repo_docs_retrieval.py --repo-root . search-batch --mode literal "literal text" "storage owner"
 python scripts/repo_docs_retrieval.py --repo-root . traverse docs/README.md --hops 2 --limit 12
 python scripts/repo_docs_retrieval.py --repo-root . doctor
 scripts/repo_docs_query.sh --repo-root . search "literal text"
@@ -45,13 +48,18 @@ before substantial discovery and `doctor` when exact proof is required; a stale
 index may still select canonical Markdown to open and verify.
 
 The default rebuild includes a contentless trigram index for literal substring
-discovery. This improves native literal lookup but can materially enlarge a
-multi-gigabyte derived database. Use `rebuild --no-trigram` for the compact token-
-FTS profile; native literal search then falls back to whole-token/phrase matching,
-while `--terms` remains strict quoted-token AND matching rather than raw FTS5
-syntax. A SQLite build without the trigram tokenizer automatically uses the same
-compact fallback instead of making the portable rebuild fail. Delete the database
-at any time and rebuild it entirely from Markdown.
+discovery. Use `rebuild --no-trigram` to keep a compact token FTS index, especially
+for multi-gigabyte repositories. SQLite builds without the trigram tokenizer
+automatically use the compact index.
+
+Python `search` and `search-batch` default to `--mode terms` for strict
+quoted-token AND matching, equivalent to the native wrapper's `--terms` option.
+Python `--mode literal` shares the trigram and fallback semantics of
+`repo_docs_search.sql`. Queries of three or more characters use trigram substring
+matching when enabled and token phrase matching otherwise. Shorter queries use
+token prefix matching. Delete the database at any time and rebuild it entirely
+from Markdown.
+
 Retrieval refresh failure must be reported separately but must not block canonical
 docs or the validator completion gate.
 
@@ -69,6 +77,8 @@ canonical JSONL truth stores, workflow engines, or runtime databases to this pro
 ## Bundled Templates
 
 Adapt the template for the corresponding document or contract in the target repository.
+The root AGENTS template routes Fast Path and Full Gate work. Use the
+[workflow guide](workflow-guide.md) for detailed Full Gate checks.
 
 - [assets/AGENTS.template.md](../assets/AGENTS.template.md)
 - [assets/docs/README.template.md](../assets/docs/README.template.md)
@@ -108,8 +118,9 @@ Adapt the template for the corresponding document or contract in the target repo
 
 ## Bundled Scripts
 
+- [scripts/bootstrap_repo_docs.py](../scripts/bootstrap_repo_docs.py) (non-destructive scaffold and retrieval script installer)
 - [scripts/validate_repo_docs_intelligence.py](../scripts/validate_repo_docs_intelligence.py)
 - [scripts/repo_docs_retrieval.py](../scripts/repo_docs_retrieval.py) (derived Markdown retrieval only)
 - [scripts/repo_docs_query.sh](../scripts/repo_docs_query.sh) and [scripts/repo_docs_query.ps1](../scripts/repo_docs_query.ps1) (optional native SQLite readers)
 - [scripts/repo_docs_search.sql](../scripts/repo_docs_search.sql) and [scripts/repo_docs_traverse.sql](../scripts/repo_docs_traverse.sql) (shared native query contract)
-- [scripts/repo_docs_dogfood.py](../scripts/repo_docs_dogfood.py) (read-only compatibility inventory plus validator run)
+- [scripts/repo_docs_dogfood.py](../scripts/repo_docs_dogfood.py) (read-only compatibility inventory and validation, with `standard_adrs` counts and default build-directory exclusions in the fingerprint. Use `--include-build-dirs` to include them.)

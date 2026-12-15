@@ -1,17 +1,22 @@
 # Repository maintenance workflow
 
-Use these checklists when bootstrapping a repository or updating its contracts.
+Use these checklists when bootstrapping a repository, changing structure,
+entrypoints, or contracts, or closing a milestone. For fast path
+discovery and isolated edits that preserve documented behavior and contracts,
+use focused checks and read-only discovery. Skip scaffolding and finalization.
 For the authority order and reading limits, see the [skill](../SKILL.md).
 Paths in the checklists refer to the target repository. Bundled asset and
-script paths start at the installed skill directory.
+script paths start at `<SKILL_DIR>`, the directory containing this skill's
+`SKILL.md`.
 
 ## Workflow
 
 ### 1. Detect The Live Change Surface
 
-Start with registered package commands in `pyproject.toml`, CLI modules, shell
-wrappers in `scripts/` or `bin/`, live imports, tests, and CI. Compare them to
-existing docs, schemas, policies, and wiki decisions. Identify
+Start with registered commands in `pyproject.toml`, root `package.json`, and
+root `Cargo.toml`, plus CLI modules, shell wrappers in `scripts/` or `bin/`,
+live imports, tests, and CI. Compare them to existing docs, schemas, policies,
+and wiki decisions. Identify
 
 - what the real package root is
 - whether an official CLI already exists
@@ -38,6 +43,19 @@ Record the impact of structural changes and identify the still-live operator
 commands and imports that the implementation must preserve.
 
 ### 3. Refresh Current Docs And Classify Existing Material
+
+Use the bootstrap CLI to create missing scaffold files.
+
+```bash
+python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on
+```
+
+Add `--dry-run` to preview writes. Choose `--profile full|minimal`,
+`--retrieval on|off`, and `--intelligence on|off` to control which files are
+created. Retrieval installs the bundled search scripts and SQL. Intelligence
+adds empty starter manifests. Existing files are preserved. The CLI reports
+detected flat ADRs, flat plans, existing intelligence files, and legacy wikilinks,
+and runs read-only validation after writing.
 
 Create or refresh current docs from code, not memory:
 
@@ -210,7 +228,7 @@ Good repo-level maintenance additions:
 
 ### 8. Synchronize Code, Docs, Guidance, And Memory In The Same Task
 
-When code changes, update the corresponding docs and intelligence artifacts in the same task.
+For the full gate, update affected docs and intelligence artifacts in the same task.
 
 You must always check whether these files need updates:
 
@@ -246,16 +264,27 @@ If a repo already has current docs or intelligence artifacts, explicitly note wh
 
 ### 9. Add Or Refresh AGENTS.md
 
-Create a root `AGENTS.md` if missing, or update it if drifted.
+Use the [root template](../assets/AGENTS.template.md) when creating or refreshing
+`AGENTS.md`. Aim for 50–70 lines covering reading order, authority, workflow
+selection, and verification. Route detailed checklists to the docs portal, the
+repo map, and this guide.
 
-Include:
+Reserve nested `AGENTS.md` for independent operating roots with their own build,
+test, deployment, or safety boundary. Route `docs/`, `wiki/`, and
+`intelligence/` from the root to the relevant docs and contracts. Each
+folder-specific `AGENTS.md` there would duplicate the root's rules and allow
+the reading order or authority rules to drift across tasks.
 
-- working style
-- repository rules
-- documentation rules
-- definition of done
+| Workflow | Choose when | Required checks and records |
+| --- | --- | --- |
+| Fast path | Exploring, adding tests, or fixing a local bug with contracts, entrypoints, and architecture intact | Run focused project tests and lint for edits and read-only Repo Docs validation as needed. Skip unrelated docs, ADRs, and receipts. |
+| Full gate | Bootstrapping, changing structure, entrypoints, or contracts, or closing a milestone | Assess impact and update the smallest canonical contract first. Sync affected docs and memory, update the impact summary and wiki log, then finalize and verify after the last edit. |
 
-Keep it aligned with the actual architecture and docs structure.
+In the root verification harness, replace the project command placeholder with
+the actual test, lint, and benchmark commands the repository uses. Pair those
+commands with the Repo Docs gate, including the repository-local validator or
+bundled fallback. Link to the [validator instructions](#10-run-the-validator-as-a-self-check)
+for the exact file list and receipt verification.
 
 ### 10. Run The Validator As A Self-Check
 
@@ -269,7 +298,7 @@ python scripts/validate_repo_docs_intelligence.py --repo-root <path>
 If the target repository does not have `scripts/validate_repo_docs_intelligence.py`, use this skill's bundled skill validator from the installed or source skill directory:
 
 ```bash
-python <repo-docs-intelligence-bootstrap-skill-dir>/scripts/validate_repo_docs_intelligence.py --repo-root <path>
+python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root <path>
 ```
 
 If you can derive a changed-file list from the environment, pass it with `--changed-files <path>`.
@@ -277,11 +306,13 @@ Do not claim success if the validator reports hard failures.
 If the validator reports warnings, surface them under remaining drift or cautions.
 If neither the repository-local validator nor the bundled skill validator can be run, say why and fall back to a manual drift check rather than implying validator-clean alignment.
 
-For ordinary inspection, the validator remains advisory: warnings identify likely drift without blocking exploratory work.
-For completion, run the hard final gate after the last intended mutation:
+For the fast path, ordinary validation remains read-only and advisory. Report relevant
+drift when found. Run the full gate after the last intended change. The examples use the bundled
+skill validator. If the repository has a local validator, use that path for both
+commands.
 
 ```bash
-python scripts/validate_repo_docs_intelligence.py \
+python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" \
   --repo-root <path> \
   --changed-files <newline-delimited-path-list> \
   --finalize
@@ -292,7 +323,7 @@ python scripts/validate_repo_docs_intelligence.py \
 The successful gate writes one state-bound receipt at `state/repo_docs_finalize.json` by default. This is a completion receipt, not a workflow ledger. If any listed file changes after finalization, the receipt becomes stale. Check it without rewriting it with:
 
 ```bash
-python scripts/validate_repo_docs_intelligence.py \
+python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" \
   --repo-root <path> \
   --changed-files <newline-delimited-path-list> \
   --verify-finalized
@@ -300,7 +331,18 @@ python scripts/validate_repo_docs_intelligence.py \
 
 Do not finalize before the last docs or code mutation, do not hand-edit the receipt, and do not report completion when receipt verification is stale.
 
-Registered Python entrypoints are checked from `pyproject.toml` (`project.scripts`, `project.gui-scripts`, and Poetry scripts). Their targets must resolve, and each registration must remain visible in `docs/CURRENT_STATE.md` plus `docs/repo-map/ENTRYPOINTS.md` when that repo map exists. Keep secondary wrappers visible separately; registration evidence decides the canonical surface.
+The validator checks Python registrations in `pyproject.toml` (`project.scripts`,
+`project.gui-scripts`, and Poetry scripts). It also checks root `package.json`
+`bin` and root `Cargo.toml` `[[bin]]` registrations for in-repository file targets.
+Document command names and targets in `docs/CURRENT_STATE.md` and in
+`docs/repo-map/ENTRYPOINTS.md` when that map exists. The registration check
+validates targets independently and checks coverage only in documentation
+files that exist. Keep secondary wrappers visible separately and use
+registration evidence to identify canonical commands.
+
+The validator uses the Python AST to check symbol exposure for `implementation`
+links in `intelligence/`. Its changed-file checks detect drift across Python,
+JavaScript, TypeScript, Rust, and Go sources as well as SQL and YAML contracts.
 
 ## Reporting Format
 

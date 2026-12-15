@@ -121,6 +121,7 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertEqual(
             hit["results"][0]["heading_path"], "Architecture > Runtime boundary"
         )
+        self.assertEqual(hit["mode"], "terms")
         self.assertEqual(miss["results"], [])
 
     def test_long_document_cannot_hide_other_matching_documents(self) -> None:
@@ -158,6 +159,7 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             )
 
         self.assertEqual(opened.call_count, 1)
+        self.assertEqual(result["mode"], "terms")
         self.assertEqual(
             [row["query"] for row in result["queries"]], ["Needle", "Canonical"]
         )
@@ -380,6 +382,71 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertEqual(json.loads(native.stdout)["results"], python["results"])
         self.assertEqual(python["results"], [])
+
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("sqlite3"), "POSIX sqlite3 CLI is required"
+    )
+    def test_native_literal_substrings_match_single_and_batch_search(self) -> None:
+        (self.root / "docs" / "quotes.md").write_text(
+            '# Quotes\n\n## First\n\nNeedle "inside".\n'
+            '\n## Other\n\nNeedle "inside".\n',
+            encoding="utf-8",
+        )
+        if self.payload("rebuild")["trigram_index"] != "enabled":
+            self.skipTest("SQLite trigram tokenizer is required")
+
+        queries = ["eedl", 'dle "ins']
+        batch = self.payload("search-batch", "--mode", "literal", *queries)
+        self.assertEqual(batch["mode"], "literal")
+        self.assertEqual([row["query"] for row in batch["queries"]], queries)
+        for query, batch_result in zip(queries, batch["queries"]):
+            with self.subTest(query=query):
+                native = subprocess.run(
+                    [str(FAST_QUERY), "--repo-root", str(self.root), "search", query],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+                native_results = json.loads(native.stdout)["results"]
+                single = self.payload("search", "--mode", "literal", query)
+                self.assertEqual(single["mode"], "literal")
+                self.assertEqual(single["results"], batch_result["results"])
+                paths = [row["path"] for row in single["results"]]
+                self.assertIn("docs/quotes.md", paths)
+                self.assertEqual(len(paths), len(set(paths)))
+                self.assertEqual(len(single["results"]), len(native_results))
+                for ours, theirs in zip(single["results"], native_results):
+                    # SQLite JSON and Python serialize floating point scores differently.
+                    self.assertAlmostEqual(ours["score"], theirs["score"], places=14)
+                    self.assertEqual({**ours, "score": theirs["score"]}, theirs)
+
+    def test_literal_short_query_uses_token_prefix_search(self) -> None:
+        self.run_cli("rebuild")
+
+        match = self.payload("search", "--mode", "literal", "Ne")
+        miss = self.payload("search", "--mode", "literal", "ee")
+        invalid = self.run_cli(
+            "search-batch", "--mode", "literal", "Needle", " \t\n",
+            expected_returncode=2,
+        )
+
+        self.assertEqual([row["path"] for row in match["results"]], ["docs/README.md"])
+        self.assertEqual(miss["results"], [])
+        self.assertIn("search query must contain a non-whitespace character", invalid.stderr)
+
+    def test_literal_without_trigram_uses_token_phrases(self) -> None:
+        self.run_cli("rebuild", "--no-trigram")
+
+        phrase = self.payload("search", "--mode", "literal", "needle in")
+        separated = self.payload("search", "--mode", "literal", "needle portal")
+        partial = self.payload("search", "--mode", "literal", "eedl")
+        terms = self.payload("search", "needle portal")
+
+        self.assertEqual([row["path"] for row in phrase["results"]], ["docs/README.md"])
+        self.assertEqual(separated["results"], [])
+        self.assertEqual(partial["results"], [])
+        self.assertEqual([row["path"] for row in terms["results"]], ["docs/README.md"])
 
     @unittest.skipUnless(shutil.which("sqlite3"), "sqlite3 CLI is required")
     def test_native_traverse_error_matches_python_failure_exit(self) -> None:

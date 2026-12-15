@@ -5,6 +5,7 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -57,6 +58,11 @@ WIKI_MEMORY_PATHS: Final = [
 ]
 
 PATHLIKE_EXTENSIONS = (".md", ".yaml", ".yml", ".sql", ".py")
+CODE_SOURCE_EXTENSIONS: Final = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".go")
+CODE_CONTRACT_EXTENSIONS: Final = CODE_SOURCE_EXTENSIONS + (".sql", ".yaml", ".yml")
+IGNORED_SCAN_DIRS: Final = frozenset(
+    {".git", ".venv", "venv", "node_modules", "target", "dist", "build", "__pycache__"}
+)
 IMPACT_SUMMARY_REQUIRED_SECTIONS = (
     "changed",
     "checked not changed",
@@ -546,9 +552,46 @@ def section_key_field(key: str) -> str:
     return key_fields.get(key, "key")
 
 
+def is_empty_starter_manifest(path: Path, key: str) -> bool:
+    """Recognize the bootstrap's empty manifests without a general YAML parser."""
+    if key not in {"terms", "actions", "entities", "datasets", "capabilities"}:
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ufffe\uffff]", text):
+        return False
+    lines = [
+        line.rstrip(" \t")
+        for line in text.split("\n")
+        if line.strip(" \t") and not line.lstrip(" ").startswith("#")
+    ]
+    if len(lines) != 6:
+        return False
+    metadata, status, truth, updated, purpose, collection = lines
+    date_match = re.fullmatch(r"  last_updated: ([0-9]{4}-[0-9]{2}-[0-9]{2})", updated)
+    if not (
+        metadata == "metadata:"
+        and status == "  status: Active"
+        and truth in {"  source_of_truth: true", "  source_of_truth: false"}
+        and date_match
+        and re.fullmatch(r'  purpose: "[^"\\]*"', purpose)
+        and collection == f"{key}: []"
+    ):
+        return False
+    try:
+        datetime.fromisoformat(date_match[1])
+    except ValueError:
+        return False
+    return True
+
+
 def load_list_section(
     path: Path, key: str, report: ValidationReport
 ) -> list[dict[str, object]] | None:
+    if yaml is None and is_empty_starter_manifest(path, key):
+        return []
     data = load_yaml(path, report)
     if data is None:
         return None
@@ -867,16 +910,98 @@ def module_exposes_symbol(path: Path, symbol: str) -> bool:
     return True
 
 
+def extract_package_bins(manifest: Path) -> list[tuple[str, str]]:
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    bins = data.get("bin")
+    if isinstance(bins, str) and bins.strip():
+        package_name = data.get("name")
+        name = package_name.rsplit("/", 1)[-1] if isinstance(package_name, str) else ""
+        return [(name or Path(bins).stem, bins)]
+    if isinstance(bins, dict):
+        return sorted(
+            (name, target)
+            for name, target in bins.items()
+            if name.strip() and isinstance(target, str) and target.strip()
+        )
+    return []
+
+
+def extract_cargo_bins(manifest: Path) -> list[tuple[str, str]]:
+    try:
+        import tomllib
+    except ImportError:  # pragma: no cover - Python 3.10 compatibility
+        return []
+    try:
+        with manifest.open("rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return []
+
+    package = data.get("package")
+    package_name = package.get("name") if isinstance(package, dict) else None
+    edition = package.get("edition", "2015") if isinstance(package, dict) else "2015"
+    bins = data.get("bin")
+    if not isinstance(bins, list):
+        return []
+    main_path = "src/main.rs"
+    main_available = (manifest.parent / main_path).is_file()
+    entries = []
+    for entry in bins:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            continue
+        target = entry.get("path")
+        if target is None:
+            named_path = f"src/bin/{name}.rs"
+            # Cargo's 2015 edition also falls back to main for an unmatched name.
+            legacy_fallback = (
+                edition == "2015" and not (manifest.parent / named_path).is_file()
+            )
+            target = (
+                main_path
+                if main_available and (name == package_name or legacy_fallback)
+                else named_path
+            )
+        if isinstance(target, str) and target.strip():
+            entries.append((name, target))
+    return sorted(entries)
+
+
 def validate_registered_entrypoints(repo_root: Path, report: ValidationReport) -> None:
-    scripts = extract_console_scripts(repo_root)
-    if not scripts:
-        return
+    file_surfaces = [
+        path
+        for path in (
+            repo_root / "docs" / "CURRENT_STATE.md",
+            repo_root / "docs" / "repo-map" / "ENTRYPOINTS.md",
+        )
+        if path.is_file()
+    ]
 
-    current_state_path = repo_root / "docs" / "CURRENT_STATE.md"
-    repo_map_path = repo_root / "docs" / "repo-map" / "ENTRYPOINTS.md"
-    surfaces = [path for path in (current_state_path, repo_map_path) if path.exists()]
+    def validate_documentation(
+        name: str, target: str, *, file_target: bool = False
+    ) -> None:
+        alternate_target = (
+            target.removeprefix("./") if target.startswith("./") else f"./{target}"
+        )
+        for path in file_surfaces:
+            text = path.read_text(encoding="utf-8")
+            if entrypoint_is_documented(text, name, target) or (
+                file_target and entrypoint_is_documented(text, name, alternate_target)
+            ):
+                continue
+            report.add_warning(
+                "docs.entrypoint_registration_missing",
+                f"Registered entrypoint `{name} = {target}` is not documented in `{path.relative_to(repo_root)}`.",
+                path,
+            )
 
-    for script_name, target in scripts:
+    for script_name, target in extract_console_scripts(repo_root):
         module_file, symbol = resolve_python_target(repo_root, target)
         if module_file is None or symbol is None:
             report.add_error(
@@ -891,41 +1016,61 @@ def validate_registered_entrypoints(repo_root: Path, report: ValidationReport) -
                 module_file,
             )
 
-        for path in surfaces:
-            if entrypoint_is_documented(
-                path.read_text(encoding="utf-8"), script_name, target
-            ):
-                continue
-            report.add_warning(
-                "docs.entrypoint_registration_missing",
-                f"Registered entrypoint `{script_name} = {target}` is not documented in `{path.relative_to(repo_root)}`.",
-                path,
-            )
+        validate_documentation(script_name, target)
+
+    resolved_root = repo_root.resolve()
+    for manifest_name, extract_bins in (
+        ("package.json", extract_package_bins),
+        ("Cargo.toml", extract_cargo_bins),
+    ):
+        manifest = repo_root / manifest_name
+        for script_name, target in extract_bins(manifest):
+            try:
+                target_file = (repo_root / target).resolve(strict=True)
+                resolved = (
+                    target_file.is_relative_to(resolved_root) and target_file.is_file()
+                )
+            except (OSError, ValueError, RuntimeError):
+                resolved = False
+            if not resolved:
+                report.add_error(
+                    "entrypoint.target_unresolved",
+                    f"Registered entrypoint `{script_name} = {target}` does not resolve inside the repository.",
+                    manifest,
+                )
+            validate_documentation(script_name, target, file_target=True)
 
 
 def collect_live_legacy_dependencies(repo_root: Path) -> list[Path]:
     legacy_paths: set[Path] = set()
-    for path in repo_root.rglob("*.py"):
-        if any(part.startswith(".") for part in path.parts):
-            continue
-        text = path.read_text(encoding="utf-8")
-        for module_name in re.findall(
-            r"^\s*from\s+([A-Za-z0-9_\.]+)\s+import\s+", text, re.MULTILINE
-        ):
-            if "legacy" not in module_name.lower():
+    for directory, subdirs, files in os.walk(repo_root):
+        subdirs[:] = [
+            name
+            for name in subdirs
+            if name not in IGNORED_SCAN_DIRS and not name.startswith(".")
+        ]
+        for name in files:
+            if not name.endswith(".py") or name.startswith("."):
                 continue
-            resolved = resolve_module_file(repo_root, module_name)
-            if resolved is not None:
-                legacy_paths.add(resolved)
-        for module_name in re.findall(
-            r"^\s*import\s+([A-Za-z0-9_\.]+)", text, re.MULTILINE
-        ):
-            if "legacy" not in module_name.lower():
-                continue
-            primary_name = module_name.split(",", 1)[0].strip()
-            resolved = resolve_module_file(repo_root, primary_name)
-            if resolved is not None:
-                legacy_paths.add(resolved)
+            path = Path(directory) / name
+            text = path.read_text(encoding="utf-8")
+            for module_name in re.findall(
+                r"^\s*from\s+([A-Za-z0-9_\.]+)\s+import\s+", text, re.MULTILINE
+            ):
+                if "legacy" not in module_name.lower():
+                    continue
+                resolved = resolve_module_file(repo_root, module_name)
+                if resolved is not None:
+                    legacy_paths.add(resolved)
+            for module_name in re.findall(
+                r"^\s*import\s+([A-Za-z0-9_\.]+)", text, re.MULTILINE
+            ):
+                if "legacy" not in module_name.lower():
+                    continue
+                primary_name = module_name.split(",", 1)[0].strip()
+                resolved = resolve_module_file(repo_root, primary_name)
+                if resolved is not None:
+                    legacy_paths.add(resolved)
     return sorted(legacy_paths)
 
 
@@ -1022,8 +1167,7 @@ def validate_implementation_link(
             path,
         )
         return
-    contents = module_file.read_text(encoding="utf-8")
-    if not re.search(rf"(async\s+def|def)\s+{re.escape(symbol)}\s*\(", contents):
+    if not module_exposes_symbol(module_file, symbol):
         report.add_error(
             "impl.symbol_missing",
             f"Implementation link `{text}` does not define `{symbol}` in `{module_file.name}`.",
@@ -1033,7 +1177,7 @@ def validate_implementation_link(
 
 def validate_docs(repo_root: Path, report: ValidationReport) -> None:
     docs_dir = repo_root / "docs"
-    if not docs_dir.exists():
+    if not docs_dir.is_dir():
         report.add_warning(
             "docs.missing",
             "No docs directory found; skipping docs validation.",
@@ -1061,7 +1205,6 @@ def validate_docs(repo_root: Path, report: ValidationReport) -> None:
     if archive_dir.exists():
         validate_archive_banners(archive_dir, report)
     validate_repo_map(repo_root, report)
-    validate_registered_entrypoints(repo_root, report)
 
 
 def collect_lifecycle_documents(
@@ -1971,7 +2114,7 @@ def validate_changed_files(
         for path in changed
     )
     code_changed = any(
-        path.endswith((".py", ".sql", ".yaml", ".yml"))
+        path.endswith(CODE_CONTRACT_EXTENSIONS)
         and not path.startswith(("docs/", "intelligence/", "wiki/"))
         for path in changed
     )
@@ -2012,7 +2155,7 @@ def validate_changed_files(
     broad_code_changes = [
         path
         for path in changed
-        if path.endswith((".py", ".ts", ".tsx", ".rs", ".go"))
+        if path.endswith(CODE_SOURCE_EXTENSIONS)
         and not path.startswith(("docs/", "intelligence/", "wiki/", "tests/"))
     ]
     if repo_map_dir_exists and len(broad_code_changes) >= 3 and not code_map_changed:
@@ -2455,6 +2598,7 @@ def main(argv: list[str] | None = None) -> int:
             strict=final_gate,
         )
         validate_docs(repo_root, report)
+        validate_registered_entrypoints(repo_root, report)
         validate_intelligence(repo_root, report)
         validate_wiki_memory(repo_root, report)
         validate_document_lifecycle(repo_root, report)

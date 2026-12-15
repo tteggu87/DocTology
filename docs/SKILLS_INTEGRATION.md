@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
@@ -119,10 +119,29 @@ existing vault's onboarding files may still describe the mode chosen at creation
 
 ## Skill references and repository retrieval
 
-Repo Docs keeps its core workflow in the skill entrypoint. Consult the
+The compact [Repo Docs AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
+sets the reading budget and authority order in one root router. Fill its
+verification harness with the target project's test, lint, and benchmark commands.
+Fast path uses focused checks and read-only validation for isolated edits and
+discovery. Full gate covers changes to structure, entrypoints, or contracts and
+milestone closeout. Update the impact summary and wiki log, then run `--finalize`
+and `--verify-finalized` after the last edit with the same exact `--changed-files` list.
+The [14 evaluations](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
+include Fast path restraint and canonical-first correction of stale configuration defaults.
+
+Consult the
 [workflow guide](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md)
 for detailed checks and the [retrieval and template reference](../.agents/skills/repo-docs-intelligence-bootstrap/references/retrieval-and-templates.md)
 for commands and packaged files.
+
+Run the [Repo Docs bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
+to create missing files and install the retrieval helpers in an existing
+repository directory. `<SKILL_DIR>` is the directory containing the Repo Docs
+`SKILL.md`. Use `--dry-run` to preview the scaffold.
+
+```bash
+python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on
+```
 
 The wiki skills use Obsidian wikilinks inside generated vaults. Repo Docs memory uses portable relative Markdown links.
 
@@ -131,9 +150,11 @@ queries as optional planning aids. `llm-wiki-loop` reopens canonical Markdown
 before synthesis and reads Markdown directly when derived structure is off,
 unavailable, or stale. Tree leaves never become a second coverage ledger.
 
-Repo Docs carries five cooperating retrieval files: the portable Python owner,
-POSIX and PowerShell native SQLite readers, and shared search/traversal SQL.
-Agents run cheap `status` before substantial discovery, use unchecked search or
-traversal only to choose Markdown to open, and reserve exact hashing/integrity
-proof for `doctor`. Default trigram literal indexing can be disabled at rebuild
-time with `--no-trigram` for storage-sensitive multi-gigabyte corpora.
+Repo Docs ships a portable Python CLI, POSIX and PowerShell native SQLite
+readers, and shared search and traversal SQL. Both `search` and `search-batch`
+in `repo_docs_retrieval.py` support `--mode literal|terms`. The default `terms`
+mode uses token search. The `literal` mode matches the native SQLite readers'
+trigram and token fallback behavior. Use `status` for a quick freshness check,
+reopen canonical Markdown for search and traversal candidates, and use `doctor`
+for exact content and integrity checks. Use `rebuild --no-trigram` to retain
+compact token FTS for storage-sensitive corpora.

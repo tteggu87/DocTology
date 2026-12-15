@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -190,6 +191,21 @@ class RepoDocsIntelligenceValidatorTest(unittest.TestCase):
         self.assertIn("--verify-finalized", skill_text)
         self.assertIn("bundled skill validator", agents_template_text)
         self.assertIn("--finalize", agents_template_text)
+
+    def test_agents_template_is_a_slim_two_gear_router(self) -> None:
+        agents_template = VALIDATOR_PATH.parents[1] / "assets" / "AGENTS.template.md"
+        agents_text = agents_template.read_text(encoding="utf-8")
+
+        self.assertLessEqual(len(agents_text.splitlines()), 70)
+        workflow = agents_text.partition("## Two-gear workflow\n")[2].split("\n## ", 1)[0]
+        self.assertIn("**Fast path**", workflow)
+        self.assertIn("**Full gate**", workflow)
+        self.assertIn("## Verification harness (Done when)", agents_text)
+        self.assertIn("<replace with project test, lint, and benchmark commands>", agents_text)
+        self.assertIn(
+            "Do not add folder-specific `AGENTS.md` files under `docs/`, `wiki/`, or `intelligence/`.",
+            " ".join(agents_text.split()),
+        )
 
     def test_repo_memory_contract_prefers_portable_markdown_links(self) -> None:
         skill_root = (
@@ -1251,6 +1267,353 @@ source_of_truth: true
                 "pkg.cli:main",
             )
         )
+
+    def test_package_json_bins_resolve_and_require_documentation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "package.json"
+            target = root / "cli.mjs"
+            target.write_text("", encoding="utf-8")
+            current = root / "docs" / "CURRENT_STATE.md"
+            repo_map = root / "docs" / "repo-map" / "ENTRYPOINTS.md"
+            write_doc(current, "Current state", "`tool = cli.mjs`")
+            write_doc(repo_map, "Entrypoints", "`tool` runs `./cli.mjs`.")
+
+            for package in (
+                {"name": "@team/tool", "bin": "./cli.mjs"},
+                {"bin": {"tool": "./cli.mjs"}},
+            ):
+                with self.subTest(package=package):
+                    manifest.write_text(json.dumps(package), encoding="utf-8")
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_registered_entrypoints(root, report)
+                    self.assertEqual(report.errors, [])
+                    self.assertEqual(report.warnings, [])
+
+            manifest.write_text(
+                json.dumps({"bin": {"tool": "cli.mjs", "missing": "missing.js"}}),
+                encoding="utf-8",
+            )
+            write_doc(current, "Current state", "`tool = cli.mjs`\n`missing = missing.js`")
+            report = self.validator.ValidationReport(root)
+            self.validator.validate_registered_entrypoints(root, report)
+
+        self.assertEqual(
+            [(issue["code"], issue["path"]) for issue in report.errors],
+            [("entrypoint.target_unresolved", "package.json")],
+        )
+        self.assertEqual(
+            [(issue["code"], issue["path"]) for issue in report.warnings],
+            [("docs.entrypoint_registration_missing", "docs/repo-map/ENTRYPOINTS.md")],
+        )
+        self.assertIn("`missing = missing.js`", report.warnings[0]["message"])
+
+    def test_cargo_bins_use_explicit_and_inferred_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "main-cli"\nedition = "2021"\n'
+                '[[bin]]\nname = "main-cli"\n'
+                '[[bin]]\nname = "named-cli"\n'
+                '[[bin]]\nname = "explicit"\npath = "src/custom.rs"\n'
+                '[[bin]]\nname = "missing"\n',
+                encoding="utf-8",
+            )
+            (root / "src" / "bin").mkdir(parents=True)
+            for target in ("src/main.rs", "src/bin/named-cli.rs", "src/custom.rs"):
+                (root / target).write_text("fn main() {}\n", encoding="utf-8")
+            write_doc(
+                root / "docs" / "CURRENT_STATE.md",
+                "Current state",
+                "\n".join(
+                    [
+                        "`main-cli = src/main.rs`",
+                        "`named-cli = src/bin/named-cli.rs`",
+                        "`missing = src/bin/missing.rs`",
+                    ]
+                ),
+            )
+            report = self.validator.ValidationReport(root)
+            self.validator.validate_registered_entrypoints(root, report)
+
+        self.assertEqual(
+            [(issue["code"], issue["path"]) for issue in report.errors],
+            [("entrypoint.target_unresolved", "Cargo.toml")],
+        )
+        self.assertIn("`missing = src/bin/missing.rs`", report.errors[0]["message"])
+        self.assertEqual(
+            [(issue["code"], issue["path"]) for issue in report.warnings],
+            [("docs.entrypoint_registration_missing", "docs/CURRENT_STATE.md")],
+        )
+        self.assertIn("`explicit = src/custom.rs`", report.warnings[0]["message"])
+
+    def test_cargo_legacy_bin_can_fall_back_to_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "package"\n[[bin]]\nname = "cli"\n',
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            write_doc(root / "docs" / "CURRENT_STATE.md", "Current state", "`cli = src/main.rs`")
+            report = self.validator.ValidationReport(root)
+            self.validator.validate_registered_entrypoints(root, report)
+
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.warnings, [])
+
+    def test_cli_reports_unresolved_node_entrypoint_and_missing_documentation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                '{"bin": {"tool": "missing.js"}}', encoding="utf-8"
+            )
+            (root / "pyproject.toml").write_text(
+                '[project.scripts]\npython-tool = "python_cli:cli"\n', encoding="utf-8"
+            )
+            (root / "python_cli.py").write_text("def cli():\n    pass\n", encoding="utf-8")
+            write_doc(
+                root / "docs" / "CURRENT_STATE.md",
+                "Current state",
+                "`python-tool = python_cli:cli`",
+            )
+            payload = self.run_validator(root)
+
+        target_errors = [
+            issue for issue in payload["errors"] if issue["code"] == "entrypoint.target_unresolved"
+        ]
+        self.assertEqual([issue["path"] for issue in target_errors], ["package.json"])
+        self.assertIn(
+            ("docs.entrypoint_registration_missing", "docs/CURRENT_STATE.md"),
+            [(issue["code"], issue.get("path")) for issue in payload["warnings"]],
+        )
+
+    def test_cli_checks_all_entrypoint_targets_without_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for manifest, contents in {
+                "pyproject.toml": '[project.scripts]\npython-tool = "missing:cli"\n',
+                "package.json": '{"bin": {"node-tool": "missing.js"}}',
+                "Cargo.toml": '[[bin]]\nname = "rust-tool"\npath = "missing.rs"\n',
+            }.items():
+                (root / manifest).write_text(contents, encoding="utf-8")
+
+            payload = self.run_validator(root)
+
+        self.assertCountEqual(
+            [
+                issue["path"]
+                for issue in payload["errors"]
+                if issue["code"] == "entrypoint.target_unresolved"
+            ],
+            ["pyproject.toml", "package.json", "Cargo.toml"],
+        )
+        doc_warnings = [
+            (issue["code"], issue["path"])
+            for issue in payload["warnings"]
+            if issue["code"].startswith("docs.")
+        ]
+        self.assertEqual(doc_warnings, [("docs.missing", "docs")])
+
+    def test_all_entrypoints_check_only_existing_documentation_surfaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registrations = {
+                "pyproject.toml": (
+                    '[project.scripts]\npython-tool = "python_cli:cli"\n',
+                    "python_cli.py",
+                    "def cli():\n    pass\n",
+                ),
+                "package.json": ('{"bin": {"node-tool": "cli.js"}}', "cli.js", ""),
+                "Cargo.toml": (
+                    '[[bin]]\nname = "rust-tool"\npath = "cli.rs"\n',
+                    "cli.rs",
+                    "fn main() {}\n",
+                ),
+            }
+            for manifest, (contents, target, source) in registrations.items():
+                (root / manifest).write_text(contents, encoding="utf-8")
+                (root / target).write_text(source, encoding="utf-8")
+            for surface in ("docs/CURRENT_STATE.md", "docs/repo-map/ENTRYPOINTS.md"):
+                with self.subTest(surface=surface):
+                    write_doc(root / surface, "Entrypoints", "No registrations listed.")
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_registered_entrypoints(root, report)
+                    self.assertEqual(report.errors, [])
+                    self.assertEqual(
+                        [(issue["code"], issue["path"]) for issue in report.warnings],
+                        [("docs.entrypoint_registration_missing", surface)] * 3,
+                    )
+                    (root / surface).unlink()
+
+    def test_non_python_entrypoint_rejects_targets_outside_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            root = parent / "repo"
+            root.mkdir()
+            (parent / "outside.js").write_text("", encoding="utf-8")
+            (root / "package.json").write_text(
+                '{"bin": {"tool": "../outside.js"}}', encoding="utf-8"
+            )
+            write_doc(root / "docs" / "CURRENT_STATE.md", "Current state")
+            report = self.validator.ValidationReport(root)
+            self.validator.validate_registered_entrypoints(root, report)
+
+        self.assertEqual(
+            [issue["code"] for issue in report.errors], ["entrypoint.target_unresolved"]
+        )
+        self.assertEqual(
+            [(issue["code"], issue["path"]) for issue in report.warnings],
+            [("docs.entrypoint_registration_missing", "docs/CURRENT_STATE.md")],
+        )
+
+    def test_invalid_non_python_manifests_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for package, cargo in (
+                ("{broken JSON", "[[broken TOML"),
+                ("[]", "[bin]\nname = 1"),
+                ('{"bin": {"tool": 42}}', "bin = [1, {}]"),
+            ):
+                with self.subTest(package=package, cargo=cargo):
+                    (root / "package.json").write_text(package, encoding="utf-8")
+                    (root / "Cargo.toml").write_text(cargo, encoding="utf-8")
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_registered_entrypoints(root, report)
+                    self.assertEqual(report.errors, [])
+                    self.assertEqual(report.warnings, [])
+
+    def test_implementation_links_follow_ast_visible_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "impl.py").write_text(
+                "def fn():\n    pass\n", encoding="utf-8"
+            )
+            (root / "pkg" / "mod.py").write_text(
+                '"""Documentation: def docstring_only(): pass"""\n'
+                "# def comment_only(): pass\n"
+                "from .impl import fn\n"
+                "CALLABLE = lambda: None\n"
+                "class Service:\n"
+                "    async def run(self):\n"
+                "        def nested_only():\n"
+                "            pass\n",
+                encoding="utf-8",
+            )
+            contract = root / "intelligence" / "manifests" / "actions.yaml"
+            for symbol in ("Service.run", "fn", "CALLABLE"):
+                with self.subTest(symbol=symbol):
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_implementation_link(
+                        f"pkg.mod:{symbol}", report, contract
+                    )
+                    self.assertEqual(report.errors, [])
+
+            for symbol in (
+                "docstring_only", "comment_only", "nested_only", "Service.run.nested_only"
+            ):
+                with self.subTest(symbol=symbol):
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_implementation_link(
+                        f"pkg.mod:{symbol}", report, contract
+                    )
+                    self.assertEqual(
+                        [issue["code"] for issue in report.errors], ["impl.symbol_missing"]
+                    )
+
+    def test_empty_starter_manifests_do_not_require_pyyaml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            self.validator, "yaml", None
+        ):
+            root = Path(tmp)
+            manifest = root / "starter.yaml"
+            metadata = (
+                "metadata:\n"
+                "  status: Active\n"
+                "  source_of_truth: false\n"
+                "  # A comment can be preserved from the template.\n"
+                "  last_updated: 2026-12-15\n"
+                '  purpose: "Starter manifest."\n'
+            )
+            for key in ("terms", "actions", "entities", "datasets", "capabilities"):
+                with self.subTest(key=key):
+                    manifest.write_text(f"{metadata}\n{key}: []\n", encoding="utf-8")
+                    report = self.validator.ValidationReport(root)
+                    self.assertEqual(
+                        self.validator.load_list_section(manifest, key, report), []
+                    )
+                    self.assertEqual(report.errors, [])
+
+            for payload in (
+                f"{metadata}\nactions:\n  - key: real-action\n",
+                f"{metadata}\nactions: []\nother: true\n",
+                f"{metadata}\nactions: []\nactions: []\n",
+                f"{metadata.replace('2026-12-15', '2026-99-99')}\nactions: []\n",
+            ):
+                with self.subTest(payload=payload):
+                    manifest.write_text(payload, encoding="utf-8")
+                    report = self.validator.ValidationReport(root)
+                    self.assertIsNone(
+                        self.validator.load_list_section(manifest, "actions", report)
+                    )
+                    self.assertEqual(
+                        [issue["code"] for issue in report.errors], ["yaml.missing_dependency"]
+                    )
+
+    def test_multilanguage_changes_trigger_docs_and_code_map_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "repo-map").mkdir(parents=True)
+            changed = root / "changed-files.txt"
+            for extension in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".go"):
+                with self.subTest(extension=extension):
+                    changed.write_text(f"src/source{extension}\n", encoding="utf-8")
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_changed_files(root, changed, report)
+                    self.assertEqual(
+                        [issue["code"] for issue in report.warnings],
+                        ["drift.docs_sync_missing"],
+                    )
+
+            changed.write_text(
+                "app/site.js\nweb/worker.mjs\ncore/runtime.ts\nsrc/lib.rs\n", encoding="utf-8"
+            )
+            report = self.validator.ValidationReport(root)
+            self.validator.validate_changed_files(root, changed, report)
+            self.assertEqual(
+                [issue["code"] for issue in report.warnings],
+                ["drift.docs_sync_missing", "drift.repo_map_code_map_missing"],
+            )
+
+            changed.write_text(
+                "schema.sql\nconfig.yml\ntests/test.js\nwiki/example.ts\n", encoding="utf-8"
+            )
+            report = self.validator.ValidationReport(root)
+            self.validator.validate_changed_files(root, changed, report)
+            self.assertEqual(
+                [issue["code"] for issue in report.warnings], ["drift.docs_sync_missing"]
+            )
+
+    def test_legacy_dependency_scan_prunes_build_and_hidden_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".fixture"
+            root.mkdir()
+            live = root / "legacy_live.py"
+            live.write_text("", encoding="utf-8")
+            (root / "legacy_ignored.py").write_text("", encoding="utf-8")
+            (root / "entry.py").write_text("import legacy_live\n", encoding="utf-8")
+            src = root / "src"
+            src.mkdir()
+            for directory in ("node_modules", "target", ".venv", ".hidden", "build"):
+                ignored_dir = src / directory
+                ignored_dir.mkdir()
+                (ignored_dir / "importer.py").write_text(
+                    "from legacy_ignored import unused\n", encoding="utf-8"
+                )
+
+            self.assertEqual(self.validator.collect_live_legacy_dependencies(root), [live])
 
     def test_poetry_table_gui_script_and_dotted_target_are_supported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
