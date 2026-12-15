@@ -11,6 +11,13 @@ from typing import Any
 import uuid
 
 
+_MAX_SAFE_TIMING_INT = (1 << 53) - 1
+
+
+def _safe_timing_int(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_SAFE_TIMING_INT
+
+
 def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
     """Persist only display metrics, never candidate lists or document bodies."""
     summary = {}
@@ -37,6 +44,41 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
         keys = ("general", "email", "wiki", "raw")
         if all(type(source_scope.get(k)) is bool for k in keys):
             summary["sourceScope"] = {k: source_scope[k] for k in keys}
+    timings = usage.get("timings")
+    if isinstance(timings, dict):
+        clean_timings: dict[str, Any] = {}
+        for key in ("totalMs", "ttftMs"):
+            if _safe_timing_int(timings.get(key)):
+                clean_timings[key] = timings[key]
+        nodes = timings.get("nodes")
+        if isinstance(nodes, dict):
+            clean_nodes = {
+                key: nodes[key]
+                for key in ("classify_query", "hybrid_retrieve", "read_and_expand", "synthesize_answer", "verify_citations")
+                if _safe_timing_int(nodes.get(key))
+            }
+            if clean_nodes:
+                clean_timings["nodes"] = clean_nodes
+        channels = timings.get("channels")
+        if isinstance(channels, dict):
+            clean_channels: dict[str, dict[str, Any]] = {}
+            for key in ("inventory", "onnx", "fts", "scan", "fusion"):
+                entry = channels.get(key)
+                if not isinstance(entry, dict):
+                    continue
+                item: dict[str, Any] = {}
+                for num_key in ("durationMs", "hits", "docs", "total", "scanned"):
+                    if _safe_timing_int(entry.get(num_key)):
+                        item[num_key] = entry[num_key]
+                for bool_key in ("active", "limited", "pprBridge"):
+                    if type(entry.get(bool_key)) is bool:
+                        item[bool_key] = entry[bool_key]
+                if item:
+                    clean_channels[key] = item
+            if clean_channels:
+                clean_timings["channels"] = clean_channels
+        if clean_timings:
+            summary["timings"] = clean_timings
     return summary
 
 

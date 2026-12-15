@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 from typing import Any, Callable
 import unicodedata
 
@@ -114,6 +115,7 @@ class SearchResult:
     limited: bool = False
     warnings: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    channel_timings: dict[str, dict[str, Any]] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +389,21 @@ class WikiBootstrapBinding:
         except Exception as exc:
             return {**status, "state": "unavailable", "reason": str(exc)}
         return {**status, "available": True, "state": "ready", "reason": None}
+
+    @classmethod
+    def is_semantic_configured(cls, workspace_root: Path) -> bool:
+        if disabled(workspace_root):
+            return False
+        mod = cls._load_module(workspace_root)
+        if mod is None:
+            return False
+        try:
+            config = mod.resolve_onnx_config(workspace_root, argparse.Namespace())
+            model_path = getattr(config, "model_path", None) or getattr(config, "onnx_model", None)
+            tokenizer_path = getattr(config, "tokenizer_path", None) or getattr(config, "onnx_tokenizer", None)
+            return bool(model_path and tokenizer_path)
+        except Exception:
+            return False
 
     @classmethod
     def query_semantic(
@@ -844,13 +861,22 @@ class UnifiedRetrieval:
         mixed = profile["id"] == "ko_mixed"
         extra_hits: set[str] = set()
         passages: dict[str, PassageRef] = {}
+        t_onnx = time.perf_counter()
         if lexical_only:
             semantic_hits, sem_warnings = {}, []
+            onnx_active = False
         else:
             semantic_hits, sem_warnings = self._probe_semantic_candidates(
                 query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
                 "wiki" if self.mode == "project" else scope, extra_hits, allowed_paths=allowed_paths,
             )
+            onnx_active = bool(query.strip()) and not disabled(self.workspace_root) and (
+                bool(semantic_hits)
+                or bool(sem_warnings)
+                or self._semantic_search_fn is not None
+                or WikiBootstrapBinding.is_semantic_configured(self.workspace_root)
+            )
+        onnx_ms = max(0, int(round((time.perf_counter() - t_onnx) * 1000)))
         if mixed:
             # Choose the lexical policy from the leading source types. Both
             # source types remain eligible throughout the single ranking pass.
@@ -886,7 +912,9 @@ class UnifiedRetrieval:
         if precise:
             lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
         probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
+        t_fts = time.perf_counter()
         sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit, allowed_paths=allowed_paths)
+        fts_ms = max(0, int(round((time.perf_counter() - t_fts) * 1000)))
         warnings.extend(sem_warnings)
 
         # File names are already in the inventory. An explicitly named file
@@ -928,6 +956,7 @@ class UnifiedRetrieval:
         doc_chars: dict[str, int] = {}
         adjacency: dict[str, set[str]] = {}
         scanned_count = 0
+        t_scan = time.perf_counter()
 
         for rel in scan_paths:
             path = inv[rel]
@@ -1015,11 +1044,26 @@ class UnifiedRetrieval:
                     lexical_score=score,
                 )
 
+        scan_ms = max(0, int(round((time.perf_counter() - t_scan) * 1000)))
+        channel_timings: dict[str, dict[str, Any]] = {
+            "onnx": {"durationMs": onnx_ms, "hits": len(semantic_hits), "active": onnx_active},
+            "fts": {"durationMs": fts_ms, "hits": len(sqlite_hits)},
+            "scan": {
+                "durationMs": scan_ms,
+                "hits": len(lexical_candidates),
+                "scanned": scanned_count,
+                "total": len(ordered_paths),
+                "limited": scan_limited,
+            },
+        }
         # Local full-text scanning is separate from SQL/vector candidate discovery
         # and from the much smaller LLM excerpt budget.
         trace.update(scanCount=scanned_count, scanTotal=len(ordered_paths), scanLimit=max_scan_files)
         if not terms:
+            t_rank = time.perf_counter()
             ranked_list = sorted(lexical_candidates.values(), key=lambda item: (-item.score, item.path))
+            rank_ms = max(0, int(round((time.perf_counter() - t_rank) * 1000)))
+            channel_timings["fusion"] = {"durationMs": rank_ms, "hits": min(len(ranked_list), limit), "pprBridge": False}
             if len(ranked_list) > limit:
                 limited = True
             return SearchResult(
@@ -1038,8 +1082,10 @@ class UnifiedRetrieval:
                 warnings=warnings,
                 metadata={**trace, "fusionMode": "lexical_only", "onnxUsed": False, "scanLimited": scan_limited,
                           "candidateChars": {c.path: doc_chars[c.path] for c in ranked_list[:limit]}},
+                channel_timings=channel_timings,
             )
 
+        t_rank = time.perf_counter()
         if local and policy.bm25 and not precise:
             for path, relevance in local.bm25().items():
                 candidate = lexical_candidates[path]
@@ -1073,6 +1119,12 @@ class UnifiedRetrieval:
             ppr_min_confidence=policy.bridge_ratio,
             scr_floor_ratio=policy.anchor_floor,
         )
+        rank_ms = max(0, int(round((time.perf_counter() - t_rank) * 1000)))
+        channel_timings["fusion"] = {
+            "durationMs": rank_ms,
+            "hits": len(outcome.candidates),
+            "pprBridge": bool(outcome.ppr_bridge_path),
+        }
 
         # Offline diagnostics see only paths, after ranking. Never expose
         # the full candidate pool to the UI or persist it in chat records.
@@ -1118,7 +1170,13 @@ class UnifiedRetrieval:
             "missingEntities": outcome.missing_matched_entities,
             "scrSwaps": outcome.scr_swaps,
         }
-        return SearchResult(candidates=candidates, limited=limited, warnings=warnings, metadata=meta)
+        return SearchResult(
+            candidates=candidates,
+            limited=limited,
+            warnings=warnings,
+            metadata=meta,
+            channel_timings=channel_timings,
+        )
 
     def _resolve_raw_link_targets(
         self,

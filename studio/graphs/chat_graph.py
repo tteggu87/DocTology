@@ -4,7 +4,8 @@ from __future__ import annotations
 from dataclasses import replace
 import re
 import threading
-from typing import Any, Iterator, TypedDict
+import time
+from typing import Any, Callable, Iterator, TypedDict
 from urllib.error import HTTPError
 import uuid
 
@@ -38,6 +39,10 @@ _REASONING_REJECTION = re.compile(r"^LLM HTTP error: status (?:400|422)\b")
 
 class CancelledError(RuntimeError):
     """Raised when a graph execution is cooperatively cancelled."""
+
+
+def _elapsed_ms(start: float) -> int:
+    return max(0, int(round((time.perf_counter() - start) * 1000)))
 
 
 def _path_in_scope(path: str, scope: dict[str, bool], legacy_email_targets: set[str]) -> bool:
@@ -157,16 +162,33 @@ class WikiChatGraph:
         ctx = self._active_runs[lg_state["run_id"]]
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
+        t0 = time.perf_counter()
         self._emit(GraphEvent("node_start", {"node": "classify_query"}))
         self.classify_query(state)
-        self._emit(GraphEvent("node_end", {"node": "classify_query", "intent": state.intent}))
+        ms = _elapsed_ms(t0)
+        timings = state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})
+        timings.setdefault("nodes", {})["classify_query"] = ms
+        source_scope = normalize_source_scope(ctx.get("source_scope"))
+        self._emit(
+            GraphEvent(
+                "node_end",
+                {
+                    "node": "classify_query",
+                    "intent": state.intent,
+                    "durationMs": ms,
+                    **({"sourceScope": dict(source_scope)} if not is_full_source_scope(source_scope) else {}),
+                },
+            )
+        )
         return {"intent": state.intent}
 
     def _lg_hybrid_retrieve(self, lg_state: _ChatLGState) -> dict[str, Any]:
         ctx = self._active_runs[lg_state["run_id"]]
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
+        t0 = time.perf_counter()
         self._emit(GraphEvent("node_start", {"node": "hybrid_retrieve"}))
+        t_inv = time.perf_counter()
         full_inv = self.retrieval.inventory()
         source_scope = normalize_source_scope(ctx.get("source_scope"))
         ctx["full_inventory"] = full_inv
@@ -191,6 +213,7 @@ class WikiChatGraph:
             ctx["history"] = _filter_history_for_scope(history, source_scope, legacy_email_targets)
             ctx["inventory"] = self._scoped_inventory(full_inv, source_scope, legacy_email_targets)
             state.retrieval_usage["sourceScope"] = dict(source_scope)
+        inv_ms = _elapsed_ms(t_inv)
         ctx["scoped_empty"] = not is_full_source_scope(source_scope) and len(ctx["inventory"]) == 0
         state, retrieve_events = self.hybrid_retrieve(
             state,
@@ -199,31 +222,65 @@ class WikiChatGraph:
             inventory=ctx["inventory"],
             source_scope=source_scope,
             full_inventory=ctx["full_inventory"],
+            inventory_ms=inv_ms,
         )
         for ev in retrieve_events:
             self._emit(ev)
-        self._emit(GraphEvent("node_end", {"node": "hybrid_retrieve"}))
+        ms = _elapsed_ms(t0)
+        timings = state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})
+        timings.setdefault("nodes", {})["hybrid_retrieve"] = ms
+        self._emit(
+            GraphEvent(
+                "node_end",
+                {
+                    "node": "hybrid_retrieve",
+                    "durationMs": ms,
+                    "candidateCount": len(state.candidate_paths),
+                    "lanes": dict(state.retrieval_usage.get("lanes") or {}),
+                    "channels": dict(timings.get("channels") or {}),
+                },
+            )
+        )
         return {"candidate_paths": list(state.candidate_paths)}
 
     def _lg_read_and_expand(self, lg_state: _ChatLGState) -> dict[str, Any]:
         ctx = self._active_runs[lg_state["run_id"]]
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
+        t0 = time.perf_counter()
         self._emit(GraphEvent("node_start", {"node": "read_and_expand"}))
-        state, excerpts, read_events = self.read_and_expand(
-            state, cancel_event=ctx["cancel_event"], hints=ctx["hints"], inventory=ctx.pop("inventory"),
+        state, excerpts, _read_events = self.read_and_expand(
+            state,
+            cancel_event=ctx["cancel_event"],
+            hints=ctx["hints"],
+            inventory=ctx.pop("inventory"),
+            emit=self._emit,
         )
         ctx["excerpts"] = excerpts
-        for ev in read_events:
-            self._emit(ev)
-        self._emit(GraphEvent("node_end", {"node": "read_and_expand", "readDocs": state.budget.used_docs}))
+        ms = _elapsed_ms(t0)
+        timings = state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})
+        timings.setdefault("nodes", {})["read_and_expand"] = ms
+        self._emit(
+            GraphEvent(
+                "node_end",
+                {
+                    "node": "read_and_expand",
+                    "readDocs": state.budget.used_docs,
+                    "totalChars": state.budget.used_chars,
+                    "durationMs": ms,
+                    "wikilinkAdded": int((state.retrieval_usage.get("lanes") or {}).get("wikilink", 0)),
+                },
+            )
+        )
         return {"read_docs": state.budget.used_docs}
 
     def _lg_synthesize_answer(self, lg_state: _ChatLGState) -> dict[str, Any]:
         ctx = self._active_runs[lg_state["run_id"]]
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
+        t0 = time.perf_counter()
         self._emit(GraphEvent("node_start", {"node": "synthesize_answer"}))
+        synth_stats: dict[str, Any] = {}
         for ev in self.synthesize_answer(
             state,
             ctx["excerpts"],
@@ -231,18 +288,44 @@ class WikiChatGraph:
             cancel_event=ctx["cancel_event"],
             reasoning_effort=ctx["reasoning_effort"],
             scoped_empty=bool(ctx.get("scoped_empty")),
+            status_callback=lambda info: self._emit(GraphEvent("llm_status", info)),
+            stats=synth_stats,
         ):
             self._emit(ev)
-        self._emit(GraphEvent("node_end", {"node": "synthesize_answer"}))
+        ms = _elapsed_ms(t0)
+        timings = state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})
+        timings.setdefault("nodes", {})["synthesize_answer"] = ms
+        ttft_ms = synth_stats.get("ttftMs")
+        if isinstance(ttft_ms, int):
+            timings["ttftMs"] = ttft_ms
+        self._emit(
+            GraphEvent(
+                "node_end",
+                {
+                    "node": "synthesize_answer",
+                    "durationMs": ms,
+                    **({"ttftMs": ttft_ms} if isinstance(ttft_ms, int) else {}),
+                    "tokenChars": len(state.draft_answer),
+                    "recovered": bool(synth_stats.get("recovered")),
+                    "evidenceStatus": (state.retrieval_usage.get("evidenceCheck") or {}).get("status", "sufficient"),
+                },
+            )
+        )
         return {"draft_answer": state.draft_answer}
 
     def _lg_verify_citations(self, lg_state: _ChatLGState) -> dict[str, Any]:
         ctx = self._active_runs[lg_state["run_id"]]
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
+        t0 = time.perf_counter()
         self._emit(GraphEvent("node_start", {"node": "verify_citations"}))
         provisional = state.draft_answer
         self.verify_citations(state, ctx["excerpts"])
+        ms = _elapsed_ms(t0)
+        timings = state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})
+        timings.setdefault("nodes", {})["verify_citations"] = ms
+        total_ms = _elapsed_ms(ctx.get("started", t0))
+        timings["totalMs"] = total_ms
         self._emit(
             GraphEvent(
                 "citations",
@@ -254,7 +337,18 @@ class WikiChatGraph:
                 },
             )
         )
-        self._emit(GraphEvent("node_end", {"node": "verify_citations"}))
+        self._emit(
+            GraphEvent(
+                "node_end",
+                {
+                    "node": "verify_citations",
+                    "durationMs": ms,
+                    "verifiedCount": len(state.verified_citations),
+                    "invalidatedCount": len(state.invalidated_citations),
+                    "totalMs": total_ms,
+                },
+            )
+        )
         return {"status": state.status}
 
     def classify_query(self, state: ChatState) -> ChatState:
@@ -284,10 +378,12 @@ class WikiChatGraph:
         inventory: DocumentInventory | None = None,
         source_scope: dict[str, bool] | None = None,
         full_inventory: DocumentInventory | None = None,
+        inventory_ms: int | None = None,
     ) -> tuple[ChatState, list[GraphEvent]]:
         events: list[GraphEvent] = []
         scope_cfg = normalize_source_scope(source_scope)
         if inventory is None:
+            t_inv = time.perf_counter()
             full_inv = self.retrieval.inventory() if full_inventory is None else full_inventory
             if is_full_source_scope(scope_cfg):
                 inv = full_inv
@@ -296,6 +392,8 @@ class WikiChatGraph:
                 inv = self._scoped_inventory(full_inv, scope_cfg, legacy_email_targets)
                 history = _filter_history_for_scope(history, scope_cfg, legacy_email_targets)
                 state.retrieval_usage["sourceScope"] = dict(scope_cfg)
+            if inventory_ms is None:
+                inventory_ms = _elapsed_ms(t_inv)
         else:
             inv = inventory
             full_inv = inv if full_inventory is None else full_inventory
@@ -373,6 +471,15 @@ class WikiChatGraph:
             state.retrieval_usage["missingEntities"] = list(meta["missingEntities"])
         if bridge_paths:
             state.retrieval_usage["bridgePaths"] = bridge_paths
+        channels: dict[str, dict[str, Any]] = {}
+        if inventory_ms is not None:
+            channels["inventory"] = {"durationMs": inventory_ms, "docs": len(inv), "total": len(full_inv)}
+        raw_channels = getattr(result, "channel_timings", None) or meta.get("channelTimings")
+        if isinstance(raw_channels, dict):
+            for key, entry in raw_channels.items():
+                if isinstance(entry, dict):
+                    channels[key] = dict(entry)
+        state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})["channels"] = channels
         state.retrieval_usage["candidateCount"] = len(state.candidate_paths)
         state.budget.used_calls += 1
         events.append(
@@ -383,6 +490,11 @@ class WikiChatGraph:
                     "intent": state.intent,
                     "candidateCount": len(state.candidate_paths),
                     "candidates": list(state.candidate_paths),
+                    "lanes": dict(lanes),
+                    "channels": channels,
+                    **({"onnxUsed": bool(meta["onnxUsed"])} if "onnxUsed" in meta else {}),
+                    **({"searchProfileLabel": meta["searchProfileLabel"]} if meta.get("searchProfileLabel") else {}),
+                    **({"fusionMode": meta["fusionMode"]} if meta.get("fusionMode") else {}),
                 },
             )
         )
@@ -395,6 +507,7 @@ class WikiChatGraph:
         cancel_event: threading.Event | None = None,
         hints: dict[str, str | PassageRef] | None = None,
         inventory: DocumentInventory | None = None,
+        emit: Callable[[GraphEvent], None] | None = None,
     ) -> tuple[ChatState, dict[str, ReadReceipt], list[GraphEvent]]:
         events: list[GraphEvent] = []
         excerpts: dict[str, ReadReceipt] = {}
@@ -432,6 +545,7 @@ class WikiChatGraph:
                 focused=not balanced and not excerpts,
             )
             state.budget.used_calls += 1
+            t_doc = time.perf_counter()
             try:
                 if rel.startswith("raw/") and rel.lower().endswith(".extracted.md"):
                     issues = extraction_issues(self.retrieval.workspace_root, rel, allow_legacy_preview=True)
@@ -449,25 +563,35 @@ class WikiChatGraph:
             except (OSError, ValueError) as exc:
                 state.warnings.append(f"문서 읽기 생략 ({rel}): {exc}")
                 continue
+            self._check_cancel(cancel_event)
+            doc_ms = _elapsed_ms(t_doc)
 
             state.budget.used_docs += 1
             state.budget.used_chars += receipt.length
             state.retrieval_usage["readCalls"] = int(state.retrieval_usage.get("readCalls", 0)) + 1
             excerpts[rel] = receipt
             state.read_receipts.append(receipt.to_pointer_dict())
-            events.append(
-                GraphEvent(
-                    "tool_call",
-                    {
-                        "tool": "read_document",
-                        "path": rel,
-                        "sha256": receipt.sha256,
-                        "chars": receipt.length,
-                        "allowance": per_doc_limit,
-                        "sources": sources.get(rel, []),
-                    },
-                )
+            planned_docs = min(state.budget.max_docs, state.budget.used_docs + len(queue))
+            read_event = GraphEvent(
+                "tool_call",
+                {
+                    "tool": "read_document",
+                    "path": rel,
+                    "sha256": receipt.sha256,
+                    "chars": receipt.length,
+                    "allowance": per_doc_limit,
+                    "sources": sources.get(rel, []),
+                    "durationMs": doc_ms,
+                    "index": state.budget.used_docs,
+                    "planned": planned_docs,
+                },
             )
+            events.append(read_event)
+            if emit is not None:
+                try:
+                    emit(read_event)
+                except Exception:
+                    pass
             lanes = state.retrieval_usage.setdefault(
                 "lanes", {"onnx": 0, "fts": 0, "scan": 0, "ppr_bridge": 0, "wikilink": 0}
             )
@@ -535,6 +659,8 @@ class WikiChatGraph:
         reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
         scoped_empty: bool = False,
+        status_callback: Callable[[dict[str, Any]], None] | None = None,
+        stats: dict[str, Any] | None = None,
     ) -> Iterator[GraphEvent]:
         self._check_cancel(cancel_event)
         check = assess_evidence(state.query, excerpts, history=history, intent=state.intent)
@@ -572,10 +698,37 @@ class WikiChatGraph:
             model=state.model,
             reasoning_effort=reasoning_effort,
             cancel_check=cancel_fn,
+            status_callback=status_callback,
+        )
+        t_llm = time.perf_counter()
+        yield GraphEvent(
+            "llm_status",
+            {
+                "phase": "waiting_first_token",
+                "model": (state.model or getattr(self.llm, "default_model", "") or "").strip(),
+                "docCount": len(excerpts),
+                "contextChars": sum(r.length for r in excerpts.values()),
+            },
         )
         chunks: list[str] = []
+        leading_ws: list[str] = []
+        first_token_seen = False
         for token in self.llm.stream(request):
             self._check_cancel(cancel_event)
+            if not token:
+                continue
+            if not first_token_seen:
+                if not token.strip():
+                    leading_ws.append(token)
+                    continue
+                first_token_seen = True
+                if stats is not None:
+                    stats["ttftMs"] = _elapsed_ms(t_llm)
+                if leading_ws:
+                    prefix = "".join(leading_ws)
+                    leading_ws.clear()
+                    chunks.append(prefix)
+                    yield GraphEvent("token", {"text": prefix, "provisional": True})
             chunks.append(token)
             yield GraphEvent("token", {"text": token, "provisional": True})
         state.draft_answer = "".join(chunks)
@@ -585,6 +738,16 @@ class WikiChatGraph:
         self._check_cancel(cancel_event)
         meta = self.llm.last_stream_meta()
         diagnostic = f"finishReason={meta.get('finishReason')}, sawReasoning={meta.get('sawReasoning')}"
+        if stats is not None:
+            stats["recovered"] = True
+        yield GraphEvent(
+            "llm_status",
+            {
+                "phase": "recovering_empty",
+                "finishReason": meta.get("finishReason"),
+                "sawReasoning": bool(meta.get("sawReasoning")),
+            },
+        )
         try:
             state.draft_answer = self._recover_empty_answer(request)
         except LLMCancelledError:
@@ -597,6 +760,8 @@ class WikiChatGraph:
         if not state.draft_answer.strip():
             state.status = "failed"
             raise RuntimeError(f"모델 서버가 복구 요청에도 빈 본문을 반환했습니다 ({diagnostic}).")
+        if stats is not None and "ttftMs" not in stats:
+            stats["ttftMs"] = _elapsed_ms(t_llm)
         yield GraphEvent("token", {"text": state.draft_answer, "provisional": True})
 
     def _recover_empty_answer(self, request: LLMRequest) -> str:
@@ -712,7 +877,8 @@ class WikiChatGraph:
         self._active_runs[run_id] = {"state": state, "excerpts": {}, "history": history, "hints": {},
                                      "cancel_event": cancel_event,
                                      "reasoning_effort": reasoning_effort,
-                                     "source_scope": normalize_source_scope(source_scope)}
+                                     "source_scope": normalize_source_scope(source_scope),
+                                     "started": time.perf_counter()}
         try:
             for event in self.compiled_graph.stream({"run_id": run_id}, stream_mode="custom"):
                 if isinstance(event, GraphEvent):

@@ -51,6 +51,16 @@ class LLMRequest:
     max_tokens: int = 16384
     reasoning_effort: str | None = None  # None inherits the default model's setting; "" omits controls.
     cancel_check: Callable[[], bool] | None = None
+    status_callback: Callable[[dict[str, Any]], None] | None = None
+
+
+def _emit_status(callback: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
+    if callback is None:
+        return
+    try:
+        callback(payload)
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,10 +362,13 @@ class _RateLimiter:
         cancel_check: Callable[[], bool] | None = None,
         *,
         abort_check: Callable[[], bool] | None = None,
+        on_wait: Callable[[float], None] | None = None,
     ) -> int:
         effective_rpm, effective_tpm = self._effective_limits(base_url)
         base_interval = (60.0 / effective_rpm) if effective_rpm > 0.0 else 0.0
         capped_tokens = min(estimated_tokens, effective_tpm) if effective_tpm > 0 else estimated_tokens
+        was_waiting = False
+        last_notified_delay: float | None = None
 
         while True:
             if cancel_check is not None and cancel_check():
@@ -399,8 +412,26 @@ class _RateLimiter:
                         self._last_dispatch = now
                     if effective_rpm > 0.0 or effective_tpm > 0 or spacing > 0.0:
                         self._window.append([res_id, now, capped_tokens])
-                    return res_id
+                    acquired = True
+                else:
+                    acquired = False
 
+            if acquired:
+                if was_waiting and on_wait is not None:
+                    try:
+                        on_wait(0.0)
+                    except Exception:
+                        pass
+                return res_id
+
+            if on_wait is not None and delay >= 0.25:
+                if last_notified_delay is None or delay > last_notified_delay + 0.5 or abs(delay - last_notified_delay) >= 2.0:
+                    was_waiting = True
+                    last_notified_delay = delay
+                    try:
+                        on_wait(delay)
+                    except Exception:
+                        pass
             _sleep_cancellable(delay, cancel_check, wake_cond=self._cond, abort_check=abort_check)
 
     def release(self, res_id: int) -> None:
@@ -700,8 +731,23 @@ class OpenAICompatibleClient:
         def abort_check() -> bool:
             return self._is_generation_stale(generation)
 
+        def on_limiter_wait(wait_sec: float) -> None:
+            if wait_sec <= 0.0:
+                _emit_status(request.status_callback, {"phase": "resumed"})
+            else:
+                _emit_status(
+                    request.status_callback,
+                    {"phase": "rate_limit_wait", "waitSeconds": round(wait_sec, 1)},
+                )
+
         while True:
-            res_id = limiter.acquire(base_url, est_tokens, request.cancel_check, abort_check=abort_check)
+            res_id = limiter.acquire(
+                base_url,
+                est_tokens,
+                request.cancel_check,
+                abort_check=abort_check,
+                on_wait=on_limiter_wait if request.status_callback is not None else None,
+            )
             try:
                 resp = urlopen(http_req, timeout=self.timeout)
                 return resp, http_req, limiter, res_id
@@ -717,6 +763,17 @@ class OpenAICompatibleClient:
                     ):
                         exc.close()
                         rate_limit_attempts += 1
+                        _emit_status(
+                            request.status_callback,
+                            {
+                                "phase": "rate_limit",
+                                "status": 429,
+                                "attempt": rate_limit_attempts,
+                                "maxRetries": self.max_retries_429,
+                                "waitSeconds": round(delay, 1),
+                                **({"retryAfter": round(retry_after, 1)} if retry_after is not None else {}),
+                            },
+                        )
                         _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
                         continue
                     raise _provider_error(exc, http_req) from None
@@ -731,6 +788,16 @@ class OpenAICompatibleClient:
                             else min(15.0, (1.0 * (2 ** transient_attempts)) + random.uniform(0.1, 0.5))
                         )
                         transient_attempts += 1
+                        _emit_status(
+                            request.status_callback,
+                            {
+                                "phase": "retry",
+                                "status": exc.code,
+                                "attempt": transient_attempts,
+                                "maxRetries": self.max_retries_transient,
+                                "waitSeconds": round(delay, 1),
+                            },
+                        )
                         _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
                         continue
                     raise _provider_error(exc, http_req) from None
@@ -741,6 +808,16 @@ class OpenAICompatibleClient:
                 if transient_attempts < self.max_retries_transient and not abort_check():
                     delay = min(10.0, (1.0 * (2 ** transient_attempts)) + random.uniform(0.1, 0.5))
                     transient_attempts += 1
+                    _emit_status(
+                        request.status_callback,
+                        {
+                            "phase": "retry",
+                            "reason": "connection",
+                            "attempt": transient_attempts,
+                            "maxRetries": self.max_retries_transient,
+                            "waitSeconds": round(delay, 1),
+                        },
+                    )
                     _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
                     continue
                 reason = exc.reason if isinstance(exc, URLError) else str(exc)

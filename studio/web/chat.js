@@ -2,13 +2,136 @@
  * Conversations list, empty-state truss animation, live chat trace, and SSE chat streaming.
  */
 
-const NODE_LABELS = {
-  classify_query: "분류",
-  hybrid_retrieve: "검색",
-  read_and_expand: "읽기",
-  synthesize_answer: "작성",
-  verify_citations: "검증",
+const CHAT_GRAPH_NODES = [
+  { key: "classify_query", label: "질의 분류", short: "분류" },
+  { key: "hybrid_retrieve", label: "하이브리드 검색", short: "검색" },
+  { key: "read_and_expand", label: "본문 읽기", short: "읽기" },
+  { key: "synthesize_answer", label: "답변 생성", short: "생성" },
+  { key: "verify_citations", label: "인용 검증", short: "검증" },
+];
+
+const NODE_LABELS = Object.fromEntries(CHAT_GRAPH_NODES.map(item => [item.key, item.short]));
+
+const INTENT_LABELS = {
+  lookup: "조회",
+  overview: "개요",
+  source_check: "출처 확인",
 };
+
+const CHANNEL_ORDER = ["inventory", "onnx", "fts", "scan", "fusion"];
+
+const CHANNEL_LABELS = {
+  inventory: "목록 수집",
+  onnx: "ONNX 벡터",
+  fts: "SQLite FTS",
+  scan: "본문 스캔",
+  fusion: "융합·그래프",
+};
+
+const SOURCE_TAG_LABELS = {
+  onnx_semantic: "벡터",
+  vault_wiki_fts: "FTS",
+  vault_raw_fts: "FTS",
+  sqlite_literal: "FTS",
+  sqlite_metadata: "FTS",
+  lexical_scan: "스캔",
+  graph_bridge: "브리지",
+  wikilink: "위키링크",
+  prior_citation: "이전 인용",
+  overview: "개요",
+};
+
+function formatDurationMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function formatCharsShort(chars) {
+  if (!Number.isFinite(chars) || chars <= 0) return "";
+  if (chars >= 1000) return `${(chars / 1000).toFixed(1)}k자`;
+  return `${chars.toLocaleString("ko-KR")}자`;
+}
+
+function channelResultText(key, entry) {
+  if (!entry || typeof entry !== "object") return "";
+  if (key === "inventory") {
+    const docs = entry.docs ?? 0;
+    const total = entry.total;
+    if (Number.isFinite(total) && total !== docs) return `${docs}/${total}건`;
+    return `${docs}건`;
+  }
+  if (key === "onnx") {
+    if (entry.active === false) return "비활성";
+    return `${entry.hits ?? 0}건`;
+  }
+  if (key === "fts") return `${entry.hits ?? 0}건`;
+  if (key === "scan") {
+    const scanned = entry.scanned ?? 0;
+    const hits = entry.hits ?? 0;
+    return `${scanned}건 스캔 · ${hits}매칭${entry.limited ? " (상한)" : ""}`;
+  }
+  if (key === "fusion") {
+    return `${entry.hits ?? 0}건${entry.pprBridge ? " +PPR" : ""}`;
+  }
+  return "";
+}
+
+function buildChannelChips(channels, element) {
+  const entries = CHANNEL_ORDER
+    .filter(key => Boolean(channels && channels[key] && typeof channels[key] === "object"))
+    .map(key => [key, channels[key]]);
+  if (!entries.length) return null;
+
+  const totalMs = entries.reduce((sum, [, entry]) => sum + (Number.isFinite(entry.durationMs) ? entry.durationMs : 0), 0);
+  let slowestKey = "";
+  let slowestMs = -1;
+  for (const [key, entry] of entries) {
+    const ms = Number.isFinite(entry.durationMs) ? entry.durationMs : -1;
+    if (ms > slowestMs) {
+      slowestMs = ms;
+      slowestKey = key;
+    }
+  }
+
+  const wrap = element("div", null, "chat-dag-channels");
+  wrap.append(element("div", "검색 채널별 결과 · 소요 시간", "chat-dag-section-label"));
+  const grid = element("div", null, "chat-dag-channel-grid");
+  for (const [key, entry] of entries) {
+    const chip = element("div", null, "chat-dag-channel-chip");
+    chip.dataset.channel = key;
+    if (key === "onnx" && entry.active === false) {
+      chip.dataset.inactive = "true";
+    }
+    const ms = entry.durationMs;
+    const isSlow = Number.isFinite(ms) && (
+      ms >= 250 || (totalMs >= 80 && key === slowestKey && ms >= totalMs * 0.5)
+    );
+    if (isSlow) chip.dataset.slow = "true";
+    chip.append(
+      element("span", CHANNEL_LABELS[key] || key, "chat-dag-channel-name"),
+      element("span", channelResultText(key, entry), "chat-dag-channel-hits"),
+      element("span", Number.isFinite(ms) ? formatDurationMs(ms) : "-", "chat-dag-channel-time"),
+    );
+    grid.append(chip);
+  }
+  wrap.append(grid);
+  return wrap;
+}
+
+function summarizeSourceTags(sources) {
+  if (!Array.isArray(sources) || !sources.length) return "";
+  const tags = [];
+  for (const raw of sources) {
+    const label = SOURCE_TAG_LABELS[raw] || raw;
+    if (label && !tags.includes(label)) tags.push(label);
+  }
+  return tags.slice(0, 2).join("·");
+}
 
 export function createChatController({
   $,
@@ -41,6 +164,7 @@ export function createChatController({
   let deleteTarget;
   const deleting = new Set();
   let disposeTrussFn = null;
+  let disposeActiveTraceFn = null;
   let chatRequest = 0;
 
   function renderConversationList() {
@@ -311,45 +435,451 @@ export function createChatController({
     syncTruss();
   }
 
-  function traceSummary(readPaths, receipts) {
-    const details = element("details", null, "chat-trace-summary");
-    const paths = [...new Set(readPaths)];
-    details.append(element("summary", `검색 완료 · 문서 ${paths.length}개 읽음 · 검증 인용 ${receipts.length}개`));
-    const list = element("ul");
-    for (const path of paths) {
-      const row = element("li");
-      row.append(actionButton(path, () => openDocument(path), "read-path"));
-      list.append(row);
+  function buildCompletedHeadline({ totalMs, nodeMs, ttftMs, readCount, verifiedCount }) {
+    const parts = [];
+    parts.push(Number.isFinite(totalMs) ? `완료 ${formatDurationMs(totalMs)}` : "검색 완료");
+    if (Number.isFinite(nodeMs?.hybrid_retrieve)) {
+      parts.push(`검색 ${formatDurationMs(nodeMs.hybrid_retrieve)}`);
     }
-    if (paths.length) details.append(list);
-    else details.append(element("p", "읽은 문서가 없습니다."));
+    if (Number.isFinite(readCount)) {
+      const readDur = Number.isFinite(nodeMs?.read_and_expand) ? `(${formatDurationMs(nodeMs.read_and_expand)})` : "";
+      parts.push(`읽기 ${readCount}건${readDur}`);
+    }
+    if (Number.isFinite(nodeMs?.synthesize_answer)) {
+      const ttft = Number.isFinite(ttftMs) ? `(첫 토큰 ${formatDurationMs(ttftMs)})` : "";
+      parts.push(`생성 ${formatDurationMs(nodeMs.synthesize_answer)}${ttft}`);
+    }
+    if (Number.isFinite(verifiedCount)) {
+      parts.push(`인용 ${verifiedCount}건`);
+    }
+    return parts.join(" · ");
+  }
+
+  function traceSummary(readPaths, receipts, usage) {
+    const paths = [...new Set(readPaths || [])];
+    const verifiedCount = Array.isArray(receipts) ? receipts.length : 0;
+    const timings = usage?.timings;
+
+    const details = element("details", null, "chat-dag-trace chat-trace-summary");
+    details.dataset.state = "done";
+
+    const summary = element("summary", null, "chat-dag-summary");
+    const headlineText = timings && (timings.nodes || timings.channels || Number.isFinite(timings.totalMs))
+      ? buildCompletedHeadline({
+          totalMs: timings.totalMs,
+          nodeMs: timings.nodes,
+          ttftMs: timings.ttftMs,
+          readCount: paths.length,
+          verifiedCount,
+        })
+      : `검색 완료 · 문서 ${paths.length}개 읽음 · 검증 인용 ${verifiedCount}개`;
+    summary.append(
+      element("span", null, "chat-dag-dot"),
+      element("span", headlineText, "chat-dag-headline"),
+      element("span", Number.isFinite(timings?.totalMs) ? formatDurationMs(timings.totalMs) : "", "chat-dag-total"),
+      element("span", null, "chat-dag-chevron"),
+    );
+    details.append(summary);
+
+    const body = element("div", null, "chat-dag-body");
+    if (timings?.nodes && Object.keys(timings.nodes).length) {
+      const nodesRow = element("div", null, "chat-dag-nodes");
+      for (const spec of CHAT_GRAPH_NODES) {
+        const ms = timings.nodes[spec.key];
+        const card = element("div", null, "chat-dag-node");
+        card.dataset.node = spec.key;
+        card.dataset.status = Number.isFinite(ms) ? "done" : "pending";
+        const head = element("div", null, "chat-dag-node-head");
+        head.append(
+          element("span", null, "chat-dag-node-dot"),
+          element("span", spec.label, "chat-dag-node-label"),
+          element("span", Number.isFinite(ms) ? formatDurationMs(ms) : "-", "chat-dag-node-time"),
+        );
+        card.append(head);
+        if (spec.key === "synthesize_answer" && Number.isFinite(timings.ttftMs)) {
+          card.append(element("div", `첫 토큰 ${formatDurationMs(timings.ttftMs)}`, "chat-dag-node-meta"));
+        }
+        nodesRow.append(card);
+      }
+      body.append(nodesRow);
+    }
+
+    const channelStrip = buildChannelChips(timings?.channels, element);
+    if (channelStrip) body.append(channelStrip);
+
+    const feed = element("div", null, "chat-dag-feed");
+    if (paths.length) {
+      feed.append(element("div", `읽은 문서 (${paths.length})`, "chat-dag-section-label"));
+      const list = element("ul", null, "chat-dag-doc-list");
+      for (const path of paths) {
+        const row = element("li", null, "chat-dag-doc-item");
+        row.append(actionButton(path, () => openDocument(path), "read-path"));
+        list.append(row);
+      }
+      feed.append(list);
+    } else {
+      feed.append(element("p", "읽은 문서가 없습니다.", "chat-dag-empty"));
+    }
+    body.append(feed);
+    details.append(body);
     return details;
   }
 
   function liveChatTrace(host) {
-    const steps = ["질의 분석 · 하이브리드 검색", "문서 읽는 중", "답변 생성 중"].map(label => {
-      const step = element("div", null, "trace-step");
-      step.append(element("span", label), element("small"));
-      return step;
+    disposeActiveTraceFn?.();
+
+    const startedAt = performance.now();
+    let userToggled = false;
+    let disposed = false;
+    let activeNode = null;
+    let activeNodeStartedAt = null;
+    let llmWaitStartedAt = null;
+    let inBackoffWait = false;
+    let firstTokenReceived = false;
+    let ttftMs = null;
+    let readCount = 0;
+    let totalReadChars = 0;
+    let plannedReads = 0;
+    const nodeMs = {};
+    let latestChannels = null;
+
+    const details = element("details", null, "chat-dag-trace");
+    details.open = true;
+    details.dataset.state = "running";
+
+    const summary = element("summary", null, "chat-dag-summary");
+    const dot = element("span", null, "chat-dag-dot");
+    dot.setAttribute("aria-hidden", "true");
+    const headline = element("span", "답변 준비 중 · 질의 분류 대기…", "chat-dag-headline");
+    const totalClock = element("span", "0.0s", "chat-dag-total");
+    const chevron = element("span", null, "chat-dag-chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    summary.append(dot, headline, totalClock, chevron);
+    summary.addEventListener("click", () => { userToggled = true; });
+    summary.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") userToggled = true;
     });
-    host.replaceChildren(...steps);
-    let candidates;
-    function phase(index) {
-      steps.forEach((step, i) => { step.dataset.status = i === index ? "running" : i < index ? "done" : "pending"; });
+
+    const body = element("div", null, "chat-dag-body");
+    const nodesRow = element("div", null, "chat-dag-nodes");
+    const nodeUi = new Map();
+    for (const spec of CHAT_GRAPH_NODES) {
+      const card = element("div", null, "chat-dag-node");
+      card.dataset.node = spec.key;
+      card.dataset.status = "pending";
+      const head = element("div", null, "chat-dag-node-head");
+      const nodeDot = element("span", null, "chat-dag-node-dot");
+      nodeDot.setAttribute("aria-hidden", "true");
+      const label = element("span", spec.label, "chat-dag-node-label");
+      const timeEl = element("span", "대기", "chat-dag-node-time");
+      head.append(nodeDot, label, timeEl);
+      const metaEl = element("div", "", "chat-dag-node-meta");
+      card.append(head, metaEl);
+      nodesRow.append(card);
+      nodeUi.set(spec.key, { card, timeEl, metaEl, label: spec.label });
     }
-    phase(0);
+
+    const channelHost = element("div", null, "chat-dag-channels-host");
+    const feed = element("div", null, "chat-dag-feed");
+    const statusFeed = element("div", null, "chat-dag-status-log");
+    const docListLabel = element("div", "", "chat-dag-section-label hidden");
+    const docList = element("ul", null, "chat-dag-doc-list");
+    feed.append(statusFeed, docListLabel, docList);
+
+    body.append(nodesRow, channelHost, feed);
+    details.append(summary, body);
+    host.replaceChildren(details);
+
+    function appendStatusLine(text, tone = "info") {
+      const row = element("div", text, "chat-dag-status-line");
+      row.dataset.tone = tone;
+      statusFeed.append(row);
+      while (statusFeed.children.length > 6) statusFeed.firstElementChild.remove();
+    }
+
+    function refreshStreamingHeadline() {
+      const prepParts = [];
+      if (Number.isFinite(nodeMs.hybrid_retrieve)) prepParts.push(`검색 ${formatDurationMs(nodeMs.hybrid_retrieve)}`);
+      if (readCount > 0) {
+        const rd = Number.isFinite(nodeMs.read_and_expand) ? ` ${formatDurationMs(nodeMs.read_and_expand)}` : "";
+        prepParts.push(`읽기 ${readCount}건${rd}`);
+      }
+      if (Number.isFinite(ttftMs)) prepParts.push(`첫 토큰 ${formatDurationMs(ttftMs)}`);
+      headline.textContent = prepParts.length
+        ? `답변 작성 중 · ${prepParts.join(" · ")}`
+        : "답변 작성 중…";
+    }
+
+    function renderChannels(channels) {
+      if (!channels || typeof channels !== "object") return;
+      latestChannels = channels;
+      const strip = buildChannelChips(channels, element);
+      if (strip) channelHost.replaceChildren(strip);
+    }
+
+    const tick = setInterval(() => {
+      if (disposed) return;
+      const now = performance.now();
+      totalClock.textContent = formatDurationMs(now - startedAt);
+      if (activeNode && activeNodeStartedAt !== null) {
+        const ui = nodeUi.get(activeNode);
+        if (ui) ui.timeEl.textContent = formatDurationMs(now - activeNodeStartedAt);
+      }
+      if (activeNode === "synthesize_answer" && llmWaitStartedAt !== null && !firstTokenReceived && !inBackoffWait) {
+        const waited = formatDurationMs(now - llmWaitStartedAt);
+        const ui = nodeUi.get("synthesize_answer");
+        if (ui) ui.metaEl.textContent = `첫 토큰 대기 ${waited}`;
+        headline.textContent = `답변 준비 중 · LLM 첫 토큰 대기 (${waited})`;
+      }
+    }, 100);
+
+    function stopClock() {
+      if (disposed) return;
+      disposed = true;
+      clearInterval(tick);
+      if (disposeActiveTraceFn === abortOrDispose) disposeActiveTraceFn = null;
+    }
+
+    function markFailed(message, { stopped = false } = {}) {
+      if (disposed && details.dataset.state !== "running") return;
+      stopClock();
+      const totalMs = Math.round(performance.now() - startedAt);
+      details.dataset.state = stopped ? "stopped" : "error";
+      totalClock.textContent = formatDurationMs(totalMs);
+      if (activeNode) {
+        const ui = nodeUi.get(activeNode);
+        if (ui) {
+          ui.card.dataset.status = stopped ? "stopped" : "error";
+          if (activeNodeStartedAt !== null) {
+            ui.timeEl.textContent = formatDurationMs(performance.now() - activeNodeStartedAt);
+          }
+        }
+      }
+      const activeLabel = activeNode ? nodeUi.get(activeNode)?.label : "";
+      headline.textContent = stopped
+        ? `답변 생성 중지${activeLabel ? ` (${activeLabel} 단계)` : ""}`
+        : `답변 생성 실패${activeLabel ? ` (${activeLabel} 단계)` : ""}`;
+      if (message && !stopped) appendStatusLine(message, "error");
+      if (!userToggled) details.open = true;
+    }
+
+    function abortOrDispose(markStopped = false) {
+      if (markStopped && details.dataset.state === "running") {
+        markFailed("", { stopped: true });
+      } else {
+        stopClock();
+      }
+    }
+    disposeActiveTraceFn = abortOrDispose;
+
     return {
-      retrieved(count) {
-        candidates = count;
-        steps[0].lastChild.textContent = `${count}건 탐색`;
+      nodeStart(nodeName) {
+        if (disposed) return;
+        const ui = nodeUi.get(nodeName);
+        if (!ui) return;
+        activeNode = nodeName;
+        activeNodeStartedAt = performance.now();
+        ui.card.dataset.status = "running";
+        ui.timeEl.textContent = "0ms";
+        if (nodeName === "classify_query") {
+          headline.textContent = "답변 준비 중 · 질의 분류 중…";
+        } else if (nodeName === "hybrid_retrieve") {
+          headline.textContent = "답변 준비 중 · 하이브리드 검색 실행 중…";
+        } else if (nodeName === "read_and_expand") {
+          headline.textContent = "답변 준비 중 · 관련 문서 읽는 중…";
+        } else if (nodeName === "synthesize_answer") {
+          headline.textContent = "답변 준비 중 · 근거 확인 중…";
+          ui.metaEl.textContent = "근거 확인 중";
+        } else if (nodeName === "verify_citations") {
+          headline.textContent = "답변 마무리 · 인용 근거 검증 중…";
+        }
       },
-      read(path, count) {
-        phase(1);
-        const counter = candidates >= count ? `${count}/${candidates}` : count;
-        steps[1].lastChild.textContent = `읽음 ${counter} · ${path.split("/").pop()}`;
-        steps[1].lastChild.title = path;
+      nodeEnd(nodeName, payload = {}) {
+        if (disposed) return;
+        const ui = nodeUi.get(nodeName);
+        if (!ui) return;
+        const ms = Number.isFinite(payload.durationMs)
+          ? payload.durationMs
+          : (activeNode === nodeName && activeNodeStartedAt !== null ? Math.round(performance.now() - activeNodeStartedAt) : 0);
+        nodeMs[nodeName] = ms;
+        ui.card.dataset.status = "done";
+        ui.timeEl.textContent = formatDurationMs(ms);
+        if (activeNode === nodeName) {
+          activeNode = null;
+          activeNodeStartedAt = null;
+        }
+        if (nodeName === "classify_query") {
+          const intentLabel = INTENT_LABELS[payload.intent] || payload.intent || "조회";
+          ui.metaEl.textContent = intentLabel;
+        } else if (nodeName === "hybrid_retrieve") {
+          const count = payload.candidateCount ?? 0;
+          ui.metaEl.textContent = `후보 ${count}건`;
+          if (payload.channels) renderChannels(payload.channels);
+        } else if (nodeName === "read_and_expand") {
+          const docs = payload.readDocs ?? readCount;
+          const charsText = formatCharsShort(payload.totalChars ?? totalReadChars);
+          const linkNote = payload.wikilinkAdded ? ` · 링크+${payload.wikilinkAdded}` : "";
+          ui.metaEl.textContent = `${docs}건${charsText ? " · " + charsText : ""}${linkNote}`;
+        } else if (nodeName === "synthesize_answer") {
+          inBackoffWait = false;
+          if (Number.isFinite(payload.ttftMs)) ttftMs = payload.ttftMs;
+          const metaParts = [];
+          if (payload.evidenceStatus === "insufficient") {
+            metaParts.push("근거 부족 · 모델 미호출");
+          } else {
+            if (Number.isFinite(ttftMs)) metaParts.push(`첫 토큰 ${formatDurationMs(ttftMs)}`);
+            if (payload.recovered) metaParts.push("자동 복구");
+            else if (payload.tokenChars) metaParts.push(formatCharsShort(payload.tokenChars));
+          }
+          ui.metaEl.textContent = metaParts.join(" · ") || "완료";
+        } else if (nodeName === "verify_citations") {
+          const verified = payload.verifiedCount ?? 0;
+          const invalidated = payload.invalidatedCount ?? 0;
+          ui.metaEl.textContent = invalidated ? `검증 ${verified} · 제외 ${invalidated}` : `검증 ${verified}건`;
+        }
       },
-      writing() { phase(2); },
+      retrieved(payload) {
+        if (disposed) return;
+        const count = payload.candidateCount ?? payload.candidates?.length ?? 0;
+        const ui = nodeUi.get("hybrid_retrieve");
+        if (ui) ui.metaEl.textContent = `후보 ${count}건`;
+        if (payload.channels) renderChannels(payload.channels);
+        if (payload.searchProfileLabel) {
+          appendStatusLine(`검색 완료 · 후보 ${count}건 (${payload.searchProfileLabel})`, "info");
+        }
+      },
+      read(payload) {
+        if (disposed) return;
+        const path = payload.path;
+        if (!path) return;
+        readCount += 1;
+        if (Number.isFinite(payload.chars)) totalReadChars += payload.chars;
+        if (Number.isFinite(payload.planned) && payload.planned > plannedReads) {
+          plannedReads = payload.planned;
+        }
+        const ui = nodeUi.get("read_and_expand");
+        const progress = plannedReads >= readCount ? `${readCount}/${plannedReads}건` : `${readCount}건`;
+        const fileName = path.split("/").pop();
+        if (ui) ui.metaEl.textContent = `${progress} · ${fileName}`;
+        headline.textContent = `답변 준비 중 · 본문 읽기 (${progress}) · ${fileName}`;
+
+        docListLabel.classList.remove("hidden");
+        docListLabel.textContent = `읽은 문서 (${readCount})`;
+        const row = element("li", null, "chat-dag-doc-item");
+        const btn = actionButton(path, () => openDocument(path), "read-path");
+        const meta = element("span", null, "chat-dag-doc-meta");
+        const bits = [];
+        const srcTag = summarizeSourceTags(payload.sources);
+        if (srcTag) bits.push(srcTag);
+        if (Number.isFinite(payload.chars)) bits.push(formatCharsShort(payload.chars));
+        if (Number.isFinite(payload.durationMs)) bits.push(formatDurationMs(payload.durationMs));
+        meta.textContent = bits.join(" · ");
+        row.append(btn, meta);
+        docList.append(row);
+      },
+      llmStatus(payload = {}) {
+        if (disposed) return;
+        const ui = nodeUi.get("synthesize_answer");
+        if (payload.phase === "waiting_first_token") {
+          inBackoffWait = false;
+          llmWaitStartedAt = performance.now();
+          headline.textContent = "답변 준비 중 · LLM 첫 토큰 대기 중…";
+          if (ui) ui.metaEl.textContent = "첫 토큰 대기 중";
+          const docs = payload.docCount ?? readCount;
+          const chars = formatCharsShort(payload.contextChars ?? totalReadChars);
+          const modelNote = payload.model ? ` · ${payload.model}` : "";
+          appendStatusLine(`LLM 요청 전송 · 문서 ${docs}건${chars ? " (" + chars + ")" : ""}${modelNote}`, "info");
+        } else if (payload.phase === "resumed") {
+          inBackoffWait = false;
+          if (llmWaitStartedAt === null) llmWaitStartedAt = performance.now();
+          const waited = formatDurationMs(performance.now() - llmWaitStartedAt);
+          headline.textContent = `답변 준비 중 · LLM 첫 토큰 대기 (${waited})`;
+          if (ui) ui.metaEl.textContent = `첫 토큰 대기 ${waited}`;
+          appendStatusLine("속도 제한 대기 종료 · LLM 응답 대기 재개", "info");
+        } else if (payload.phase === "rate_limit_wait") {
+          inBackoffWait = true;
+          const wait = payload.waitSeconds ? `${payload.waitSeconds}s` : "잠시";
+          const msg = `속도 제한 페이싱 대기 중 (약 ${wait})`;
+          headline.textContent = `답변 준비 중 · ${msg}`;
+          if (ui) ui.metaEl.textContent = `대기 ${wait}`;
+          appendStatusLine(msg, "warn");
+        } else if (payload.phase === "rate_limit") {
+          inBackoffWait = true;
+          const wait = payload.waitSeconds ? `${payload.waitSeconds}s` : "잠시";
+          const msg = `429 속도 제한 감지 · 재시도 ${payload.attempt || 1}/${payload.maxRetries || "?"} (${wait} 대기)`;
+          headline.textContent = `답변 준비 중 · ${msg}`;
+          if (ui) ui.metaEl.textContent = `429 재시도 (${wait})`;
+          appendStatusLine(msg, "warn");
+        } else if (payload.phase === "retry") {
+          inBackoffWait = true;
+          const wait = payload.waitSeconds ? `${payload.waitSeconds}s` : "잠시";
+          const why = payload.status ? `HTTP ${payload.status}` : "연결 오류";
+          const msg = `${why} 재시도 ${payload.attempt || 1}/${payload.maxRetries || "?"} (${wait} 대기)`;
+          headline.textContent = `답변 준비 중 · ${msg}`;
+          if (ui) ui.metaEl.textContent = `재시도 (${wait})`;
+          appendStatusLine(msg, "warn");
+        } else if (payload.phase === "recovering_empty") {
+          inBackoffWait = true;
+          const reason = payload.sawReasoning ? "추론 출력만 반환됨" : "빈 스트림 감지";
+          const msg = `${reason} → 추론 강도를 낮춰 자동 복구 시도 중…`;
+          headline.textContent = `답변 준비 중 · 자동 복구 중…`;
+          if (ui) ui.metaEl.textContent = "자동 복구 중";
+          appendStatusLine(msg, "warn");
+        }
+      },
+      firstToken() {
+        if (disposed || firstTokenReceived) return;
+        firstTokenReceived = true;
+        inBackoffWait = false;
+        if (llmWaitStartedAt !== null && ttftMs === null) {
+          ttftMs = Math.max(0, Math.round(performance.now() - llmWaitStartedAt));
+        }
+        const ui = nodeUi.get("synthesize_answer");
+        if (ui && Number.isFinite(ttftMs)) {
+          ui.metaEl.textContent = `첫 토큰 ${formatDurationMs(ttftMs)} · 작성 중`;
+        }
+        refreshStreamingHeadline();
+        if (!userToggled) details.open = false;
+      },
+      finish({ readPaths = [], receipts = [], usage = null } = {}) {
+        stopClock();
+        const timings = usage?.timings || {};
+        if (timings.nodes) {
+          for (const [key, ms] of Object.entries(timings.nodes)) {
+            if (Number.isFinite(ms)) {
+              nodeMs[key] = ms;
+              const ui = nodeUi.get(key);
+              if (ui) {
+                ui.card.dataset.status = "done";
+                ui.timeEl.textContent = formatDurationMs(ms);
+              }
+            }
+          }
+        }
+        if (timings.channels && !latestChannels) renderChannels(timings.channels);
+        else if (timings.channels) renderChannels(timings.channels);
+        if (Number.isFinite(timings.ttftMs)) ttftMs = timings.ttftMs;
+        const totalMs = Number.isFinite(timings.totalMs) ? timings.totalMs : Math.round(performance.now() - startedAt);
+        const uniqueReadCount = [...new Set(readPaths)].length;
+        const verifiedCount = Array.isArray(receipts) ? receipts.length : 0;
+
+        details.dataset.state = "done";
+        totalClock.textContent = formatDurationMs(totalMs);
+        headline.textContent = buildCompletedHeadline({
+          totalMs,
+          nodeMs,
+          ttftMs,
+          readCount: uniqueReadCount,
+          verifiedCount,
+        });
+        if (!uniqueReadCount && !docList.children.length) {
+          docListLabel.classList.add("hidden");
+          feed.append(element("p", "읽은 문서가 없습니다.", "chat-dag-empty"));
+        }
+        if (!userToggled) details.open = false;
+      },
+      fail: markFailed,
+      dispose: stopClock,
     };
   }
 
@@ -396,7 +926,7 @@ export function createChatController({
         }
       });
       trace = element("div", null, "chat-run-trace");
-      if (content && readPaths) trace.append(traceSummary(readPaths, receipts));
+      if (content && readPaths) trace.append(traceSummary(readPaths, receipts, usage));
       box.append(trace);
       actions = element("div", null, "msg-actions");
       actions.hidden = !content;
@@ -431,6 +961,7 @@ export function createChatController({
 
   async function loadConversation(convId) {
     const request = ++chatRequest;
+    disposeActiveTraceFn?.(true);
     state.activeAbort?.abort();
     state.isStreaming = false;
     state.activeScanPaths.clear();
@@ -471,10 +1002,12 @@ export function createChatController({
     if (!query.trim() || state.activeAbort) return;
 
     const request = ++chatRequest;
+    const chat = $("chat-messages");
+    const followAtStart = nearChatBottom(chat);
     appendMessageElement("user", query);
     const assistantUi = appendMessageElement("assistant", "");
     const trace = liveChatTrace(assistantUi.trace);
-    const chat = $("chat-messages");
+    if (followAtStart) chat.scrollTop = chat.scrollHeight;
 
     state.activeScanPaths.clear();
     state.isStreaming = true;
@@ -496,6 +1029,7 @@ export function createChatController({
 
     let completed = false;
     let accumulated = "";
+    let sawVisibleToken = false;
     let verifiedReceipts = [];
     let invalidated = [];
     let retrievalUsage = null;
@@ -560,11 +1094,18 @@ export function createChatController({
         if (request !== chatRequest) return;
         if (eventType === "node_start" && payload.node) {
           updateNodePill(payload.node, "running");
+          trace.nodeStart(payload.node);
         } else if (eventType === "node_end" && payload.node) {
           updateNodePill(payload.node, "done");
+          trace.nodeEnd(payload.node, payload);
+        } else if (eventType === "llm_status") {
+          const follow = nearChatBottom(chat);
+          trace.llmStatus(payload);
+          if (follow) jumpChat(true);
         } else if (eventType === "token" && payload.text) {
-          if (!accumulated) {
-            trace.writing();
+          if (!sawVisibleToken && payload.text.trim()) {
+            sawVisibleToken = true;
+            trace.firstToken();
             assistantUi.bodyEl.classList.add("is-streaming");
           }
           accumulated += payload.text;
@@ -573,7 +1114,7 @@ export function createChatController({
         } else if (eventType === "tool_call" && state.isStreaming) {
           const follow = nearChatBottom(chat);
           if (payload.tool === "hybrid_retrieve") {
-            trace.retrieved(payload.candidateCount ?? payload.candidates?.length ?? 0);
+            trace.retrieved(payload);
             for (const candidate of payload.candidates || []) {
               const path = typeof candidate === "string" ? candidate : candidate?.path;
               if (path) state.activeScanPaths.add(path);
@@ -582,7 +1123,7 @@ export function createChatController({
             state.activeScanPaths.add(payload.path);
             const paths = assistantUi.evidence.readPaths;
             if (!paths.includes(payload.path)) paths.push(payload.path);
-            trace.read(payload.path, paths.length);
+            trace.read(payload);
           }
           renderGraphPanel();
           if (follow) jumpChat(true);
@@ -614,7 +1155,11 @@ export function createChatController({
       cancelPaint();
       assistantUi.bodyEl.classList.remove("is-streaming");
       assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || "(응답이 비어 있습니다.)", verifiedReceipts));
-      assistantUi.trace.replaceChildren(traceSummary(assistantUi.evidence.readPaths, verifiedReceipts));
+      trace.finish({
+        readPaths: assistantUi.evidence.readPaths,
+        receipts: verifiedReceipts,
+        usage: retrievalUsage,
+      });
       if (verifiedReceipts.length) {
         assistantUi.box.append(citationRow(verifiedReceipts));
       }
@@ -644,11 +1189,12 @@ export function createChatController({
     } catch (err) {
       if (request !== chatRequest) return;
       const stopped = err.name === "AbortError";
-      assistantUi.trace.textContent = stopped ? "답변 생성 중지" : "답변 생성 실패";
+      trace.fail(err.message, { stopped });
       assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || (stopped ? "사용자가 생성을 중지했습니다." : err.message), verifiedReceipts));
       assistantUi.actions.hidden = !accumulated;
       if (!stopped) showToast(err.message, "error");
     } finally {
+      trace.dispose();
       cancelPaint();
       assistantUi.bodyEl.classList.remove("is-streaming");
       if (request === chatRequest && state.isStreaming) finishScan();
@@ -664,6 +1210,7 @@ export function createChatController({
 
   function newConversation() {
     destroyMiniLooms();
+    disposeActiveTraceFn?.(true);
     ++chatRequest;
     state.activeAbort?.abort();
     state.isStreaming = false;
