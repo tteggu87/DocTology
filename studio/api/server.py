@@ -144,9 +144,7 @@ class StudioServerApp:
         self._outlook_factory = outlook_factory
         self._outlook_lock = threading.Lock()
         self._raw_board_cache_lock = threading.Lock()
-        self._raw_board_cache: dict[
-            str, tuple[tuple[int, int, int, int, int], dict[str, Any] | None, str]
-        ] = {}
+        self._raw_board_cache: dict[str, tuple[Any, ...]] = {}
 
     def invalidate_raw_board_cache(self) -> None:
         with self._raw_board_cache_lock:

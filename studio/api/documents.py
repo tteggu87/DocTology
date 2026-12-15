@@ -28,6 +28,7 @@ from studio.core.extractors import (
     CONVERTIBLE_SOURCE_EXTS,
     TEXT_SOURCE_EXTS,
     companion_extracted_relpath,
+    extraction_identity,
     parse_original_source_meta,
 )
 from studio.core.gates import file_digest, validate_source_path
@@ -38,7 +39,13 @@ if TYPE_CHECKING:
     from studio.api.server import StudioServerApp
 
 _PREVIEW_CHARS = 24_000
+_RAW_BOARD_CACHE_MAX = 4096
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _trust_stat_only_cache() -> bool:
+    """Python 3.12+ Windows st_ctime_ns is creation time, so stat tuples alone cannot detect restored-mtime edits."""
+    return os.name != "nt"
 _RAW_MIME = {
     ".hwp": "application/x-hwp",
     ".hwpx": "application/hwp+zip",
@@ -327,6 +334,46 @@ def _read_raw_meta_and_digest(fpath: Path) -> tuple[dict[str, Any] | None, str]:
     return parse_original_source_meta(head_text), f"sha256:{hasher.hexdigest()}"
 
 
+def _extraction_cache_key(
+    root: Path, relative: str,
+) -> tuple[tuple[int, int, int, int, int] | None, str] | None:
+    """Stat + extractor-version key for a companion pair; None for plain raw files."""
+    suffix = ".extracted.md"
+    if not relative.lower().endswith(suffix):
+        return None
+    original = relative[: -len(suffix)]
+    ext = Path(original).suffix.lower()
+    if ext not in CONVERTIBLE_SOURCE_EXTS:
+        return None
+    parts = Path(relative).parts
+    if not parts or parts[0] != "raw" or ".." in parts or "\\" in relative:
+        return None
+    cur = root
+    for part in parts:
+        cur /= part
+        if cur.is_symlink():
+            return None
+    source = root / original
+    orig_stat: tuple[int, int, int, int, int] | None = None
+    try:
+        if not source.is_symlink():
+            info = source.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                orig_stat = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        orig_stat = None
+    return orig_stat, extraction_identity(ext)
+
+
+def _copy_details(details: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(details)
+    if "extractionWarnings" in copied and isinstance(copied["extractionWarnings"], list):
+        copied["extractionWarnings"] = list(copied["extractionWarnings"])
+    if "extractionIssues" in copied and isinstance(copied["extractionIssues"], list):
+        copied["extractionIssues"] = list(copied["extractionIssues"])
+    return copied
+
+
 def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
     """Scan raw/ sources and correlate live SHA-256 with stored wiki_ingest runs."""
     if app.mode != "wiki":
@@ -344,9 +391,23 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
     outcomes_fn = _server_attr("source_outcomes", source_outcomes)
     read_meta_fn = _server_attr("_read_raw_meta_and_digest", _read_raw_meta_and_digest)
     outcomes = outcomes_fn(app.workspace_root, app.store)
-    with app._raw_board_cache_lock:
-        cache_snapshot = dict(app._raw_board_cache)
-    new_cache_entries: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any] | None, str]] = {}
+    # Python 3.12+ Windows st_ctime_ns is creation time, not POSIX ctime; bypass stat-only hits on Windows.
+    trust_stat_only = _trust_stat_only_cache()
+    if trust_stat_only:
+        with app._raw_board_cache_lock:
+            cache_snapshot = dict(app._raw_board_cache)
+    else:
+        cache_snapshot = {}
+    new_cache_entries: dict[
+        str,
+        tuple[
+            tuple[int, int, int, int, int],
+            tuple[tuple[int, int, int, int, int] | None, str] | None,
+            dict[str, Any] | None,
+            str,
+            dict[str, Any],
+        ],
+    ] = {}
     seen_rels: set[str] = set()
     items: list[dict[str, Any]] = []
     for dirpath, dirnames, filenames in os.walk(raw_dir, followlinks=False):
@@ -364,13 +425,33 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 stat_key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                cached = cache_snapshot.get(rel)
+                extra_key = _extraction_cache_key(app.workspace_root, rel) if trust_stat_only else None
+                cached = cache_snapshot.get(rel) if trust_stat_only else None
                 if cached is not None and cached[0] == stat_key:
-                    _, cached_meta, live_sha = cached
+                    _, cached_extra_key, cached_meta, live_sha, cached_details = cached
                     meta = dict(cached_meta) if cached_meta is not None else None
+                    if cached_extra_key == extra_key:
+                        details = _copy_details(cached_details)
+                    else:
+                        details = _extraction_details(app.workspace_root, rel, meta)
+                        new_cache_entries[rel] = (
+                            stat_key,
+                            extra_key,
+                            dict(meta) if meta is not None else None,
+                            live_sha,
+                            _copy_details(details),
+                        )
                 else:
                     meta, live_sha = read_meta_fn(fpath)
-                    new_cache_entries[rel] = (stat_key, dict(meta) if meta is not None else None, live_sha)
+                    details = _extraction_details(app.workspace_root, rel, meta)
+                    if trust_stat_only:
+                        new_cache_entries[rel] = (
+                            stat_key,
+                            extra_key,
+                            dict(meta) if meta is not None else None,
+                            live_sha,
+                            _copy_details(details),
+                        )
                 size = info.st_size
                 seen_rels.add(rel)
             except OSError:
@@ -378,7 +459,6 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
 
             outcome = outcomes.get(rel)
             board_status = outcome.status(live_sha) if outcome else "new"
-            details = _extraction_details(app.workspace_root, rel, meta)
             if details.get("extractionIssues"):
                 board_status = "needs_review"
             receipt = outcome.receipt if outcome else {}
@@ -405,11 +485,18 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
             )
 
     with app._raw_board_cache_lock:
-        if new_cache_entries:
-            app._raw_board_cache.update(new_cache_entries)
-        stale_rels = [key for key in app._raw_board_cache if key not in seen_rels]
-        for key in stale_rels:
-            app._raw_board_cache.pop(key, None)
+        if trust_stat_only:
+            if new_cache_entries:
+                for key, entry in new_cache_entries.items():
+                    app._raw_board_cache.pop(key, None)
+                    app._raw_board_cache[key] = entry
+            stale_rels = [key for key in app._raw_board_cache if key not in seen_rels]
+            for key in stale_rels:
+                app._raw_board_cache.pop(key, None)
+            while len(app._raw_board_cache) > _RAW_BOARD_CACHE_MAX:
+                app._raw_board_cache.pop(next(iter(app._raw_board_cache)))
+        else:
+            app._raw_board_cache.clear()
 
     total = len(items)
     certified_count = sum(1 for item in items if item["status"] == "certified")

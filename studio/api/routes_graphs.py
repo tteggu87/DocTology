@@ -188,6 +188,7 @@ def handle_conversation_promote(handler: Any, app: "StudioServerApp", conv_id: s
     except ValueError as exc:
         handler._send_json({"error": str(exc)}, code=400)
         return
+    app.invalidate_raw_board_cache()
     handler._send_json(_refresh_after_intake(app.workspace_root, saved), code=201)
 
 
@@ -346,7 +347,6 @@ def handle_graphs_post(handler: Any, app: "StudioServerApp", route: str) -> bool
         body = handler._read_json_body()
         if body is None:
             return True
-        app.invalidate_raw_board_cache()
         handle_conversation_promote(handler, app, conv_id, body)
         return True
     if route == "/api/v2/lint/run":

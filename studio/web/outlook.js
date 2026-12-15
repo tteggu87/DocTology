@@ -404,12 +404,7 @@ export function createOutlookController({
   }
 
   return {
-    updateEmailControls,
-    renderEmailFolderOptions,
-    renderEmailMessageList,
     loadOutlookFolders,
-    loadOutlookMessages,
-    exportSelectedEmails,
     bindEvents,
   };
 }

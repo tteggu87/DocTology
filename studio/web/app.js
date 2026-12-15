@@ -2103,7 +2103,7 @@ async function bootstrap() {
   $("runs-section").classList.toggle("hidden", !hasIngest);
   $("onnx-settings-btn").hidden = state.mode !== "wiki";
   $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
-  setIntakeBusy(false);
+  intakeController.setIntakeBusy(false);
   if (state.legacyServer) {
     $("llm-reasoning-format").disabled = true;
     showToast("이전 버전의 서버에 연결됐습니다. 새 기능을 사용하려면 Studio를 다시 실행하세요.");

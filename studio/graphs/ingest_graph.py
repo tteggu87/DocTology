@@ -440,7 +440,10 @@ class WikiIngestGraph:
         existing_candidates: list[str] = []
         try:
             retrieval, topic_inv = self._draft_wiki_snapshot(run_id)
-            query_hint = f"{unit.heading_path} {Path(unit.source_path).stem}".strip()
+            raw_stem = Path(unit.source_path).stem
+            slug_stem = _slugify(raw_stem)
+            stem_hint = raw_stem if slug_stem == raw_stem else f"{raw_stem} {slug_stem}"
+            query_hint = f"{unit.heading_path} {stem_hint}".strip()
             search_res = retrieval.search(
                 query_hint,
                 limit=3,

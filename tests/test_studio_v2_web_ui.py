@@ -307,6 +307,94 @@ assert.equal(get("file-pager").hidden, true);
             resp_over = conn.getresponse()
             self.assertEqual(resp_over.status, 400)
 
+    def test_split_es_module_wiring_dom_ids_and_no_bare_moved_calls(self) -> None:
+        import re
+
+        web_dir = Path(__file__).resolve().parent.parent / "studio" / "web"
+        app_src = (web_dir / "app.js").read_text(encoding="utf-8")
+        html_src = (web_dir / "index.html").read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'\bid="([^"]+)"', html_src))
+
+        controllers = (
+            ("reader.js", "createReaderController"),
+            ("outlook.js", "createOutlookController"),
+            ("intake.js", "createIntakeController"),
+            ("chat.js", "createChatController"),
+            ("ingest.js", "createIngestController"),
+            ("layout_resize.js", "setupPanelResizers"),
+        )
+        moved_fns: dict[str, str] = {}
+        for filename, factory in controllers:
+            src = (web_dir / filename).read_text(encoding="utf-8")
+            # 1. Verify all $("...") IDs exist in index.html
+            missing_ids = sorted(set(re.findall(r'\$\(\s*["\']([^"\']+)["\']\s*\)', src)) - html_ids)
+            self.assertEqual(missing_ids, [], f"{filename} references missing DOM IDs: {missing_ids}")
+
+            # 2. Verify destructured factory params match the exact keys passed in app.js
+            sig = re.search(rf"export function {factory}\s*\(\s*\{{([\s\S]*?)\}}\s*\)", src)
+            self.assertIsNotNone(sig, f"Missing factory signature {factory} in {filename}")
+            req_keys = [
+                re.split(r"[:=]", re.sub(r"//.*", "", part).strip())[0].strip()
+                for part in sig.group(1).split(",")
+                if re.sub(r"//.*", "", part).strip()
+            ]
+            call_idx = app_src.find(f"{factory}(")
+            self.assertNotEqual(call_idx, -1, f"{factory} not called in app.js")
+            brace_start = app_src.index("{", call_idx)
+            depth = 0
+            brace_end = brace_start
+            for i in range(brace_start, len(app_src)):
+                if app_src[i] == "{":
+                    depth += 1
+                elif app_src[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        brace_end = i
+                        break
+            obj_body = app_src[brace_start + 1 : brace_end]
+            passed_keys: set[str] = set()
+            d = 0
+            for raw_line in obj_body.splitlines():
+                line = re.sub(r"//.*", "", raw_line)
+                if d == 0:
+                    m_key = re.match(r"^\s*(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*(?::|,|\(|$)", line)
+                    if m_key:
+                        passed_keys.add(m_key.group(1))
+                    if ":" not in line and "(" not in line:
+                        for tok in line.split(","):
+                            t = tok.strip()
+                            if re.fullmatch(r"[A-Za-z_$][\w$]*", t):
+                                passed_keys.add(t)
+                for ch in line:
+                    if ch in "{([":
+                        d += 1
+                    elif ch in "})]":
+                        d -= 1
+            self.assertEqual(sorted(set(req_keys) - passed_keys), [], f"{filename} missing deps in app.js")
+            self.assertEqual(sorted(passed_keys - set(req_keys)), [], f"{filename} extra unused deps in app.js")
+
+            for fn_name in re.findall(r"(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)\s*\(", src):
+                if fn_name != factory:
+                    moved_fns[fn_name] = filename
+
+        # 3. Verify app.js DOM IDs and zero bare calls to functions moved into controllers
+        missing_app_ids = sorted(set(re.findall(r'\$\(\s*["\']([^"\']+)["\']\s*\)', app_src)) - html_ids)
+        self.assertEqual(missing_app_ids, [], f"app.js references missing DOM IDs: {missing_app_ids}")
+        app_declared = set(re.findall(r"(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)\s*\(", app_src))
+        bare_hits: list[str] = []
+        for fn_name, mod_name in moved_fns.items():
+            if fn_name in app_declared:
+                continue
+            pat = re.compile(rf"(?<![.\w$]){re.escape(fn_name)}\s*\(")
+            for lineno, line in enumerate(app_src.splitlines(), start=1):
+                stripped = line.strip()
+                if stripped.startswith(("//", "*")):
+                    continue
+                if pat.search(line):
+                    bare_hits.append(f"app.js:{lineno} -> {fn_name}() moved to {mod_name}")
+        self.assertEqual(bare_hits, [], f"Bare calls to moved controller functions: {bare_hits}")
+        self.assertIn("intakeController.setIntakeBusy(false);", app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

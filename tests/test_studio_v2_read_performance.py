@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import closing
 from http.client import HTTPConnection
 import json
-import os
 from pathlib import Path
 import tempfile
 import threading
@@ -391,6 +390,200 @@ class StudioReadPerformanceTests(unittest.TestCase):
                 self.assertNotRegex(
                     body, r"(?:inner|outer)HTML|\.style\s*[.\[]|setAttribute\(\s*[\"']style[\"']"
                 )
+
+    def test_promote_invalidates_raw_board_cache_only_after_success(self):
+        (self.root / "raw").mkdir(exist_ok=True)
+        (self.root / "raw" / "seed.md").write_text("# Seed\n\nBody.\n", encoding="utf-8")
+        app = StudioServerApp(workspace_root=self.root, mode="wiki", llm=CallableLLMClient(lambda _: "ok"))
+        self.addCleanup(app.close)
+        server = create_server(app, port=0)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+
+        _build_raw_source_board(app)
+        self.assertEqual(len(app._raw_board_cache), 1)
+
+        # Failed promote (missing conversation -> 404) must not clear the cache.
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            payload = json.dumps({"expectedRoot": str(app.workspace_root)}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/v2/conversations/missing-conv/promote",
+                body=payload,
+                headers={"Content-Type": "application/json", "X-Studio-Token": app.token},
+            )
+            self.assertEqual(conn.getresponse().status, 404)
+        self.assertEqual(len(app._raw_board_cache), 1)
+
+        # Successful promote must invalidate the cache so raw-board reflects the new raw file.
+        app.store.append_turn_atomic(
+            conversation_id="conv-1",
+            workspace_root=str(app.workspace_root),
+            user_content="질문입니다",
+            assistant_content="답변입니다",
+            receipts=[],
+            warnings=[],
+            run_record={"run_id": "run-1", "graph_id": "wiki_chat", "status": "completed"},
+            title_if_new="Promote Test",
+        )
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            payload = json.dumps({"expectedRoot": str(app.workspace_root)}).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/v2/conversations/conv-1/promote",
+                body=payload,
+                headers={"Content-Type": "application/json", "X-Studio-Token": app.token},
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 201)
+            promoted = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(len(app._raw_board_cache), 0)
+        board = _build_raw_source_board(app)
+        self.assertIn(promoted["path"], {item["path"] for item in board["sources"]})
+
+    def test_windows_restored_mtime_same_size_edits_bypass_stale_stat_caches(self):
+        from studio.api import documents as documents_mod
+
+        (self.root / "raw").mkdir(exist_ok=True)
+        (self.root / "wiki" / "concepts").mkdir(parents=True, exist_ok=True)
+        doc = self.root / "wiki" / "concepts" / "win.md"
+        raw_doc = self.root / "raw" / "win.md"
+        doc.write_text("# OldTitle\n\nSee [[alpha]].\n", encoding="utf-8")
+        raw_doc.write_text("# RawOld1\n\nBody A.\n", encoding="utf-8")
+        (self.root / "wiki" / "concepts" / "alpha.md").write_text("# Alpha\n", encoding="utf-8")
+        (self.root / "wiki" / "concepts" / "bravo.md").write_text("# Bravo\n", encoding="utf-8")
+
+        frozen_stats = {str(doc): doc.stat(), str(doc.resolve()): doc.stat(), str(raw_doc): raw_doc.stat(), str(raw_doc.resolve()): raw_doc.stat()}
+        real_stat = Path.stat
+
+        def _frozen_windows_stat(path_self: Path, *args, **kwargs):
+            hit = frozen_stats.get(str(path_self))
+            if hit is not None:
+                return hit
+            return real_stat(path_self, *args, **kwargs)
+
+        ret = UnifiedRetrieval(self.root, mode="wiki")
+        app = StudioServerApp(workspace_root=self.root, mode="wiki", llm=CallableLLMClient(lambda _: "ok"))
+        self.addCleanup(app.close)
+
+        with (
+            patch.object(retrieval_mod, "_trust_stat_only_cache", return_value=False),
+            patch.object(documents_mod, "_trust_stat_only_cache", return_value=False),
+            patch.object(Path, "stat", _frozen_windows_stat),
+        ):
+            g1 = ret.build_knowledge_graph()
+            b1 = _build_raw_source_board(app)
+            self.assertEqual(
+                next(n["title"] for n in g1["nodes"] if n["id"] == "wiki/concepts/win.md"),
+                "OldTitle",
+            )
+            sha1 = next(s["sha256"] for s in b1["sources"] if s["path"] == "raw/win.md")
+
+            # Same byte length in-place edit while frozen stat tuple stays 100% identical (Win Py3.12+)
+            doc.write_text("# NewTitle\n\nSee [[bravo]].\n", encoding="utf-8")
+            raw_doc.write_text("# RawNew2\n\nBody B.\n", encoding="utf-8")
+
+            g2 = ret.build_knowledge_graph()
+            b2 = _build_raw_source_board(app)
+            self.assertEqual(
+                next(n["title"] for n in g2["nodes"] if n["id"] == "wiki/concepts/win.md"),
+                "NewTitle",
+            )
+            edges2 = {(e["source"], e["target"]) for e in g2["edges"]}
+            self.assertIn(("wiki/concepts/win.md", "wiki/concepts/bravo.md"), edges2)
+            sha2 = next(s["sha256"] for s in b2["sources"] if s["path"] == "raw/win.md")
+            self.assertNotEqual(sha1, sha2)
+
+    def test_search_wiki_scope_preserves_project_docs_and_agents_md(self):
+        (self.root / "docs").mkdir(exist_ok=True)
+        (self.root / "docs" / "architecture.md").write_text("# Architecture\n\nUniqueTokenDoc.\n", encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("# Agent Contract\n\nUniqueTokenAgent.\n", encoding="utf-8")
+        (self.root / "raw").mkdir(exist_ok=True)
+        (self.root / "raw" / "raw_only.md").write_text("# Raw\n\nUniqueTokenRaw.\n", encoding="utf-8")
+
+        proj_ret = UnifiedRetrieval(self.root, mode="project")
+        proj_res = proj_ret.search("UniqueTokenDoc", scope="wiki", lexical_only=True)
+        self.assertIn("docs/architecture.md", [c.path for c in proj_res.candidates])
+
+        wiki_ret = UnifiedRetrieval(self.root, mode="wiki")
+        agent_res = wiki_ret.search("UniqueTokenAgent", scope="wiki", lexical_only=True)
+        self.assertIn("AGENTS.md", [c.path for c in agent_res.candidates])
+        raw_res = wiki_ret.search("UniqueTokenRaw", scope="wiki", lexical_only=True)
+        self.assertEqual(raw_res.candidates, [])
+
+    def test_baseline_capped_scan_prioritizes_exact_filename_match_past_cap(self):
+        sources_dir = self.root / "wiki" / "sources"
+        sources_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(55):
+            (sources_dir / f"a{idx:02d}.md").write_text(f"# Unrelated {idx}\n\nfiller text\n", encoding="utf-8")
+        (sources_dir / "zebra.md").write_text("# Zebra Topic\n\nExact zebra guidance.\n", encoding="utf-8")
+
+        ret = UnifiedRetrieval(self.root, mode="wiki", profile="baseline")
+        res = ret.search("zebra", scope="wiki", lexical_only=True, max_scan_files=48)
+        self.assertIn("wiki/sources/zebra.md", [c.path for c in res.candidates])
+
+    def test_graph_file_cache_prunes_on_relations_read_and_respects_max_cap(self):
+        cdir = self.root / "wiki" / "concepts"
+        cdir.mkdir(parents=True, exist_ok=True)
+        for idx in range(8):
+            (cdir / f"p{idx}.md").write_text(f"# Page {idx}\n", encoding="utf-8")
+        app = StudioServerApp(workspace_root=self.root, mode="wiki", llm=CallableLLMClient(lambda _: "ok"))
+        self.addCleanup(app.close)
+
+        with patch.object(retrieval_mod, "_GRAPH_FILE_CACHE_MAX", 5):
+            server_mod._read_document(app, "wiki/concepts/p0.md", include_relations=True)
+            self.assertLessEqual(len(app.retrieval._graph_file_cache), 5)
+
+        (cdir / "p7.md").unlink()
+        server_mod._read_document(app, "wiki/concepts/p0.md", include_relations=True)
+        self.assertNotIn("wiki/concepts/p7.md", app.retrieval._graph_file_cache)
+
+    def test_raw_board_reuses_extraction_details_until_original_changes(self):
+        import hashlib
+        from studio.api import documents as documents_mod
+        from studio.core.extractors import extraction_identity
+
+        raw_dir = self.root / "raw"
+        raw_dir.mkdir(exist_ok=True)
+        orig = raw_dir / "report.pdf"
+        orig_bytes = b"%PDF-1.4\nhello"
+        orig.write_bytes(orig_bytes)
+        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+        body = "\n# Report\n\nExtracted text.\n"
+        body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        unsigned = (
+            "---\n"
+            "original_source: raw/report.pdf\n"
+            "source_format: pdf\n"
+            f"original_sha256: {orig_sha}\n"
+            f"extraction_version: {extraction_identity('.pdf')}\n"
+            "extraction_status: complete\n"
+            f"body_sha256: {body_sha}"
+        )
+        extraction_sha = hashlib.sha256((unsigned + "\n---\n" + body).encode("utf-8")).hexdigest()
+        companion = raw_dir / "report.pdf.extracted.md"
+        companion.write_text(f"{unsigned}\nextraction_sha256: {extraction_sha}\n---\n{body}", encoding="utf-8")
+        app = StudioServerApp(workspace_root=self.root, mode="wiki", llm=CallableLLMClient(lambda _: "ok"))
+        self.addCleanup(app.close)
+
+        with patch.object(documents_mod, "_extraction_details", wraps=documents_mod._extraction_details) as spy:
+            b1 = _build_raw_source_board(app)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(b1["sources"][0]["extractionIssues"], [])
+
+            b2 = _build_raw_source_board(app)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(b2["sources"][0]["extractionIssues"], [])
+
+            # Modifying the original PDF must invalidate cached extraction details immediately
+            orig.write_bytes(b"%PDF-1.4\nmodified content!")
+            b3 = _build_raw_source_board(app)
+            self.assertEqual(spy.call_count, 2)
+            self.assertIn("ORIGINAL_CHANGED", b3["sources"][0]["extractionIssues"])
 
 
 if __name__ == "__main__":

@@ -414,12 +414,21 @@ class WikiBootstrapBinding:
             return [], f"ONNX 의미 검색 폴백: {exc}"
 
 
+_GRAPH_FILE_CACHE_MAX = 4096
+
+
+def _trust_stat_only_cache() -> bool:
+    """Python 3.12+ Windows st_ctime_ns is creation time, so stat tuples alone cannot detect restored-mtime edits."""
+    return os.name != "nt"
+
+
 class DocumentInventory(Mapping[str, Path]):
     """One request's discovery hints. Never cache file contents or read permissions."""
 
-    def __init__(self, owner: UnifiedRetrieval, paths: dict[str, Path]) -> None:
+    def __init__(self, owner: UnifiedRetrieval, paths: dict[str, Path], *, full_workspace: bool = False) -> None:
         self.owner = owner
         self._paths = paths
+        self._full_workspace = full_workspace
 
     def __getitem__(self, key: str) -> Path:
         return self._paths[key]
@@ -465,7 +474,7 @@ class UnifiedRetrieval:
         self.profile = profile
         self._graph_cache_lock = threading.Lock()
         self._graph_file_cache: dict[
-            str, tuple[tuple[int, int, int, int, int], str, tuple[str, ...], tuple[str, ...]]
+            str, tuple[tuple[int, int, int, int, int], bytes, str, tuple[str, ...], tuple[str, ...]]
         ] = {}
 
     def search_profile(self) -> dict:
@@ -527,7 +536,7 @@ class UnifiedRetrieval:
         if self.mode == "wiki":
             if scope == "wiki":
                 roots = [self.workspace_root / "wiki"]
-                singles = []
+                singles = [self.workspace_root / "AGENTS.md"]
             elif scope == "raw":
                 roots = [self.workspace_root / "raw"]
                 singles = []
@@ -535,10 +544,7 @@ class UnifiedRetrieval:
                 roots = [self.workspace_root / "wiki", self.workspace_root / "raw"]
                 singles = [self.workspace_root / "AGENTS.md"]
         else:
-            if scope == "wiki":
-                roots = [self.workspace_root / "wiki"]
-                singles = []
-            elif scope == "raw":
+            if scope == "raw":
                 roots = []
                 singles = []
             else:
@@ -586,7 +592,7 @@ class UnifiedRetrieval:
                             continue
             except (OSError, RuntimeError):
                 continue
-        return DocumentInventory(self, dict(sorted(found.items())))
+        return DocumentInventory(self, dict(sorted(found.items())), full_workspace=(scope == "all"))
 
     def _request_inventory(self, inventory: DocumentInventory | None) -> DocumentInventory:
         if inventory is None:
@@ -817,6 +823,21 @@ class UnifiedRetrieval:
         if precise:
             # Bound metadata-only discovery to a fraction of the body budget.
             anchors = precise.filename_candidates(inv, max_scan_files // 5)
+        elif len(inv) > max_scan_files and terms:
+            # Even in index-less baseline mode, filename/stem matches must enter
+            # the capped scan window ahead of unrelated alphabetical prefixes.
+            norm_terms = [t.casefold() for t in terms if len(t) >= 2]
+            scored_anchors: list[tuple[int, int, str]] = []
+            for rel, path in inv.items():
+                stem_cf = path.stem.casefold()
+                rel_cf = rel.casefold()
+                stem_tokens = {tok for tok in re.split(r"[^0-9a-zA-Z가-힣]+", stem_cf) if tok}
+                exact = sum(1 for t in norm_terms if t == stem_cf or t in stem_tokens)
+                partial = sum(1 for t in norm_terms if t in rel_cf)
+                if exact or partial:
+                    scored_anchors.append((exact, partial, rel))
+            scored_anchors.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            anchors = [rel for _, _, rel in scored_anchors[: max(8, max_scan_files // 3)]]
         else:
             anchors = []
         priority = list(dict.fromkeys([*named, *semantic_hits, *sqlite_hits, *anchors]))
@@ -1312,11 +1333,12 @@ class UnifiedRetrieval:
         edges: list[dict] = []
         seen_edges: set[tuple[str, str]] = set()
         new_cache_entries: dict[
-            str, tuple[tuple[int, int, int, int, int], str, tuple[str, ...], tuple[str, ...]]
+            str, tuple[tuple[int, int, int, int, int], bytes, str, tuple[str, ...], tuple[str, ...]]
         ] = {}
         with self._graph_cache_lock:
             cache_snapshot = dict(self._graph_file_cache)
         custom_link_resolver = "_resolve_outbound_links" in self.__dict__
+        trust_stat_only = _trust_stat_only_cache()
 
         for rel in rel_paths:
             fpath = inv[rel]
@@ -1328,8 +1350,8 @@ class UnifiedRetrieval:
                 continue
             stat_key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             cached = cache_snapshot.get(rel)
-            if cached is not None and cached[0] == stat_key:
-                _, title, md_targets, wiki_targets = cached
+            if trust_stat_only and cached is not None and cached[0] == stat_key:
+                _, _, title, md_targets, wiki_targets = cached
                 outbound = self._resolve_raw_link_targets(rel, md_targets, wiki_targets, inv)
             else:
                 try:
@@ -1340,7 +1362,6 @@ class UnifiedRetrieval:
                         raw = stream.read(MAX_FILE_BYTES + 1)
                     if len(raw) > MAX_FILE_BYTES:
                         continue
-                    text = raw.decode("utf-8", errors="replace")
                 except OSError:
                     continue
                 stat_key = (
@@ -1350,13 +1371,21 @@ class UnifiedRetrieval:
                     fd_info.st_mtime_ns,
                     fd_info.st_ctime_ns,
                 )
-                title = _extract_title(text, fpath.stem)
-                md_targets, wiki_targets = _extract_raw_link_targets(text)
-                if custom_link_resolver:
-                    outbound = self._resolve_outbound_links(rel, text, inv)
-                else:
+                content_digest = hashlib.blake2b(raw, digest_size=16).digest()
+                if cached is not None and cached[1] == content_digest and not custom_link_resolver:
+                    _, _, title, md_targets, wiki_targets = cached
                     outbound = self._resolve_raw_link_targets(rel, md_targets, wiki_targets, inv)
-                new_cache_entries[rel] = (stat_key, title, md_targets, wiki_targets)
+                    if cached[0] != stat_key:
+                        new_cache_entries[rel] = (stat_key, content_digest, title, md_targets, wiki_targets)
+                else:
+                    text = raw.decode("utf-8", errors="replace")
+                    title = _extract_title(text, fpath.stem)
+                    md_targets, wiki_targets = _extract_raw_link_targets(text)
+                    if custom_link_resolver:
+                        outbound = self._resolve_outbound_links(rel, text, inv)
+                    else:
+                        outbound = self._resolve_raw_link_targets(rel, md_targets, wiki_targets, inv)
+                    new_cache_entries[rel] = (stat_key, content_digest, title, md_targets, wiki_targets)
 
             group = rel.split("/", 1)[0] if "/" in rel else "root"
             nodes_map[rel] = {"id": rel, "title": title, "group": group, "degree": 0}
@@ -1370,13 +1399,18 @@ class UnifiedRetrieval:
                 seen_edges.add(pair)
                 edges.append({"source": rel, "target": target})
 
+        prune_cache = inventory is None or getattr(inventory, "_full_workspace", False)
         with self._graph_cache_lock:
             if new_cache_entries:
-                self._graph_file_cache.update(new_cache_entries)
-            if inventory is None:
+                for key, entry in new_cache_entries.items():
+                    self._graph_file_cache.pop(key, None)
+                    self._graph_file_cache[key] = entry
+            if prune_cache:
                 stale_keys = [key for key in self._graph_file_cache if key not in inv]
                 for key in stale_keys:
                     self._graph_file_cache.pop(key, None)
+            while len(self._graph_file_cache) > _GRAPH_FILE_CACHE_MAX:
+                self._graph_file_cache.pop(next(iter(self._graph_file_cache)))
 
         # A discovered target may have disappeared or become unsafe before its read.
         edges = [edge for edge in edges if edge["target"] in nodes_map]
