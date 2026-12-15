@@ -7,6 +7,8 @@ updated: 2026-12-15
 
 # Maintenance log
 
+- 2026-12-15 — [Repo Docs CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)의 명령을 작업 흐름별로 묶고 [기능 검증 지도](../../docs/FEATURES.md)를 변경 영향과 드리프트에 연결했다. 기능별 검증 증거와 읽기 전용 리뷰 패킷을 추가했다. 루프의 `turn.end` 결정, 입력 대기 시 라운드·합성 턴 보존, 마스킹 후 출력 앞뒤 보존, 사람의 `loop steer` 기록과 예산 연장, 기존 상태 파일 로드를 회귀 테스트에 포함했다. 부트스트랩은 기존 `AGENTS.md`를 보존하면 워크플로 스니펫을 결과에 담는다. 작업 전 읽기 경로는 `AGENTS.md` → [문서 포털](../../docs/README.md) → [현재 상태](../../docs/CURRENT_STATE.md) → [메모리 인덱스](index.md) → [저장소 맵](../../docs/repo-map/README.md)이었다. [변경과 검증 범위](../../docs/IMPACT_SUMMARY.md).
+
 - 2026-12-15 — Studio v2 검색 Step 3에서 [한영 기술 용어](../../studio/core/technical_terms.py), 전체 스캔의 문서 길이 보정, [E5 코사인 보정](../../studio/core/retrieval.py)을 채택했다. train 61문항의 종합 점수는 0.63741에서 0.77727로 올랐다. 근접도와 어휘 가중치 변경은 롤백했다. holdout 48문항을 한 번 평가해 두 프로파일 모두 0.77829, 오검증 0건을 기록했다. [현재 상태](../../docs/CURRENT_STATE.md), [모듈 맵](../../docs/repo-map/MODULES.md), [변경 요약 및 검증 범위](../../docs/IMPACT_SUMMARY.md).
 
 - 2026-12-15 — [Repo Docs CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)에 실행 환경의 인터프리터를 쓰는 `{python}` 토큰을 추가하고 [DocTology 하네스](../../intelligence/policies/harness.yaml)를 활성화했다. [기능 검증 지도](../../docs/FEATURES.md)는 사용자 진입점과 검증 명령을 연결한다. [Studio 스모크 테스트](../../tests/test_studio_v2_e2e_smoke.py)는 격리 위키에서 승인·반영, 메타 갱신, 검색·인용, 재시작을 확인한다. 검증 범위는 [현재 상태](../../docs/CURRENT_STATE.md)와 [변경 요약](../../docs/IMPACT_SUMMARY.md)에 기록했다.

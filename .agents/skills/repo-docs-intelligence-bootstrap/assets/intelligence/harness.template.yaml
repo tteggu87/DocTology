@@ -22,3 +22,11 @@ benchmarks:
     expect_json_field: metrics.ndcg_at_10
     min_value: 0.75
     max_value: 1.0
+
+# Optional checks selected by repo_docs.py verify.
+feature_checks:
+  - name: document search
+    feature: search
+    paths: ["src/search/", "tests/test_search.py"]
+    cmd: "{python} -m unittest tests/test_search.py"
+    timeout_seconds: 60

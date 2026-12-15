@@ -25,3 +25,15 @@ benchmarks:
     min_value: 0.9
     max_value: 1.0
     timeout_seconds: 60
+
+feature_checks:
+  - name: repo-docs-harness
+    feature: Repo Docs Agent Harness
+    paths: [".agents/skills/repo-docs-intelligence-bootstrap/", "scripts/manage_skills.py", "intelligence/policies/harness.yaml", "docs/FEATURES.md"]
+    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_intelligence_validator.py"
+    timeout_seconds: 120
+  - name: studio-v2-e2e
+    feature: 위키 생성·낙관적 병합·메타 동기화
+    paths: ["studio/", "tests/test_studio_v2_e2e_smoke.py"]
+    cmd: "{python} -m unittest tests/test_studio_v2_e2e_smoke.py"
+    timeout_seconds: 60

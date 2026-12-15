@@ -59,10 +59,19 @@ RETRIEVAL_FILES = (
 )
 EXECUTABLES = {"scripts/repo_docs_query.sh", "scripts/repo_docs_retrieval.py"}
 WIKILINK = re.compile(r"\[\[[^\]\r\n]+\]\]")
+AGENTS_WORKFLOW_HEADING = "### Workflow (Repo Docs CLI)"
 
 
 def path_exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
+def agents_workflow_snippet(template: bytes) -> str:
+    _, heading, body = template.decode("utf-8").partition(f"\n{AGENTS_WORKFLOW_HEADING}\n")
+    lines = body.lstrip("\n").split("\n\n", 1)[0].splitlines()
+    if not heading or len(lines) != 2 or any(not line.startswith("- ") for line in lines):
+        raise ValueError("Expected two workflow bullets in AGENTS.template.md")
+    return "\n".join((AGENTS_WORKFLOW_HEADING[1:], *lines))
 
 
 def detect_legacy(root: Path) -> dict[str, object]:
@@ -244,6 +253,9 @@ def print_result(result: dict[str, object], output_format: str) -> None:
         print(f"{label}: {len(paths)}")
         for path in paths:
             print(f"- {path}")
+    if "agents_workflow_snippet" in result:
+        print("Optional AGENTS.md guidance")
+        print(result["agents_workflow_snippet"])
     print("Detected legacy:")
     for key, value in result["detected_legacy"].items():
         detail = (", ".join(value) or "none") if isinstance(value, list) else value
@@ -305,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result["detected_legacy"] = detect_legacy(root)
         files = scaffold_files(root, args.profile, args.retrieval, intelligence)
+        snippet = agents_workflow_snippet(files["AGENTS.md"])
         for path in sorted(files):
             if path_exists(root / path):
                 skipped_existing.append(path)
@@ -331,6 +344,8 @@ def main(argv: list[str] | None = None) -> int:
         result["error"] = str(exc)
 
     skipped_existing.sort()
+    if "AGENTS.md" in skipped_existing:
+        result["agents_workflow_snippet"] = snippet
     print_result(result, args.format)
     return 1 if result["status"] == "failed" else 0
 

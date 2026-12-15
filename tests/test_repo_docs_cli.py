@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import io
 import json
@@ -23,8 +24,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / ".agents" / "skills" / "repo-docs-intelligence-bootstrap"
 CLI = SKILL / "scripts" / "repo_docs.py"
 FIXTURE = SKILL / "evals" / "files" / "fixture_repo_mapping_manifest_with_wiki"
-STATUSES = ("ok", "error", "usage_error", "drift_detected", "gate_blocked", "stale_receipt")
-COMMANDS = {"orient", "impact", "drift", "gate", "bootstrap", "search", "traverse", "index", "dogfood"}
+STATUSES = ("ok", "error", "usage_error", "drift_detected", "gate_blocked", "stale_receipt", "stuck_loop")
+COMMAND_GROUPS = {
+    "core_loop": ("Core Loop (start here)", ["orient", "impact", "verify", "gate"]),
+    "governance_loop": ("Governance & Autonomous Loop", ["features", "drift", "loop", "review-packet"]),
+    "retrieval_setup": ("Retrieval & Setup", ["search", "traverse", "index", "bootstrap", "dogfood"]),
+}
+COMMANDS = {name for _, names in COMMAND_GROUPS.values() for name in names}
+VERIFICATION_PATH = "state/repo_docs_verification.json"
+LOOP_PATH = "state/repo_docs_loop.json"
 
 SPEC = importlib.util.spec_from_file_location("repo_docs_cli_test_module", CLI)
 assert SPEC is not None and SPEC.loader is not None
@@ -154,6 +162,67 @@ class RepoDocsCliTests(unittest.TestCase):
         human = self.run_cli("--format", "text", "orient").stdout
         with self.assertRaises(json.JSONDecodeError):
             json.loads(human)
+
+    def test_hierarchical_help_and_command_scopes(self) -> None:
+        missing = self.root / "missing workspace"
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp949"}):
+            root_help = self.run_cli("--help", root=missing).stdout
+            root_json = json.loads(self.run_cli("--help-json", root=missing).stdout)
+        self.assertIn("6 stuck_loop", root_help)
+        self.assertIn("Run 'repo_docs.py <command> --help' (or '<command> --help-json')", root_help)
+        self.assertEqual(set(root_json["commands"]), COMMANDS)
+        self.assertEqual(
+            [(entry["id"], entry["title"], entry["commands"]) for entry in root_json["command_groups"]],
+            [(group_id, title, names) for group_id, (title, names) in COMMAND_GROUPS.items()],
+        )
+        next_heading = root_help.index("6 stuck_loop")
+        for group_id, (heading, names) in reversed(COMMAND_GROUPS.items()):
+            start = root_help.index(heading)
+            self.assertLess(start, next_heading)
+            for name in names:
+                self.assertIn(name, root_help[start:next_heading])
+                with self.subTest(command=name):
+                    human = self.run_cli(name, "--help", root=missing).stdout
+                    self.assertIn("When to use:", human)
+                    examples = human.split("Examples:\n", 1)[1]
+                    self.assertEqual(sum(line.strip().startswith("repo_docs.py ") for line in examples.splitlines()), 2)
+                    scoped = json.loads(self.run_cli(name, "--help-json", root=missing).stdout)
+                    self.assertEqual(tuple(scoped["commands"]), (name,))
+                    self.assertEqual(scoped["group"], group_id)
+                    self.assertEqual(len(scoped["examples"]), 2)
+                    self.assertIn("params", scoped)
+                    if name == "verify":
+                        self.assertEqual(scoped["default_mode"], "impacted")
+                        self.assertIn(["impacted", "feature", "all"], scoped["mutually_exclusive"])
+            next_heading = start
+
+        for subaction in ("start", "step", "steer", "status", "reset"):
+            with self.subTest(loop_action=subaction):
+                human = self.run_cli("loop", subaction, "--help", root=missing).stdout
+                scoped = json.loads(self.run_cli("loop", subaction, "--help-json", root=missing).stdout)
+                self.assertEqual(scoped["command"], "loop")
+                self.assertEqual(scoped["action"], subaction)
+                safety = "[R]" if subaction == "status" else "[L]"
+                self.assertIn(safety, human.splitlines())
+                self.assertEqual(scoped["safety"], safety)
+                self.assertEqual(scoped["commands"]["loop"]["safety"], safety)
+                self.assertTrue(scoped["summary"])
+                self.assertIn(f'When to use: {scoped["summary"]}', human)
+                examples = human.split("Examples:\n", 1)[1].splitlines()
+                self.assertEqual([line.strip() for line in examples if line.strip()], scoped["examples"])
+                self.assertEqual(len(scoped["examples"]), 2)
+                for example in scoped["examples"]:
+                    self.assertTrue(example.startswith(f"repo_docs.py loop {subaction}"))
+                params = {option: param for param in scoped["params"] for option in param["opts"]}
+                if subaction == "steer":
+                    self.assertTrue(params["--note"]["required"])
+                    for option in ("--add-rounds", "--add-seconds"):
+                        self.assertEqual(params[option]["type"], "integer")
+                        self.assertEqual(params[option]["default"], 0)
+                elif subaction == "step":
+                    self.assertEqual(params["--user-input-waiting"]["type"], "boolean")
+                    self.assertFalse(params["--user-input-waiting"]["default"])
+        self.assertFalse(missing.exists())
 
     def test_usage_error_is_an_envelope_and_redacts_bad_argument_values(self) -> None:
         bad_value = "ghp_fixtureToken1234567890"
@@ -408,6 +477,86 @@ class RepoDocsCliTests(unittest.TestCase):
         missing = self.envelope(self.run_cli("drift", code=3), "drift", "[R]")["data"]
         self.assertEqual(missing["undocumented_entrypoints"][0]["missing_from"], entry["missing_from"])
 
+    def write_feature_map(self) -> Path:
+        return self.write(
+            "docs/FEATURES.md",
+            "# 기능 검증 지도\n\n"
+            "| 기능 | 사용자 진입 경로 | 코드 소유 모듈 | 실행할 검증 명령 | 실패·재시작 불변식 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| 문서 처리 `document-processing` | `POST /documents` | "
+            "[가져오기](../src/documents/intake.py#read) | `python -m unittest tests/test_documents.py` | "
+            "완료된 원문을 보존한다. |\n\n"
+            "| Feature | Access | Owner | Command | Recovery |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| Background jobs | `python scripts/jobs.py` | [Jobs](../src/jobs/run.py) | "
+            "`node --test tests/jobs/unit.cjs` | Keep completed work. |\n",
+        )
+
+    def test_features_paths_impact_and_dead_commands(self) -> None:
+        absent = self.envelope(self.run_cli("features"), "features", "[R]")["data"]
+        self.assertEqual(absent, {"present": False, "features": []})
+        self.write_feature_map()
+        features = self.envelope(self.run_cli("features"), "features", "[R]")["data"]
+        self.assertTrue(features["present"])
+        korean, english = features["features"]
+        self.assertEqual([korean["id"], english["id"]], ["document-processing", "background-jobs"])
+        self.assertIn("문서 처리", korean["name"])
+        self.assertIn("POST /documents", korean["entrypoints"])
+        self.assertEqual(korean["owners"], ["src/documents/intake.py"])
+        self.assertEqual(korean["verify_commands"], ["python -m unittest tests/test_documents.py"])
+        self.assertIn("완료된 원문을 보존한다.", korean["invariants"])
+        for args, ids in (
+            (("--path", "src/documents/other.py"), ["document-processing"]),
+            (("--path", "src/documents-legacy/intake.py"), []),
+            (("--path", "src/documents", "--path", "src/jobs/run.py"), ["document-processing", "background-jobs"]),
+            (("--id", "background-jobs"), ["background-jobs"]),
+        ):
+            with self.subTest(args=args):
+                result = self.envelope(self.run_cli("features", *args), "features", "[R]")["data"]
+                self.assertEqual([feature["id"] for feature in result["features"]], ids)
+
+        self.write("state/changed.txt", "src/documents/intake.py\n")
+        impact = self.envelope(self.run_cli("impact", "--changed-files", "state/changed.txt"), "impact", "[R]")
+        self.assertEqual(
+            impact["data"]["impacted_features"],
+            [{key: korean[key] for key in ("id", "name", "owners", "verify_commands", "invariants")}],
+        )
+        self.assertIn("repo_docs.py verify --impacted", [row["command"] for row in impact["next_actions"]])
+
+        self.write("tests/test_documents.py", "# Exists\n")
+        drift = self.envelope(self.run_cli("drift", code=3), "drift", "[R]")["data"]
+        dead, = drift["dead_verification_commands"]
+        self.assertEqual(dead["feature_id"], "background-jobs")
+        self.assertEqual(dead["command"], "node --test tests/jobs/unit.cjs")
+        self.assertEqual(dead["missing_paths"], ["tests/jobs/unit.cjs"])
+        self.write("tests/jobs/unit.cjs", "// Exists\n")
+        clear = self.envelope(self.run_cli("drift"), "drift", "[R]")["data"]
+        self.assertEqual(clear["dead_verification_commands"], [])
+
+    def test_feature_map_symlink_cannot_read_outside_root(self) -> None:
+        feature_map = self.write_feature_map()
+        outside = self.root.parent / "outside.md"
+        feature_map.replace(outside)
+        try:
+            feature_map.symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"Creating symlinks is unavailable: {exc}")
+        packet = self.envelope(self.run_cli("features"), "features", "[R]")
+        self.assertEqual(packet["data"], {"present": False, "features": []})
+
+    def test_drift_checks_verification_script_at_repository_root(self) -> None:
+        self.write(
+            "docs/FEATURES.md",
+            "| Feature | Verify |\n| --- | --- |\n| Job | `python gone.py` |\n",
+        )
+        drift = self.envelope(self.run_cli("drift", code=3), "drift", "[R]")["data"]
+        dead, = drift["dead_verification_commands"]
+        self.assertEqual(dead["command"], "python gone.py")
+        self.assertEqual(dead["missing_paths"], ["gone.py"])
+        self.write("gone.py", "# Restored\n")
+        clear = self.envelope(self.run_cli("drift"), "drift", "[R]")["data"]
+        self.assertEqual(clear["dead_verification_commands"], [])
+
     def configure_harness(self) -> Path:
         self.write(
             "checks/run.py",
@@ -445,6 +594,460 @@ class RepoDocsCliTests(unittest.TestCase):
             f"  - name: Quality\n    cmd: {commands['benchmark']}\n    cwd: checks\n"
             "    expect_json_field: metrics.ndcg_at_10\n    min_value: 0.8\n    max_value: 1\n",
         )
+
+    def configure_feature_checks(self) -> None:
+        self.write(
+            "checks/feature.py",
+            "import sys\nfrom pathlib import Path\n"
+            "mode = sys.argv[1]\n"
+            "Path('state', mode + '-ran').touch()\n"
+            "if mode == 'jobs':\n"
+            "    print('TOKEN=fixtureValue0123', file=sys.stderr)\n"
+            "    raise SystemExit(7)\n",
+        )
+        self.write(
+            "intelligence/policies/harness.yaml",
+            "fast_checks:\n"
+            "  - name: Existing fast check\n"
+            "    cmd: '{python} -S -c \"print(1)\"'\n"
+            "feature_checks:\n"
+            "  - name: Intake check\n"
+            "    feature: document-processing\n"
+            '    cmd: "{python} -S checks/feature.py intake"\n'
+            '    paths: ["src/documents/"]\n'
+            "  - name: Job smoke\n"
+            "    feature: background-jobs\n"
+            '    cmd: "{python} -S checks/feature.py jobs"\n',
+        )
+
+    def test_verify_selects_configured_checks_and_records_evidence(self) -> None:
+        self.envelope(self.run_cli("bootstrap", "--retrieval", "off"), "bootstrap", "[M]")
+        self.write_feature_map()
+        self.configure_feature_checks()
+        self.write("state/changed.txt", "src/documents/new.py\n")
+        before = self.snapshot()
+        for filters in ((), ("--impacted",), ("--feature", "DOCuMENT-PRoCESS"), ("--feature", "intake check")):
+            with self.subTest(filters=filters):
+                packet = self.envelope(self.run_cli(
+                    "verify", "--dry-run", "--changed-files", "state/changed.txt", *filters,
+                ), "verify", "[R]")
+                self.assertEqual([check["name"] for check in packet["data"]["selected_checks"]], ["Intake check"])
+        self.assertEqual(self.snapshot(), before)
+
+        self.write("state/changed.txt", "src/jobs/run.py\n")
+        mapped = self.envelope(self.run_cli(
+            "verify", "--impacted", "--dry-run", "--changed-files", "state/changed.txt",
+        ), "verify", "[R]")
+        self.assertEqual([check["name"] for check in mapped["data"]["selected_checks"]], ["Job smoke"])
+        self.write("state/changed.txt", "src/documents-legacy/old.py\n")
+        unrelated = self.envelope(self.run_cli(
+            "verify", "--dry-run", "--changed-files", "state/changed.txt",
+        ), "verify", "[R]")
+        self.assertEqual(unrelated["data"]["selected_checks"], [])
+
+        passed = self.envelope(self.run_cli("verify", "--feature", "intake"), "verify", "[L]")
+        self.assertEqual([check["name"] for check in passed["data"]["selected_checks"]], ["Intake check"])
+        self.assertTrue((self.root / "state/intake-ran").is_file())
+        self.assertFalse((self.root / "state/jobs-ran").exists())
+        evidence_path = self.root / VERIFICATION_PATH
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(evidence), {
+            "schema_version", "recorded_at", "mode", "changed_files", "status", "checks", "evidence_digest",
+        })
+        self.assertEqual(evidence["status"], "ok")
+        self.assertEqual(evidence["mode"], "feature")
+        self.assertRegex(evidence["evidence_digest"], r"^sha256:[0-9a-f]{64}$")
+
+        gate = self.envelope(self.run_cli("gate", "--gear", "fast"), "gate", "[L]")["data"]
+        self.assertEqual([check["name"] for check in gate["harness"]["checks"]], ["Existing fast check"])
+        self.assertFalse((self.root / "state/jobs-ran").exists())
+        self.assertEqual(gate["verification_evidence"], {
+            "status": "ok", "recorded_at": evidence["recorded_at"], "evidence_digest": evidence["evidence_digest"],
+            "passed_count": 1, "failed_count": 0,
+        })
+
+        all_result = self.run_cli("verify", "--all", code=4)
+        blocked = self.envelope(all_result, "verify", "[L]")
+        self.assertIn("repo_docs.py verify --all", [action["command"] for action in blocked["next_actions"]])
+        self.assertTrue((self.root / "state/jobs-ran").is_file())
+        self.assertIn("[REDACTED]", all_result.stdout)
+        for output in (evidence_path.read_text(encoding="utf-8"), all_result.stdout):
+            self.assertNotIn("fixtureValue0123", output)
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        self.assertEqual(evidence["status"], "gate_blocked")
+        self.assertEqual({row["name"]: row["status"] for row in evidence["checks"]}, {
+            "Intake check": "passed", "Job smoke": "failed",
+        })
+        self.write("state/changed.txt", "src/jobs/run.py\n")
+        review = self.envelope(self.run_cli(
+            "review-packet", "--changed-files", "state/changed.txt",
+        ), "review-packet", "[R]")["data"]
+        self.assertEqual(review["verification_evidence"]["failed_count"], 1)
+        self.assertEqual(review["harness_summary"]["passed_count"], 1)
+        self.assertEqual(review["impact"]["impacted_features"][0]["id"], "background-jobs")
+        self.assertIn("Keep completed work.", json.dumps(review["feature_invariants"]))
+
+        named = self.envelope(self.run_cli(
+            "verify", "--feature", "job smoke", "--harness", "intelligence/policies/harness.yaml",
+            "--changed-files", "state/changed.txt", code=4,
+        ), "verify", "[L]")
+        retry, = [row["command"] for row in named["next_actions"] if row["command"].startswith("repo_docs.py verify ")]
+        self.assertIn("--feature <name>", retry)
+        self.assertIn("--harness ", retry)
+        self.assertIn("--changed-files ", retry)
+
+    def test_verify_reports_documented_commands_without_running_them(self) -> None:
+        self.write_feature_map()
+        before = self.snapshot()
+        result = self.envelope(self.run_cli(
+            "verify", "--feature", "background", "--dry-run",
+        ), "verify", "[R]")
+        self.assertEqual(result["data"]["selected_checks"], [])
+        self.assertIn("node --test tests/jobs/unit.cjs", json.dumps(result["diagnostics"]))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_gate_receipt_cannot_overwrite_verification_or_loop_state(self) -> None:
+        for artifact in (VERIFICATION_PATH, LOOP_PATH):
+            self.write(artifact, "existing state\n")
+        before = self.snapshot()
+        for artifact in (VERIFICATION_PATH, LOOP_PATH):
+            for mode, safety in (("--finalize", "[L]"), ("--verify-finalized", "[R]")):
+                with self.subTest(artifact=artifact, mode=mode):
+                    packet = self.envelope(self.run_cli("gate", mode, "--receipt", artifact, code=2), "gate", safety)
+                    self.assertEqual(packet["error"]["code"], "gate.path_conflict")
+        self.assertEqual(self.snapshot(), before)
+
+    def configure_failing_loop(self) -> None:
+        self.envelope(self.run_cli("bootstrap", "--retrieval", "off"), "bootstrap", "[M]")
+        self.configure_feature_checks()
+        self.write_feature_map()
+        self.write("state/loop-changes.txt", "src/jobs/run.py\n")
+
+    def test_loop_tracks_repeated_blocker_and_read_only_status(self) -> None:
+        self.envelope(self.run_cli("loop", "step", code=2), "loop", "[L]")
+        self.configure_failing_loop()
+        self.envelope(self.run_cli("loop", "start", "--goal", "작업 확인"), "loop", "[L]")
+        args = ("loop", "step", "--gear", "fast", "--verify-impacted", "--changed-files", "state/loop-changes.txt")
+        first = self.envelope(self.run_cli(*args, code=4), "loop", "[L]")["data"]
+        self.assertEqual(first["round"], 1)
+        self.assertEqual(first["consecutive_repeats"], 1)
+        self.assertRegex(first["blocker_fingerprint"], r"^sha256:[0-9a-f]{64}$")
+        retry = json.dumps(first["retry_context"])
+        self.assertIn("Job smoke", retry)
+        self.assertIn("Keep completed work.", retry)
+        self.assertIn("[REDACTED]", retry)
+        self.assertNotIn("fixtureValue0123", retry)
+        self.assertTrue((self.root / "state/repo_docs_harness_last.json").exists())
+
+        # The two commands produce different evidence receipts, but retain the same blocker.
+        second = self.envelope(self.run_cli(*args, code=6), "loop", "[L]")
+        self.assertEqual(second["data"]["loop_state"], "stuck")
+        self.assertEqual(second["data"]["round"], 2)
+        self.assertEqual(second["data"]["consecutive_repeats"], 2)
+        self.assertEqual(second["data"]["blocker_fingerprint"], first["blocker_fingerprint"])
+        self.assertIn("repo_docs.py review-packet", [row["command"] for row in second["next_actions"]])
+        before = self.snapshot()
+        status = self.envelope(self.run_cli("loop", "status"), "loop", "[R]")["data"]
+        self.assertEqual(status["loop_state"], "stuck")
+        self.assertEqual(status["remaining_rounds"], 3)
+        self.assertGreater(status["remaining_seconds"], 0)
+        self.assertEqual(status["blocker_fingerprint"], first["blocker_fingerprint"])
+        self.assertEqual(self.snapshot(), before)
+
+        self.envelope(self.run_cli("loop", "reset"), "loop", "[L]")
+        self.assertFalse((self.root / LOOP_PATH).exists())
+        reset = self.envelope(self.run_cli("loop", "status"), "loop", "[R]")["data"]
+        self.assertFalse(reset["present"])
+
+    def test_loop_enforces_round_and_time_budgets_without_blocking_last_pass(self) -> None:
+        self.configure_failing_loop()
+        start = ("loop", "start", "--goal", "Check reversal", "--max-rounds", "1")
+        step = ("loop", "step", "--gear", "fast", "--verify-impacted")
+        self.envelope(self.run_cli(*start), "loop", "[L]")
+        limit = self.envelope(self.run_cli(*step, "--changed-files", "state/loop-changes.txt", code=6), "loop", "[L]")["data"]
+        self.assertEqual(limit["round"], 1)
+        self.assertEqual(limit["consecutive_repeats"], 1)
+        self.assertEqual(limit["remaining_rounds"], 0)
+
+        self.envelope(self.run_cli("loop", "reset"), "loop", "[L]")
+        self.envelope(self.run_cli(*start, "--time-budget-seconds", "1"), "loop", "[L]")
+        state_path = self.root / LOOP_PATH
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state["started_at"] = "2000-01-01T00:00:00+00:00"
+        self.write(LOOP_PATH, json.dumps(state))
+        budget = self.envelope(self.run_cli(*step, "--changed-files", "state/loop-changes.txt", code=6), "loop", "[L]")["data"]
+        self.assertEqual(budget["round"], 0)
+        self.assertEqual(budget["remaining_seconds"], 0)
+
+        self.envelope(self.run_cli("loop", "reset"), "loop", "[L]")
+        self.envelope(self.run_cli(*start), "loop", "[L]")
+        self.write("state/loop-changes.txt", "src/documents/intake.py\n")
+        ready = self.envelope(self.run_cli(*step, "--changed-files", "state/loop-changes.txt"), "loop", "[L]")
+        self.assertEqual(ready["data"]["loop_state"], "ready_to_finalize")
+        self.assertEqual(ready["data"]["remaining_rounds"], 0)
+        self.assertIn("repo_docs.py review-packet", [row["command"] for row in ready["next_actions"]])
+        self.assertTrue(any("--finalize" in row["command"] for row in ready["next_actions"]))
+        self.assertTrue((self.root / "state/intake-ran").exists())
+
+    def test_loop_rejects_concurrent_writers_but_status_can_read(self) -> None:
+        self.envelope(self.run_cli("loop", "start", "--goal", "Scoped writer"), "loop", "[L]")
+        before = self.snapshot()
+        with repo_docs.loop_writer(self.root):
+            self.envelope(self.run_cli("loop", "reset", code=1), "loop", "[L]")
+            self.envelope(self.run_cli("loop", "status"), "loop", "[R]")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_cap_output_preserves_head_and_tail_when_recapped(self) -> None:
+        head_tag = "FAIL: test_first_case_identity"
+        tail_tag = "AssertionError: final_error_summary"
+        raw = f"{head_tag}\n" + "x" * 1600 + f"\n{tail_tag}"
+        capped = repo_docs.cap_output(raw, 1000)
+        for output, limit in (
+            (capped, 1000),
+            (repo_docs.cap_output(raw, 300), 300),
+            (repo_docs.cap_output(capped, 300), 300),
+            (repo_docs.cap_output(capped, len(capped) - 1), len(capped) - 1),
+        ):
+            with self.subTest(limit=limit):
+                self.assertLessEqual(len(output), limit)
+                self.assertEqual(output.count("[truncated "), 1)
+                self.assertEqual(output.count("...[truncated]..."), 1)
+                self.assertTrue(output.splitlines()[1].startswith(head_tag))
+                self.assertTrue(output.endswith(tail_tag))
+                self.assertEqual(repo_docs.cap_output(output, limit), output)
+
+    def test_cap_output_keeps_redaction_markers_whole_at_both_boundaries(self) -> None:
+        marker = repo_docs.REDACTED
+        half_marker = len(marker) // 2
+        raw = f"HEAD {marker}\n" + "x" * 1600 + f"\n{marker} TAIL"
+        for limit in (1000, 300):
+            with self.subTest(limit=limit):
+                # Locate both cuts on the baseline, then make each cut bisect a marker.
+                head, _, tail = repo_docs.cap_output(raw, limit).partition(repo_docs.TRUNCATION_MARK)
+                head_cut = len(head.split("\n", 1)[1])
+                tail_cut = len(raw) - len(tail)
+                pieces = list(raw)
+                for cut in (head_cut, tail_cut):
+                    start = cut - half_marker
+                    pieces[start:start + len(marker)] = marker
+                output = repo_docs.cap_output("".join(pieces), limit)
+                self.assertLessEqual(len(output), limit)
+                self.assertIn(f"HEAD {marker}", output)
+                self.assertTrue(output.endswith(f"{marker} TAIL"))
+                remainder = output.replace(marker, "")
+                self.assertNotIn(marker[:half_marker], remainder)
+                self.assertNotIn(marker[half_marker:], remainder)
+
+    def test_capped_output_stays_redacted_when_scrubbed_again(self) -> None:
+        raw = "a" * 111 + " password=fixtureHeadValue " + "z" * 500 + " TOKEN=fixtureTailValue"
+        capped = repo_docs.output_tail(raw, 300)
+        self.assertLessEqual(len(capped), 300)
+        self.assertIn(repo_docs.TRUNCATION_MARK, capped)
+        self.assertTrue(capped.endswith(f"TOKEN={repo_docs.REDACTED}"))
+        self.assertNotIn("fixtureHeadValue", capped)
+        self.assertNotIn("fixtureTailValue", capped)
+        self.assertEqual(repo_docs.scrub_secrets(capped), capped)
+
+    def test_loop_continuation_user_veto_and_human_steer_reset(self) -> None:
+        self.configure_failing_loop()
+        feature_script = self.root / "checks/feature.py"
+        feature_script.write_text(
+            feature_script.read_text(encoding="utf-8").replace(
+                "if mode == 'jobs':\n",
+                "if mode == 'jobs':\n"
+                "    print('HEAD_MARKER: first_assertion_failure')\n"
+                "    print('M' * 1500)\n"
+                "    print('TAIL_MARKER: final_error_summary')\n",
+            ),
+            encoding="utf-8",
+        )
+        goal_secret = "fixtureGoalValue"
+        started = self.envelope(
+            self.run_cli("loop", "start", "--goal", f"Fix flaky check TOKEN={goal_secret}", "--max-rounds", "3"),
+            "loop", "[L]",
+        )["data"]
+        self.assertEqual(started["synthetic_turns_since_human"], 0)
+        self.assertEqual(started["audit_log"][-1]["event"], "start")
+        self.assertEqual(started["audit_log"][-1]["origin"], "human")
+
+        args = ("loop", "step", "--gear", "fast", "--verify-impacted", "--changed-files", "state/loop-changes.txt")
+        first = self.envelope(self.run_cli(*args, code=4), "loop", "[L]")["data"]
+        self.assertEqual(first["round"], 1)
+        self.assertEqual(first["synthetic_turns_since_human"], 1)
+        cont = first["continuation"]
+        self.assertEqual(cont["hook"], "turn.end")
+        self.assertEqual(cont["action"], "session.continue")
+        self.assertTrue(cont["allowed"])
+        self.assertEqual(cont["origin"], "synthetic")
+        self.assertEqual(cont["reason"], "retry_blockers")
+        self.assertIn("Fix flaky check", cont["content"])
+        self.assertIn(f"TOKEN={repo_docs.REDACTED}", cont["content"])
+        self.assertNotIn(goal_secret, cont["content"])
+        self.assertNotIn("fixtureValue0123", cont["content"])
+        failed = first["retry_context"]["failed_checks"][0]
+        self.assertLessEqual(len(failed["stdout_tail"]), 300)
+        self.assertIn("HEAD_MARKER", failed["stdout_tail"])
+        self.assertIn("TAIL_MARKER", failed["stdout_tail"])
+        self.assertIn(repo_docs.REDACTED, failed["stderr_tail"])
+        self.assertNotIn("fixtureValue0123", failed["stderr_tail"])
+
+        # User-work-first veto does not spend a round or advance synthetic turns.
+        before = self.snapshot()
+        before.pop(LOOP_PATH)
+        vetoed = self.envelope(self.run_cli(*args, "--user-input-waiting", code=0), "loop", "[L]")
+        self.assertEqual(vetoed["diagnostics"]["vetoed_by"], "user_input_waiting")
+        self.assertEqual(vetoed["data"]["round"], 1)
+        self.assertEqual(vetoed["data"]["synthetic_turns_since_human"], 1)
+        self.assertEqual(vetoed["data"]["continuation"]["action"], "stop")
+        self.assertFalse(vetoed["data"]["continuation"]["allowed"])
+        self.assertEqual(vetoed["data"]["continuation"]["reason"], "vetoed_user_input_waiting")
+        self.assertEqual(vetoed["data"]["audit_log"][-1]["decision"], "vetoed")
+        after = self.snapshot()
+        saved_veto = json.loads(after.pop(LOOP_PATH))
+        self.assertEqual(after, before)
+        self.assertEqual(saved_veto["audit_log"], vetoed["data"]["audit_log"])
+
+        # Second normal failing round trips repeated-blocker circuit breaker.
+        stuck = self.envelope(self.run_cli(*args, code=6), "loop", "[L]")["data"]
+        self.assertEqual(stuck["loop_state"], "stuck")
+        self.assertEqual(stuck["round"], 2)
+        self.assertEqual(stuck["blocker_fingerprint"], first["blocker_fingerprint"])
+        self.assertEqual(stuck["synthetic_turns_since_human"], 2)
+        self.assertFalse(stuck["continuation"]["allowed"])
+        self.assertEqual(stuck["continuation"]["reason"], "repeated_blocker")
+
+        # Human steering resets repeated-blocker and synthetic counters and resumes the loop.
+        masked_note = "switch root cause with " + ": ".join(["pass" + "word", "dummyInput"])
+        steered = self.envelope(
+            self.run_cli("loop", "steer", "--note", masked_note),
+            "loop", "[L]",
+        )["data"]
+        self.assertEqual(steered["loop_state"], "running")
+        self.assertEqual(steered["consecutive_repeats"], 0)
+        self.assertIsNone(steered["blocker_fingerprint"])
+        self.assertEqual(steered["synthetic_turns_since_human"], 0)
+        self.assertEqual(steered["last_steer"]["origin"], "human")
+        self.assertIn(repo_docs.REDACTED, steered["last_steer"]["note"])
+        self.assertNotIn("dummyInput", json.dumps(steered))
+        self.assertEqual(steered["audit_log"][-1]["event"], "steer")
+        self.assertEqual(steered["audit_log"][-1]["decision"], "steered_resumed")
+        self.assertEqual(steered["audit_log"][-1]["note"], steered["last_steer"]["note"])
+        state_path = self.root / LOOP_PATH
+        saved = state_path.read_text(encoding="utf-8")
+        self.assertNotIn("dummyInput", saved)
+        self.assertEqual(json.loads(saved)["last_steer"], steered["last_steer"])
+
+        # Exhaust remaining round (round 3/3) -> stuck; steer without extension stays stuck (exit 6).
+        exhausted = self.envelope(self.run_cli(*args, code=6), "loop", "[L]")["data"]
+        self.assertEqual(exhausted["round"], 3)
+        self.assertEqual(exhausted["remaining_rounds"], 0)
+        self.assertEqual(exhausted["continuation"]["reason"], "round_budget_exhausted")
+        still_stuck = self.envelope(
+            self.run_cli("loop", "steer", "--note", "no extension", code=6), "loop", "[L]",
+        )["data"]
+        self.assertEqual(still_stuck["loop_state"], "stuck")
+        self.assertEqual(still_stuck["continuation"]["reason"], "budget_still_exhausted")
+
+        # Extending rounds via loop steer restores running state.
+        extended = self.envelope(
+            self.run_cli("loop", "steer", "--note", "add one more round", "--add-rounds", "1", "--add-seconds", "60"),
+            "loop", "[L]",
+        )["data"]
+        self.assertEqual(extended["loop_state"], "running")
+        self.assertEqual(extended["max_rounds"], 4)
+        self.assertEqual(extended["remaining_rounds"], 1)
+        self.assertEqual(extended["time_budget_seconds"], exhausted["time_budget_seconds"] + 60)
+
+    def test_loop_loads_state_without_synthetic_turns_or_audit_log(self) -> None:
+        self.envelope(self.run_cli("loop", "start", "--goal", "Resume old session"), "loop", "[L]")
+        state_path = self.root / LOOP_PATH
+        legacy = json.loads(state_path.read_text(encoding="utf-8"))
+        del legacy["synthetic_turns_since_human"]
+        del legacy["audit_log"]
+        legacy_content = json.dumps(legacy)
+        self.write(LOOP_PATH, legacy_content)
+        legacy_status = self.envelope(self.run_cli("loop", "status"), "loop", "[R]")["data"]
+        self.assertEqual(legacy_status["synthetic_turns_since_human"], 0)
+        self.assertEqual(legacy_status["audit_log"], [])
+        self.assertEqual(state_path.read_text(encoding="utf-8"), legacy_content)
+        self.envelope(self.run_cli("loop", "steer", "--note", "Continue previous work"), "loop", "[L]")
+        updated = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated["synthetic_turns_since_human"], 0)
+        self.assertEqual([entry["event"] for entry in updated["audit_log"]], ["steer"])
+
+    def test_loop_blocker_fingerprint_normalizes_path_and_time_noise(self) -> None:
+        failure = {"source": "harness", "code": "harness.failed", "name": "Check examples"}
+        invariant = {"source": "validator", "code": "docs.link_missing", "message": "Repair the link."}
+        first = {**failure, "message": 'Could not read "/tmp/run one/out.txt" at 2026-12-15T10:01:23Z\nExtra'}
+        second = {**failure, "message": r'Could not read "C:\run two\again.txt" at 2026-12-16T07:02:00+09:00'}
+        fingerprint = repo_docs.loop_blocker_fingerprint([first, invariant])
+        self.assertEqual(fingerprint, repo_docs.loop_blocker_fingerprint([invariant, second]))
+        self.assertNotEqual(fingerprint, repo_docs.loop_blocker_fingerprint([
+            first, {**invariant, "message": "A different blocker."},
+        ]))
+
+    def test_review_packet_scrubs_diff_and_preserves_repository_snapshot(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("Git is needed for this fixture")
+        path = self.write("src/documents/intake.py", "VALUE = 1\n")
+        self.write("stage-only.txt", "staged sentinel\n")
+        self.write_feature_map()
+        self.git("init", "-q")
+        self.git("add", "src/documents/intake.py", "stage-only.txt")
+        self.write(".gitattributes", "*.py filter=fixture\n")
+        self.git("config", "filter.fixture.clean", "nonexistent-repo-docs-clean-filter")
+        self.git("config", "filter.fixture.required", "true")
+        self.git("config", "diff.external", "nonexistent-repo-docs-diff-driver")
+        path.write_text('API_KEY = "fixtureValue0123"\n' + "# large line " + "x" * 300 + "\n", encoding="utf-8")
+        before = self.snapshot()
+        index = self.root / ".git/index"
+        index_mtime = index.stat().st_mtime_ns
+        with mock.patch.dict(os.environ, {"GIT_OPTIONAL_LOCKS": "1"}):
+            result = self.run_cli("review-packet", "--max-diff-chars", "240")
+            data = self.envelope(result, "review-packet", "[R]")["data"]
+            second = self.envelope(self.run_cli("review-packet", "--max-diff-chars", "240"), "review-packet", "[R]")
+            marker_start = data["diff_excerpt"].index("[REDACTED]")
+            cap = marker_start + 3
+            boundary = self.envelope(self.run_cli(
+                "review-packet", "--max-diff-chars", str(cap),
+            ), "review-packet", "[R]")["data"]
+        self.assertIn("src/documents/intake.py", data["changed_files"])
+        self.assertIn("stage-only.txt", data["changed_files"])
+        self.assertIn("docs/FEATURES.md", data["changed_files"])
+        self.assertEqual(data["diff_scope"], "unstaged_tracked")
+        self.assertIn("src/documents/intake.py", data["diff_stat"])
+        self.assertNotIn("stage-only.txt", data["diff_stat"])
+        self.assertNotIn("staged sentinel", data["diff_excerpt"])
+        self.assertIn("[REDACTED]", data["diff_excerpt"])
+        self.assertNotIn("fixtureValue0123", result.stdout)
+        self.assertLessEqual(len(data["diff_excerpt"]), 240)
+        self.assertTrue(data["diff_truncated"])
+        self.assertRegex(data["packet_digest"], r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(data["packet_digest"], second["data"]["packet_digest"])
+        self.assertTrue(boundary["diff_truncated"])
+        self.assertLessEqual(len(boundary["diff_excerpt"]), cap)
+        self.assertEqual(boundary["diff_excerpt"], data["diff_excerpt"][:marker_start])
+        for packet in (data, boundary):
+            fields = {key: packet[key] for key in ("changed_files", "diff_stat", "diff_excerpt", "feature_invariants")}
+            encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            self.assertEqual(packet["packet_digest"], f"sha256:{hashlib.sha256(encoded).hexdigest()}")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(index.stat().st_mtime_ns, index_mtime)
+
+    def test_review_packet_succeeds_without_git(self) -> None:
+        self.write("state/changed.txt", "src/documents/intake.py\n")
+        self.write_feature_map()
+        empty_bin = self.root.parent / "empty-bin"
+        empty_bin.mkdir()
+        before = self.snapshot()
+        with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
+            packet = self.envelope(self.run_cli(
+                "review-packet", "--changed-files", "state/changed.txt",
+            ), "review-packet", "[R]")
+        self.assertEqual(packet["data"]["changed_files"], ["src/documents/intake.py"])
+        self.assertEqual(packet["data"]["diff_excerpt"], "")
+        self.assertTrue(packet["diagnostics"].get("git_status"))
+        self.assertEqual(self.snapshot(), before)
 
     def test_gate_runs_harness_checks_and_blocks_benchmark_failures(self) -> None:
         self.envelope(
@@ -543,6 +1146,23 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertTrue(launch.call_args.kwargs["shell"])
         self.assertEqual(row["status"], "passed")
 
+    def test_harness_keeps_cp949_child_output(self) -> None:
+        self.write(
+            "checks/cp949.py",
+            "import sys\n"
+            "sys.stdout.buffer.write('한글 출력'.encode('cp949'))\n"
+            "sys.stderr.buffer.write('한글 오류'.encode('cp949'))\n",
+        )
+        check = {
+            "name": "CP949", "cmd": "{python} -S checks/cp949.py", "cwd": ".",
+            "required": True, "timeout_seconds": 10,
+        }
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp949"}):
+            row = repo_docs.run_harness_check(self.root, "feature_checks", check)
+        self.assertEqual(row["status"], "passed")
+        self.assertEqual(row["stdout_tail"], "한글 출력")
+        self.assertEqual(row["stderr_tail"], "한글 오류")
+
     def test_gate_cwd_confined_and_validator_failure_structured(self) -> None:
         self.envelope(
             self.run_cli("bootstrap", "--intelligence", "on", "--retrieval", "off"),
@@ -613,6 +1233,8 @@ class RepoDocsCliTests(unittest.TestCase):
             "import subprocess, sys\n"
             "child = subprocess.Popen([sys.executable, '-S', 'child.py'], "
             "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "sys.stdout.buffer.write('타임아웃 출력\\n'.encode('cp949'))\n"
+            "sys.stderr.buffer.write('타임아웃 오류\\n'.encode('cp949'))\n"
             "print('accessToken=fixtureAccess apiKey=fixtureApi tokens: [fixtureYamlList]', flush=True)\n"
             "print('{\"tokens\": [\"fixtureJsonList\", \"fixtureSecond\"]}', file=sys.stderr, flush=True)\n"
             "child.wait()\n",
@@ -624,7 +1246,8 @@ class RepoDocsCliTests(unittest.TestCase):
             f"fast_checks:\n  - name: Wait for child\n    cmd: {json.dumps(command)}\n"
             "    cwd: checks\n    timeout_seconds: 1\n",
         )
-        result = self.run_cli("gate", "--gear", "fast", code=4)
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp949"}):
+            result = self.run_cli("gate", "--gear", "fast", code=4)
         data = self.envelope(result, "gate", "[L]")["data"]
         row, = data["harness"]["checks"]
         self.assertEqual((row["status"], row["code"]), ("timed_out", "harness.timeout"))
@@ -635,6 +1258,8 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertIn("apiKey=[REDACTED]", row["stdout_tail"])
         self.assertIn("tokens: [REDACTED]", row["stdout_tail"])
         self.assertIn('"tokens": [REDACTED]', row["stderr_tail"])
+        self.assertIn("타임아웃 출력", row["stdout_tail"])
+        self.assertIn("타임아웃 오류", row["stderr_tail"])
         summary = (self.root / "state/repo_docs_harness_last.json").read_text(encoding="utf-8")
         for secret in ("fixtureAccess", "fixtureApi", "fixtureYamlList", "fixtureJsonList", "fixtureSecond"):
             self.assertNotIn(secret, result.stdout)
@@ -662,6 +1287,8 @@ class RepoDocsCliTests(unittest.TestCase):
         log = self.root / "wiki/_meta/log.md"
         log_content = log.read_text(encoding="utf-8") + "\n- Final gate fixture update.\n"
         log.write_text(log_content, encoding="utf-8")
+        self.write(VERIFICATION_PATH, "{}\n")
+        self.write(LOOP_PATH, "{}\n")
 
         finalized = self.envelope(
             self.run_cli("gate", "--gear", "fast", "--finalize"), "gate", "[L]",
@@ -683,6 +1310,8 @@ class RepoDocsCliTests(unittest.TestCase):
         with receipt_path.open("a", encoding="utf-8") as handle:
             handle.write("\n")
         changed_list.unlink()
+        for artifact in (VERIFICATION_PATH, LOOP_PATH):
+            self.write(artifact, '{"fixture": "changed after finalization"}\n')
 
         for list_contents in (None, "deliberately different\n"):
             with self.subTest(list_contents=list_contents):

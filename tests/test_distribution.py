@@ -80,6 +80,14 @@ class DistributionTests(unittest.TestCase):
             self.assertTrue(
                 (installed_repo_docs / "assets" / "intelligence" / "harness.template.yaml").is_file()
             )
+            agents_template = Path("assets") / "AGENTS.template.md"
+            installed_template = (installed_repo_docs / agents_template).read_text(encoding="utf-8")
+            self.assertEqual(
+                installed_template,
+                (ROOT / ".agents" / "skills" / repo_docs / agents_template).read_text(encoding="utf-8"),
+            )
+            self.assertLessEqual(len(installed_template.splitlines()), 45)
+            self.assertNotIn("<!--", installed_template)
             repo_docs_text = (installed_repo_docs / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn('"<SKILL_DIR>/scripts/bootstrap_repo_docs.py"', repo_docs_text)
             self.assertIn('"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"', repo_docs_text)

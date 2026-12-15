@@ -109,6 +109,11 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(report["post_validation"]["summary"]["errors"], 0)
         self.assertEqual(report["post_validation"]["errors"], [])
         self.assertEqual(report["skipped_existing"], [])
+        self.assertNotIn("agents_workflow_snippet", report)
+
+        agents = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(agents.splitlines()), 45)
+        self.assertNotIn("<!--", agents)
 
         for path, collection in MANIFESTS.items():
             text = (self.root / path).read_text(encoding="utf-8")
@@ -182,15 +187,29 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(dry_run["created"], [])
         self.assertEqual(dry_run["skipped_existing"], ["AGENTS.md"])
         self.assertIsNone(dry_run["post_validation"])
+        snippet = dry_run["agents_workflow_snippet"]
+        self.assertEqual(len(snippet.splitlines()), 3)
+        self.assertTrue(snippet.startswith("## Workflow (Repo Docs CLI)\n"))
+        template_lines = (SKILL / "assets" / "AGENTS.template.md").read_text(encoding="utf-8").splitlines()
+        heading = template_lines.index("### Workflow (Repo Docs CLI)")
+        self.assertEqual(snippet.splitlines(), [template_lines[heading][1:], *template_lines[heading + 2:heading + 4]])
+        self.assertIn('python3 -S "<SKILL_DIR>/scripts/repo_docs.py"', snippet)
+        for command in ("orient", "impact", "verify --impacted", "gate --finalize", "--help"):
+            self.assertIn(f"repo_docs.py {command}", snippet)
+        self.assertNotIn("<!--", snippet)
         text = self.run_cli(BOOTSTRAP, *args, "--dry-run", "--format", "text")
         self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
         self.assertIn("Would create:", text.stdout)
         self.assertIn("- AGENTS.md", text.stdout)
+        self.assertIn(snippet, text.stdout)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(original.stat().st_mtime_ns, mtime)
 
         applied = self.checked_output(self.run_cli(BOOTSTRAP, *args))
         self.assertEqual(applied["created"], dry_run["planned"])
+        self.assertEqual(applied["agents_workflow_snippet"], snippet)
+        self.assertEqual(original.read_bytes(), before["AGENTS.md"])
+        self.assertEqual(original.stat().st_mtime_ns, mtime)
 
     def test_preserves_existing_files_and_reports_initial_legacy(self) -> None:
         originals = {

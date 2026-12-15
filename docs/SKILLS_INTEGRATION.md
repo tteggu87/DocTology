@@ -129,11 +129,24 @@ the Repo Docs `SKILL.md`.
 On Windows, use your active environment's `python` in place of `python3`.
 
 ```bash
-python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help-json
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help
 python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . orient --task "review entrypoints"
 python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . impact
-python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . drift
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . verify --impacted --dry-run
 ```
+
+Use `<command> --help` for instructions and examples, or `<command> --help-json`
+for the command schema. `features` reads the optional [feature map](FEATURES.md).
+`verify` runs matching `feature_checks` from the harness and stores evidence
+locally. The map's Markdown examples give agents manual commands to run.
+`loop start` creates the bounded verification session. Use the `turn.end`
+`continuation` from `loop step` to decide whether to retry. A retry includes a
+redacted prompt and preserves both ends of truncated check output. Pass
+`--user-input-waiting` to yield before checks without consuming a round or
+synthetic turn. Use `loop steer --note <text>` to record human guidance in
+`audit_log`, clear repeated blockers, and extend budgets when needed.
+Use `review-packet` to give a fresh reviewer context and check summaries. See the
+[CLI workflow and harness schema](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
 
 For a full gate, run `gate --finalize` and then `gate --verify-finalized` after
 the last edit. Receipt verification skips the harness and derives any implicit
@@ -147,7 +160,7 @@ The child commands load site packages even when the Agent CLI runs with `-S`.
 To integrate checks in another repository, adapt the [harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
 to `intelligence/policies/harness.yaml`. Paths must resolve within the repository.
 Checks inherit the shell environment and have process-tree timeouts and
-redacted output. See the [command table and harness schema](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+redacted output.
 
 The compact [Repo Docs AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
 sets the reading budget and authority order in one root router. Fill its
@@ -160,14 +173,14 @@ the same exact list for both commands.
 The [14 evaluations](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
 include Fast path restraint and canonical-first correction of stale configuration defaults.
 
-Consult the
-[workflow guide](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md)
-for detailed checks and the [retrieval and template reference](../.agents/skills/repo-docs-intelligence-bootstrap/references/retrieval-and-templates.md)
-for commands and packaged files.
+The [retrieval and template reference](../.agents/skills/repo-docs-intelligence-bootstrap/references/retrieval-and-templates.md)
+describes retrieval commands and packaged files.
 
 Run the [Repo Docs bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
 to create missing files and install the retrieval helpers in an existing
-repository directory. Use `--dry-run` to preview the scaffold.
+repository directory. Use `--dry-run` to preview the scaffold. If the root
+`AGENTS.md` already exists, the result includes an `agents_workflow_snippet`
+for optional manual use.
 
 ```bash
 python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on

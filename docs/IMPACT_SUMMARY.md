@@ -7,7 +7,62 @@ superseded_by: N/A
 
 # Impact summary
 
+The [Repo Docs CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
+groups command help by workflow and connects the [feature map](FEATURES.md) to
+change impact and drift. Targeted verification records local evidence. The
+loop stops on repeated blockers or exhausted budgets. Output capping retains
+the head and tail of redacted check output without splitting masking markers.
+`loop step` emits `turn.end` continuation decisions and yields without
+consuming a round or synthetic turn when user input is waiting. `loop steer`
+records redacted human guidance and restores a stuck loop when budgets allow.
+Existing loop files load with defaults for the new fields.
+The review packet collects affected invariants, check summaries,
+and a redacted diff. Bootstrap provides a small root router for new repositories
+and a workflow snippet when preserving an existing `AGENTS.md`. See the
+[design](plans/2026-12-15-repo-docs-pstack-cli-and-slim-agents.md).
+
 ## Changed
+
+- `.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml`
+- `.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py`
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/SKILLS_INTEGRATION.md`
+- `docs/plans/2026-12-15-repo-docs-pstack-cli-and-slim-agents.md`
+- `docs/plans/README.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `intelligence/policies/harness.yaml`
+- `tests/test_distribution.py`
+- `tests/test_repo_docs_bootstrap.py`
+- `tests/test_repo_docs_cli.py`
+- `tests/test_repo_docs_intelligence_validator.py`
+- `wiki/_meta/log.md`
+
+## Checked Not Changed
+
+The [distribution entrypoint](../scripts/manage_skills.py) installs three
+skills. The [feature map](FEATURES.md) supplies workflow names and
+verification commands to the CLI.
+
+## Remaining Drift
+
+Native Windows execution is outside the local macOS verification environment.
+The [Windows CI matrix](../.github/workflows/ci.yml) defines CP949 and UTF-8 jobs.
+
+## Validator Summary
+
+The full gear checks the skills inventory, Repo Docs tests, Studio v2 smoke test,
+offline lexical recall, and repository documentation. Receipt verification
+compares the exact final change list and file contents. See the
+[verification workflow](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+
+## Studio v2 Step 3 search evaluation
 
 Studio v2 Step 3 adopted broader Korean–English technical vocabulary, length
 normalization for translated matches on full scans, and E5 cosine calibration
@@ -46,6 +101,15 @@ each round and after the final run. Across all candidates and both final
 profiles, false verifications stayed at zero and 22 of 40 unanswerable probes
 were classified as insufficient. The other 18 were classified as uncertain.
 Full per-round metrics are stored locally in `state/step3-loop-ledger.json`.
+
+The sealed manifest covered five label and audit files and four evaluation
+scripts. The [search profile definitions](../studio/core/search_profiles.py)
+matched the starting commit after the Round 3 rollback. The full gate passed
+before each training benchmark in advisory mode, which reports a missing
+changed-file list. The [focused regressions](../tests/test_studio_v2_precision.py)
+exercised translated matching, length normalization, and cosine calibration.
+The evaluation measured the pinned corpus at size 0. Larger-scale results
+and a separate baseline holdout measurement were outside this evaluation.
 
 ## Previous DocTology harness activation
 
@@ -173,25 +237,3 @@ Option C adds the [standard-library Repo Docs Agent CLI](../.agents/skills/repo-
 - `tests/test_distribution.py`
 - `tests/test_repo_docs_cli.py`
 - `wiki/_meta/log.md`
-
-## Checked Not Changed
-
-The [Repo Docs skill](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md)
-and [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
-remain 255 and 68 lines. The sealed manifest covers five label and audit files
-and four evaluation scripts. The [search profile definitions](../studio/core/search_profiles.py)
-match the starting commit after the Round 3 rollback.
-
-## Remaining Drift
-
-Step 3 measured the pinned corpus at size 0. Search at larger scales and a
-separate baseline holdout measurement are outside this evaluation.
-
-## Validator Summary
-
-The full gate passed before each train benchmark. Those runs used the default
-advisory validator mode, which reports that no changed-file list was supplied.
-The [focused regressions](../tests/test_studio_v2_precision.py) exercise
-translated matching, length normalization and cosine calibration. Finalizing
-the full gate seals the exact Git change list and checks the new docs. Read-only
-verification checks the receipt against the final contents.

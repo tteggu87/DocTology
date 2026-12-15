@@ -12,28 +12,25 @@ script paths start at `<SKILL_DIR>`, the directory containing this skill's
 ## Agent CLI
 
 Run `python3 -S "<SKILL_DIR>/scripts/repo_docs.py"` with `--repo-root <path>`
-(default `.`). Start with `orient`, edit, then run `impact`. Use `drift` to
-check structural docs and `gate --finalize` for full-gate changes. After the
-last edit and successful finalization, run `gate --verify-finalized`.
+(default `.`). On Windows, call the active environment's `python`. Run
+`--help` to choose a workflow group and `<command> --help` for options and
+examples. Help works before the target exists.
 
-| Command | Safety | Use |
-| --- | --- | --- |
-| `orient --task <text> --paths <path> ...` | `[R]` | Read canonical routes, live registrations, legacy dependencies, ADRs, plans, log entries, and available search candidates. Set `--max-chars` to bound the packet. |
-| `impact --changed-files <file>` | `[R]` | Classify Git changes or read an explicit newline-delimited list. Compare it with the impact summary. |
-| `impact --write-changed-list [path]` | `[L]` | Save the normalized list under `state/`, defaulting to `state/repo-docs-changed.txt`. |
-| `drift --include-tests` | `[R]` | Check registration coverage and resolution, local Markdown links, module coverage, and recorded legacy. `--include-tests` is optional. |
-| `gate --gear auto\|fast\|full` | `[L]` | Run the selected checks and bundled validator. Use `--skip-harness` for validator-only runs. |
-| `gate --verify-finalized` | `[R]` | Verify the receipt and exact change set without running the harness or writing repository state. |
-| `bootstrap --profile minimal\|full` | `[M]` or `[R]` with `--dry-run` | Delegate scaffold creation or preview to `bootstrap_repo_docs.py`. |
-| `search <query> --mode terms\|literal` | `[R]` | Discover candidate Markdown passages from the derived index. |
-| `traverse <start> --hops <n> --limit <n>` | `[R]` | Discover bounded link neighbors from the derived index. |
-| `index status\|doctor\|rebuild` | `[R]` for `status` and `doctor`, `[L]` for `rebuild` | Check quick freshness, verify exact integrity, or rebuild under `state/`. |
-| `dogfood` | `[R]` | Run the read-only compatibility inventory and validator. |
+1. Run `orient` before editing and `impact` afterward to identify affected
+   documentation and any affected features in `docs/FEATURES.md`.
+2. Use `verify --impacted --dry-run` to inspect feature checks. Run
+   `verify --impacted` to execute them and `drift` to check structural docs
+   and references to missing verification files.
+3. For full-gate changes, run `gate --finalize` after the last edit, then
+   confirm the exact change set and fingerprint with `gate --verify-finalized`.
 
-`[R]` is read-only, `[L]` permits local `state/` outputs, and `[M]` permits
-repository file changes. Root `--help-json` and command-specific help such as
-`orient --help-json` return `repo-docs-cli-help/v1` with parameters, recipes,
-safety, exit codes and the envelope schema. Help works before the target exists.
+`[R]` permits no CLI writes, `[L]` permits CLI outputs under `state/`, and
+`[M]` permits CLI changes to repository files. Project checks execute as
+ordinary shell processes with the caller's permissions.
+Root `--help-json` returns the full
+`repo-docs-cli-help/v1` command map and workflow groups. A command-specific call
+such as `verify --help-json` returns its group, parameters, examples, safety,
+exit codes, and the result envelope schema.
 
 Command results default to the `repo-docs-cli/v1` JSON envelope with `ok`,
 `status`, `exit_code`, `command`, `safety`, `repo_root`, `data`, `diagnostics`,
@@ -48,32 +45,117 @@ Use `--format text` for human-readable output or `--compact` for one-line JSON.
 | `3` | `drift_detected` |
 | `4` | `gate_blocked` |
 | `5` | `stale_receipt` |
+| `6` | `stuck_loop` |
+
+### Verification rounds and review
+
+Run `loop start --goal <text>` to initialize or restart the session. Run
+`loop step` for one gate round, optionally adding `--verify-impacted` to run
+feature checks first. When user input is queued, pass `--user-input-waiting`.
+The step returns `ok` (0) before running checks, records `vetoed` in `audit_log`,
+and consumes neither a round nor a synthetic turn. Its `turn.end`
+`continuation` has `action="stop"`, `allowed=false`, and
+`reason="vetoed_user_input_waiting"`. The envelope reports
+`diagnostics.vetoed_by="user_input_waiting"`.
+
+A failed round that can be retried returns `gate_blocked` (4). Its
+`continuation` has `hook="turn.end"`, `action="session.continue"`,
+`allowed=true`, `origin="synthetic"`, `reason="retry_blockers"`, and a bounded,
+redacted `content` prompt for the caller. The accompanying `retry_context`
+contains blocker details, corresponding feature invariants, and redacted check
+output capped at 300 characters per stream with both ends retained when truncated.
+The caller applies fixes before the next step.
+
+The loop returns `stuck_loop` (6) with `continuation.action="stop"`
+when the same blocker fingerprint reaches the consecutive-repeat limit, a
+failing step uses the last round, or the elapsed time exceeds the budget. The
+budget is checked before and after a round. While a check is running, its own
+process timeout applies.
+
+Run `loop steer --note <text>` to save redacted human guidance in `last_steer`
+and `audit_log` and reset `consecutive_repeats`, `blocker_fingerprint`, and
+`synthetic_turns_since_human`. Use `--add-rounds N` and `--add-seconds N` to
+extend budgets as needed. The state returns to `running` when both budgets
+allow another round. An exhausted budget keeps it `stuck` (6) with
+`continuation.reason="budget_still_exhausted"`. Inspect state and remaining
+budgets with `loop status`. Older state files missing the audit log and
+synthetic turn count load with an empty log and a zero count. Clear the
+saved session with `loop reset`.
+
+A round that passes within its budget returns `ready_to_finalize`. Use
+`review-packet` for a separate reviewer, then run `gate --finalize` after
+review and the last edit. The packet includes impact, feature invariants,
+available check summaries, and a bounded Git patch. It masks recognized
+secret patterns and makes no filesystem writes. By default, the change
+inventory considers staged, unstaged, and untracked paths. The Git patch and
+statistics show unstaged tracked changes. An explicit `--changed-files` list
+selects the impact scope while the patch and statistics still cover the
+repository. If Git cannot supply the diff, the packet reports it in diagnostics.
 
 ### Optional project harness
 
 Adapt the [harness template](../assets/intelligence/harness.template.yaml) to
-`intelligence/policies/harness.yaml` or pass `gate --harness <path>`. The file
+`intelligence/policies/harness.yaml` or pass `--harness <path>`. The file
 must resolve inside the repository. The standard-library parser accepts the
-optional `metadata`, `fast_checks`, `full_checks`, and `benchmarks` sections.
+optional `metadata`, `fast_checks`, `full_checks`, `benchmarks`, and
+`feature_checks` sections.
 Duplicate keys, unknown sections, and explicit null sections block the gate.
 Fast uses `fast_checks`. Full also runs `full_checks` and `benchmarks`.
-Finalization and receipt verification select full gear. Each check runs in a
-shell with the active environment and `PATH`. It can set a process-tree timeout,
-a `cwd` inside the repository, and `required: false` for advisory failures.
+Finalization and receipt verification select full gear. Configure commands from
+trusted project policy. They run in the platform shell (`cmd.exe` by default
+on Windows) with the active environment and `PATH`. Set a process-tree
+timeout, a repository-local `cwd`, or `required: false` for advisory failures.
 Start Python commands with an unquoted `{python}` token inside the YAML string,
 for example `cmd: "{python} -m unittest discover -s tests"`. The gate quotes the
 current interpreter path for the platform and leaves other braces intact.
-Interpreter flags belong in the check command itself. A gate launched with
-`-S` still lets checks import packages from the selected virtual environment.
-Benchmark stdout can be checked as JSON with a dot-separated `expect_json_field`
-and inclusive `min_value` or `max_value` bounds.
+Interpreter flags belong in the check command itself. The CLI runs with the
+standard library under `-S`, and checks can use packages in the selected
+environment. Captured output is decoded as UTF-8 first, with a Windows locale
+encoding fallback. Benchmark stdout can be checked as JSON with a
+dot-separated `expect_json_field` and inclusive `min_value` or `max_value` bounds.
+
+### Feature map and check selection
+
+`features` reads the optional Markdown table in `docs/FEATURES.md`.
+The following row assigns a stable ID and links its owner.
+
+```markdown
+| Feature | Entrypoint | Owner | Verify | Invariant |
+| --- | --- | --- | --- | --- |
+| Import profile `import-profile` | Import from the project menu | [Importer](../src/importer.py) | `python -m unittest tests/test_importer.py` | Keep the current profile on failure. |
+```
+
+Use the same ID in `intelligence/policies/harness.yaml` to run a configured
+check when the map's owner is affected. The optional `paths` list also
+selects the check when a changed path matches a listed path or lies below it.
+
+```yaml
+feature_checks:
+  - name: importer tests
+    feature: import-profile
+    paths: ["tests/test_importer.py"]
+    cmd: "{python} -m unittest tests/test_importer.py"
+```
+
+Select checks with `verify --impacted`, `verify --feature <name>`, or
+`verify --all`. Markdown commands are operator guidance. `verify` runs
+selected harness commands and stores their results in
+`state/repo_docs_verification.json`. A dry run or an empty selection leaves
+the last evidence record in place. The gate shows a summary if the saved
+record passes integrity checks. The evidence digest checks the stored record,
+and the gate determines completion from its own check and validator results.
+
+### Finalization inputs and outputs
 
 For finalization or receipt verification, pass `--changed-files <file>` or let
 the CLI derive the exact change list from Git. With an implicit list,
 finalization saves `state/repo-docs-changed.txt` and receipt verification uses
 a temporary file outside the repository. The validator owns the existing
 `state/repo_docs_finalize.json` receipt. The latest executed harness report,
-including redacted output tails, is saved in `state/repo_docs_harness_last.json`.
+including redacted check output, is saved in `state/repo_docs_harness_last.json`.
+Each captured stdout or stderr excerpt is capped at 1,000 characters using
+head-and-tail truncation. Redaction runs first, and a cut never splits a
+`[REDACTED]` token.
 
 ## Workflow
 
@@ -113,7 +195,7 @@ commands and imports that the implementation must preserve.
 Use the bootstrap CLI to create missing scaffold files.
 
 ```bash
-python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on
+python3 -S "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root "<path>" --profile full --retrieval on --intelligence on
 ```
 
 Add `--dry-run` to preview writes. Choose `--profile full|minimal`,
@@ -331,9 +413,9 @@ If a repo already has current docs or intelligence artifacts, explicitly note wh
 ### 9. Add Or Refresh AGENTS.md
 
 Use the [root template](../assets/AGENTS.template.md) when creating or refreshing
-`AGENTS.md`. Aim for 50–70 lines covering reading order, authority, workflow
-selection, and verification. Route detailed checklists to the docs portal, the
-repo map, and this guide.
+`AGENTS.md`. Keep the bundled template within 45 lines and route details to the
+docs portal, repo map, this guide, and CLI help. Bootstrap preserves an existing
+root file and reports an optional three-line `agents_workflow_snippet`.
 
 Reserve nested `AGENTS.md` for independent operating roots with their own build,
 test, deployment, or safety boundary. Route `docs/`, `wiki/`, and
@@ -354,17 +436,18 @@ for the exact file list and receipt verification.
 
 ### 10. Run The Validator As A Self-Check
 
-Run the validator against the repository root after structural changes.
-Prefer the repository-local validator when the target repository carries one:
+Use the CLI gate for the project harness and validator together. When running
+project checks separately, invoke the validator directly from the repository
+root. Prefer the repository-local validator when the repository carries one.
 
 ```bash
-python scripts/validate_repo_docs_intelligence.py --repo-root <path>
+python -S scripts/validate_repo_docs_intelligence.py --repo-root "<path>"
 ```
 
 If the target repository does not have `scripts/validate_repo_docs_intelligence.py`, use this skill's bundled skill validator from the installed or source skill directory:
 
 ```bash
-python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root <path>
+python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root "<path>"
 ```
 
 If you can derive a changed-file list from the environment, pass it with `--changed-files <path>`.
@@ -372,27 +455,26 @@ Do not claim success if the validator reports hard failures.
 If the validator reports warnings, surface them under remaining drift or cautions.
 If neither the repository-local validator nor the bundled skill validator can be run, say why and fall back to a manual drift check rather than implying validator-clean alignment.
 
-For the fast path, ordinary validation remains read-only and advisory. Report relevant
-drift when found. Run the full gate after the last intended change. The examples use the bundled
-skill validator. If the repository has a local validator, use that path for both
-commands.
+For the fast path, ordinary validation remains read-only and advisory. Report
+relevant drift. When using the direct-validator fallback for finalization,
+complete the project checks after the last intended edit, then run the bundled
+validator as shown below. If the repository has a local validator, use that
+path for both direct invocations.
 
 ```bash
-python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" \
-  --repo-root <path> \
-  --changed-files <newline-delimited-path-list> \
-  --finalize
+python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root "<path>" --changed-files "<newline-delimited-path-list>" --finalize
 ```
 
-`--finalize` requires a normalized, duplicate-free changed-file list. In a Git repository, that list must exactly match the current tracked and untracked Git changes, excluding the list itself and the receipt. It also requires every validator warning to be resolved, non-placeholder required sections in `docs/IMPACT_SUMMARY.md`, and every changed path to be named under `## Changed`.
+`--finalize` requires a normalized, duplicate-free changed-file list. In a Git
+repository, the list must match tracked and untracked changes after excluding the
+list, receipt, and gate-generated change-list, harness, verification, and loop
+state files. Resolve warnings, fill the required `docs/IMPACT_SUMMARY.md`
+sections, and name every changed path under `## Changed`.
 
 The successful gate writes one state-bound receipt at `state/repo_docs_finalize.json` by default. This is a completion receipt, not a workflow ledger. If any listed file changes after finalization, the receipt becomes stale. Check it without rewriting it with:
 
 ```bash
-python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" \
-  --repo-root <path> \
-  --changed-files <newline-delimited-path-list> \
-  --verify-finalized
+python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root "<path>" --changed-files "<newline-delimited-path-list>" --verify-finalized
 ```
 
 Do not finalize before the last docs or code mutation, do not hand-edit the receipt, and do not report completion when receipt verification is stale.

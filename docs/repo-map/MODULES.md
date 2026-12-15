@@ -60,10 +60,10 @@ superseded_by: N/A
 - `.agents/skills/repo-docs-intelligence-bootstrap/` owns templates, validation,
   portable docs indexing, optional native SQLite readers, shared SQL, and dogfood tooling.
   [`repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
-  owns Agent CLI output (including CP949-safe text, Windows `cmd.exe` next actions, and
-  lock-retried atomic writes), orientation, impact classification, drift findings and
-  gate orchestration, including expansion of `{python}` to the quoted active
-  interpreter. The [PowerShell SQLite reader](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
+  owns CLI help and envelopes, repository orientation, impact and drift,
+  harness execution, feature verification evidence, loop state, and read-only
+  review packets. The [feature map](../FEATURES.md) supplies verification routes
+  and invariants. The [PowerShell SQLite reader](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
   binds UTF-8 hex parameters over stdin with batch output isolated from user SQLite settings.
   [Python retrieval](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py)
   owns repository-bounded Markdown indexing and read-only SQLite access. The
@@ -73,7 +73,8 @@ superseded_by: N/A
   reads [DocTology's active harness](../../intelligence/policies/harness.yaml)
   and the [template for other projects](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml).
   [`bootstrap_repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
-  creates missing scaffold files and installs optional retrieval helpers while preserving existing files.
+  creates missing scaffold files and installs optional retrieval helpers. When it
+  preserves an existing root `AGENTS.md`, it returns a workflow snippet.
   Its [AGENTS template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
   routes Fast Path and Full Gate work. Its [14 evaluations](../../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
   include small-edit scope and entrypoint authority checks.

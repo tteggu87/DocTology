@@ -3,9 +3,17 @@
 
 from __future__ import annotations
 
+import sys
+
+# Read-only commands must leave the installed skill and target untouched.
+sys.dont_write_bytecode = True
+
 import argparse
+import errno
+import hashlib
 import importlib.util
 import json
+import locale
 import math
 import os
 import posixpath
@@ -14,16 +22,13 @@ import shlex
 import signal
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.parse
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
-
-# Dynamic imports must not create bytecode in an installed skill or the target.
-sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = "repo-docs-cli/v1"
 HELP_SCHEMA_VERSION = "repo-docs-cli-help/v1"
@@ -34,19 +39,58 @@ EXIT_CODES = {
     "drift_detected": 3,
     "gate_blocked": 4,
     "stale_receipt": 5,
+    "stuck_loop": 6,
 }
-COMMANDS = {
-    "orient": ("[R]", "Compile the context to read before editing."),
-    "impact": ("[R]", "Classify changes and recommend a verification gear."),
-    "drift": ("[R]", "Find discrepancies between live code and current docs."),
-    "gate": ("[L]", "Run checks and validate or verify completion."),
-    "bootstrap": ("[M]", "Create the missing Repo Docs scaffold."),
-    "search": ("[R]", "Find candidate Markdown passages in the local index."),
-    "traverse": ("[R]", "Follow links through the local Markdown index."),
-    "index": ("[R]", "Check or rebuild the local Markdown index."),
-    "dogfood": ("[R]", "Verify the Repo Docs inventory and read-only behavior."),
+COMMAND_GROUPS = {
+    "core_loop": ("Core Loop (start here)", {
+        "orient": ("[R]", "Compile the context to read before editing.",
+                   ("orient --paths src/app.py", 'orient --task "check configuration"')),
+        "impact": ("[R]", "Classify changes and recommend a verification gear.",
+                   ("impact", "impact --changed-files state/changed.txt")),
+        "verify": ("[L]", "Select and run configured feature checks. Defaults to impacted changes.",
+                   ("verify --impacted --dry-run", "verify --feature repo-docs-harness")),
+        "gate": ("[L]", "Run checks and validate or verify completion.",
+                 ("gate --gear fast", "gate --gear full --finalize")),
+    }),
+    "governance_loop": ("Governance & Autonomous Loop", {
+        "features": ("[R]", "Read the workflow and verification map.",
+                     ("features", "features --path src/app.py")),
+        "drift": ("[R]", "Find discrepancies between live code and current docs.",
+                  ("drift", "drift --include-tests")),
+        "loop": ("[L]", "Track verification rounds and stop on repeated blockers or exhausted budgets.",
+                 ('loop start --goal "verify the configuration change"', "loop step --verify-impacted")),
+        "review-packet": ("[R]", "Prepare a review packet with an excerpt of unstaged tracked edits.",
+                          ("review-packet", "review-packet --max-diff-chars 4000")),
+    }),
+    "retrieval_setup": ("Retrieval & Setup", {
+        "search": ("[R]", "Find candidate Markdown passages in the local index.",
+                   ('search "configuration contract"', 'search --mode literal "API settings"')),
+        "traverse": ("[R]", "Follow links through the local Markdown index.",
+                     ("traverse docs/README.md", "traverse AGENTS.md --hops 1 --limit 5")),
+        "index": ("[R]", "Check or rebuild the local Markdown index.",
+                  ("index status", "index rebuild")),
+        "bootstrap": ("[M]", "Create the missing Repo Docs scaffold.",
+                      ("bootstrap --dry-run", "bootstrap --profile minimal --retrieval off")),
+        "dogfood": ("[R]", "Verify the Repo Docs inventory and read-only behavior.",
+                    ("dogfood", "dogfood --include-build-dirs")),
+    }),
 }
-RECIPE = "orient -> edit -> impact -> gate --finalize"
+COMMANDS = {name: spec for _, commands in COMMAND_GROUPS.values() for name, spec in commands.items()}
+LOOP_ACTIONS = {
+    "start": ("[L]", "Start or replace a verification session with a goal and budgets.",
+              ('loop start --goal "check documentation"', 'loop start --goal "check API" --max-rounds 3')),
+    "step": ("[L]", "Run the next verification round and emit a turn.end continuation decision.",
+             ("loop step --gear fast", "loop step --gear full --verify-impacted")),
+    "steer": ("[L]", "Record human guidance, reset repeated-blocker state, and optionally extend budgets.",
+              ('loop steer --note "switch to fixture database"',
+               'loop steer --note "extend after root-cause fix" --add-rounds 2 --add-seconds 600')),
+    "status": ("[R]", "Inspect the current session and its remaining budgets.",
+               ("loop status", "loop status --format text")),
+    "reset": ("[L]", "Clear the local loop state.",
+              ("loop reset", "loop reset --format text")),
+}
+RECIPE = "orient -> edit -> impact -> gate --finalize -> gate --verify-finalized"
+VERIFY_DEFAULT_MODE = "impacted"
 SAFETY_LEGEND = "[R] read-only | [L] local state | [M] repository mutation"
 SCRIPTS = Path(__file__).resolve().parent
 CHANGED_LIST = "state/repo-docs-changed.txt"
@@ -54,6 +98,8 @@ DEFAULT_RECEIPT = "state/repo_docs_finalize.json"
 DEFAULT_HARNESS = "intelligence/policies/harness.yaml"
 DEFAULT_DATABASE = "state/repo_docs_index.sqlite"
 REDACTED = "[REDACTED]"
+TRUNCATION_MARK = "\n...[truncated]...\n"
+TRUNCATION_HEADER_RE = re.compile(r"^\[truncated \d+ chars, middle removed\]\n")
 SECRET_KEY = (
     r"(?:api[_-]?key|access[_-]?key|private[_-]?key|authorization|"
     r"access[_-]?tokens?|refresh[_-]?tokens?|client[_-]?secrets?|"
@@ -64,6 +110,7 @@ SECRET_KEY_RE = re.compile(rf"(?:^|[_-]){SECRET_KEY}(?:$|[_-])", re.IGNORECASE)
 SECRET_LIST_VALUE = r"""\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\]"'])*(?:\]|\Z)"""
 SECRET_ASSIGNMENT = re.compile(
     rf"""(?<![\w-])(["']?(?:[\w-]*[_-])?{SECRET_KEY}["']?\s*[:=]\s*)"""
+    rf"(?!{re.escape(TRUNCATION_MARK[1:])})"  # Preserve an excerpt seam after a clipped assignment.
     rf"""({SECRET_LIST_VALUE}|"(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|"""
     r"""(?:(?:bearer|basic)\s+)?[^\s,;\x22\x27\[\]{}]+)""",
     re.IGNORECASE | re.MULTILINE,
@@ -72,6 +119,11 @@ SECRET_TOKEN = re.compile(
     r"(?<![\w-])(?:Bearer[ \t]+[A-Za-z0-9._~+/=-]+|"
     r"sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_]+|AIza[A-Za-z0-9_-]+)",
     re.IGNORECASE,
+)
+SECRET_PRIVATE_KEY = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?"
+    r"(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
 )
 
 
@@ -97,6 +149,7 @@ def scrub_secrets(value):
     if isinstance(value, (list, tuple)):
         return [scrub_secrets(item) for item in value]
     if isinstance(value, str):
+        value = SECRET_PRIVATE_KEY.sub(REDACTED, value)
         value = SECRET_ASSIGNMENT.sub(lambda match: match[1] + REDACTED, value)
         return SECRET_TOKEN.sub(REDACTED, value)
     return value
@@ -126,6 +179,7 @@ def envelope(command, safety, root, status, data=None, diagnostics=None, next_ac
                 "drift_detected": "Code and current repository documentation differ.",
                 "gate_blocked": "A required check blocked completion.",
                 "stale_receipt": "The finalization receipt no longer matches repository state.",
+                "stuck_loop": "The verification loop reached its blocker or budget limit.",
             }.get(status, "The command failed."),
         }
     return scrub_secrets(payload)
@@ -165,29 +219,49 @@ def positive_int(value):
     return number
 
 
-def common_parser():
+def common_parser(*, inherit=False):
     parser = Parser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--repo-root", default=".", metavar="PATH", help="Repository root (default: .).")
-    parser.add_argument("--format", choices=("json", "text"), default="json", help="Output format (default: json).")
-    parser.add_argument("--compact", action="store_true", help="Write JSON on a single line.")
-    parser.add_argument("--help-json", action="store_true", help="Print the machine-readable command schema.")
+    def default(value):
+        return argparse.SUPPRESS if inherit else value
+
+    parser.add_argument("--repo-root", default=default("."), metavar="PATH", help="Repository root (default: .).")
+    parser.add_argument("--format", choices=("json", "text"), default=default("json"), help="Output format (default: json).")
+    parser.add_argument("--compact", action="store_true", default=default(False), help="Write JSON on a single line.")
+    parser.add_argument("--help-json", action="store_true", default=default(False),
+                        help="Print the machine-readable command schema.")
     return parser
 
 
+def command_help(spec, override=""):
+    badge, summary, examples = spec
+    desc = f"{badge} {override}".rstrip()
+    return {
+        "allow_abbrev": False,
+        "formatter_class": argparse.RawDescriptionHelpFormatter,
+        "description": f"{desc}\nWhen to use: {summary}",
+        "epilog": "Examples:\n" + "\n".join(f"  repo_docs.py {example}" for example in examples),
+    }
+
+
 def build_parser(common):
+    groups = "\n\n".join(
+        title + "\n" + "\n".join(f"  {name:<14} {spec[0]} {spec[1]}" for name, spec in members.items())
+        for title, members in COMMAND_GROUPS.values()
+    )
+    exit_codes = " | ".join(f"{number} {status}" for status, number in EXIT_CODES.items())
     parser = Parser(
         prog="repo_docs.py", parents=[common], allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Repo Docs CLI. " + SAFETY_LEGEND,
-        epilog=f"Recipe: {RECIPE}",
+        epilog=f"{groups}\n\nExit codes: {exit_codes}\nRecipe: {RECIPE}\n"
+               "Use verify --impacted for configured checks and drift for structural discrepancies.\n"
+               "Run 'repo_docs.py <command> --help' (or '<command> --help-json') for command details.",
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    sub = {}
-    for name, (badge, summary) in COMMANDS.items():
-        sub[name] = commands.add_parser(
-            name, parents=[common], allow_abbrev=False, help=f"{badge} {summary}",
-            description=f"{badge} {summary} {safety_override(name)}".rstrip(),
-            epilog=f"Recipe: {RECIPE}",
-        )
+    sub = {
+        name: commands.add_parser(name, parents=[common], **command_help(spec, safety_override(name)))
+        for name, spec in COMMANDS.items()
+    }
 
     orient_parser = sub["orient"]
     orient_parser.add_argument("--task", help="Work description to search in the index.")
@@ -202,6 +276,50 @@ def build_parser(common):
                                help=f"Write the normalized list under state/ (default: {CHANGED_LIST}).")
 
     sub["drift"].add_argument("--include-tests", action="store_true", help="Include test directories in the mapping check.")
+
+    features_parser = sub["features"]
+    features_parser.add_argument("--path", action="append", metavar="PATH", help="Filter by related repository path. Repeatable.")
+    features_parser.add_argument("--id", metavar="ID", help="Filter by feature identifier.")
+
+    verify_parser = sub["verify"]
+    verify_modes = verify_parser.add_mutually_exclusive_group()
+    verify_modes.add_argument("--impacted", action="store_true", help="Select checks for changed paths (default).")
+    verify_modes.add_argument("--feature", metavar="NAME", help="Select checks by feature or check name.")
+    verify_modes.add_argument("--all", action="store_true", help="Select all configured feature checks.")
+    verify_parser.add_argument("--changed-files", metavar="PATH", help="Newline-delimited input path list.")
+    verify_parser.add_argument("--harness", metavar="PATH", help=f"Harness policy (default: {DEFAULT_HARNESS}).")
+    verify_parser.add_argument("--dry-run", action="store_true", help="Preview selection without running checks or writing evidence.")
+
+    loop_actions = sub["loop"].add_subparsers(dest="action", required=True)
+    inherited_common = common_parser(inherit=True)
+    loop_parsers = {
+        name: loop_actions.add_parser(name, parents=[inherited_common], help=spec[1], **command_help(spec))
+        for name, spec in LOOP_ACTIONS.items()
+    }
+    start_parser = loop_parsers["start"]
+    start_parser.add_argument("--goal", required=True, help="Verification goal.")
+    start_parser.add_argument("--max-rounds", type=positive_int, default=5, help="Round budget (default: 5).")
+    start_parser.add_argument("--max-repeated-blockers", type=positive_int, default=2, help="Consecutive blocker limit (default: 2).")
+    start_parser.add_argument("--time-budget-seconds", type=positive_int, default=1800, help="Time budget in seconds (default: 1800).")
+    step_parser = loop_parsers["step"]
+    step_parser.add_argument("--gear", choices=("auto", "fast", "full"), default="auto", help="Check gear (default: auto).")
+    step_parser.add_argument("--verify-impacted", action="store_true", help="Run impacted feature checks before the gate.")
+    step_parser.add_argument("--harness", metavar="PATH", help=f"Harness policy (default: {DEFAULT_HARNESS}).")
+    step_parser.add_argument("--skip-harness", action="store_true", help="Run the validator alone in the gate.")
+    step_parser.add_argument("--changed-files", metavar="PATH", help="Newline-delimited input path list.")
+    step_parser.add_argument("--user-input-waiting", action="store_true",
+                             help="Veto automatic continuation because user input is waiting.")
+    steer_parser = loop_parsers["steer"]
+    steer_parser.add_argument("--note", required=True, help="Human steering guidance.")
+    steer_parser.add_argument("--add-rounds", type=nonnegative_int, default=0,
+                              help="Additional rounds to add to max_rounds (default: 0).")
+    steer_parser.add_argument("--add-seconds", type=nonnegative_int, default=0,
+                              help="Additional seconds to add to time_budget_seconds (default: 0).")
+
+    review_parser = sub["review-packet"]
+    review_parser.add_argument("--changed-files", metavar="PATH",
+                               help="Newline-delimited input path list for impact and invariants.")
+    review_parser.add_argument("--max-diff-chars", type=nonnegative_int, default=12000, help="Redacted diff limit (default: 12000).")
 
     gate_parser = sub["gate"]
     gate_parser.add_argument("--gear", choices=("auto", "fast", "full"), default="auto", help="Check gear (default: auto).")
@@ -240,13 +358,15 @@ def build_parser(common):
     dogfood_parser.add_argument("--include-build-dirs", action="store_true", help="Fingerprint build and dependency directories.")
     dogfood_parser.add_argument("--require-surface", action="append", help="Require an inventory surface. Repeatable.")
     dogfood_parser.add_argument("--allow-validator-error-code", action="append", help="Accept named target drift. Repeatable.")
-    return parser, sub
+    return parser, sub, loop_parsers
 
 
 def safety_override(command):
     return {
         "impact": "[L] with --write-changed-list.",
         "gate": "[R] with --verify-finalized.",
+        "verify": "[R] with --dry-run.",
+        "loop": "[R] for status.",
         "bootstrap": "[R] with --dry-run.",
         "index": "[L] for rebuild.",
     }.get(command, "")
@@ -257,6 +377,10 @@ def command_safety(args):
         return "[L]"
     if args.command == "gate" and args.verify_finalized:
         return "[R]"
+    if args.command == "verify" and args.dry_run:
+        return "[R]"
+    if args.command == "loop":
+        return LOOP_ACTIONS[args.action][0]
     if args.command == "bootstrap" and args.dry_run:
         return "[R]"
     if args.command == "index" and args.action == "rebuild":
@@ -274,8 +398,9 @@ def help_params(parser):
             "opts": item.option_strings,
             "kind": "option" if item.option_strings else "argument",
             "required": item.required,
-            "default": item.default,
+            "default": None if item.default == argparse.SUPPRESS else item.default,
             "type": ("boolean" if isinstance(item.default, bool)
+                     or isinstance(item.const, bool)
                      else "integer" if item.type in (positive_int, nonnegative_int) else "string"),
             "nargs": item.nargs,
             "help": item.help or "",
@@ -288,19 +413,36 @@ def help_params(parser):
     return params
 
 
-def help_payload(command, parser):
+def help_payload(command, parser, loop_action=None, loop_parsers=None):
+    grouped = [
+        {"id": group, "title": title, "commands": [name for name in members if command in (None, name)]}
+        for group, (title, members) in COMMAND_GROUPS.items()
+        if command is None or command in members
+    ]
     commands = {
-        name: {"safety": badge, "summary": summary, "safety_override": safety_override(name)}
-        for name, (badge, summary) in COMMANDS.items()
+        name: {
+            "safety": COMMANDS[name][0],
+            "summary": COMMANDS[name][1],
+            "safety_override": safety_override(name),
+            "group": group["id"],
+            "examples": ["repo_docs.py " + example for example in COMMANDS[name][2]],
+        }
+        for group in grouped for name in group["commands"]
     }
-    badge, summary = COMMANDS.get(command, ("[R]", "Repo Docs command reference."))
-    return {
+    spec = LOOP_ACTIONS[loop_action] if loop_action else COMMANDS.get(
+        command, ("[R]", "Repo Docs command reference.", ("--help-json", "orient --help"))
+    )
+    badge, summary, examples = spec
+    payload = {
         "schema_version": HELP_SCHEMA_VERSION,
         "command": command or "repo_docs",
         "safety": badge,
         "safety_override": safety_override(command),
         "safety_legend": SAFETY_LEGEND,
         "summary": summary,
+        "group": grouped[0]["id"] if command else None,
+        "examples": ["repo_docs.py " + example for example in examples],
+        "command_groups": grouped,
         "recipe": RECIPE,
         "params": help_params(parser),
         "commands": commands,
@@ -314,6 +456,29 @@ def help_payload(command, parser):
             "error_required_when": "ok=false",
         },
     }
+    if parser._mutually_exclusive_groups:
+        payload["mutually_exclusive"] = [
+            [item.dest for item in group._group_actions]
+            for group in parser._mutually_exclusive_groups
+        ]
+    if command == "verify":
+        payload["default_mode"] = VERIFY_DEFAULT_MODE
+    if loop_action:
+        payload["action"] = loop_action
+        payload["safety_override"] = ""
+        commands[command].update({
+            key: payload[key] for key in ("safety", "safety_override", "summary", "examples")
+        })
+    elif command == "loop":
+        payload["actions"] = {
+            name: {
+                "safety": badge, "summary": summary,
+                "examples": ["repo_docs.py " + example for example in examples],
+                "params": help_params(loop_parsers[name]),
+            }
+            for name, (badge, summary, examples) in LOOP_ACTIONS.items()
+        }
+    return payload
 
 
 @cache
@@ -366,15 +531,18 @@ def state_path(root, path):
     return resolved
 
 
-def atomic_replace(src: Path, dst: Path):
+def retry_windows_permission(operation, *args, **kwargs):
     if os.name == "nt":
         for delay in (0.02, 0.04, 0.08, 0.16):
             try:
-                os.replace(src, dst)
-                return
+                return operation(*args, **kwargs)
             except PermissionError:
                 time.sleep(delay)
-    os.replace(src, dst)
+    return operation(*args, **kwargs)
+
+
+def atomic_replace(src: Path, dst: Path):
+    retry_windows_permission(os.replace, src, dst)
 
 
 def atomic_write(path, content):
@@ -462,9 +630,12 @@ def impact_data(root, changed):
         "reasons": reasons,
         "required_doc_surfaces": sorted(surfaces),
     }
-    summary = root / "docs/IMPACT_SUMMARY.md"
-    if summary.is_file():
-        section = validator.extract_impact_section(summary.read_text(encoding="utf-8"), "changed")
+    features = read_features(root)
+    if features is not None:
+        data["impacted_features"] = impacted_features(features, changed)
+    summary = read_repo_document(root, root / "docs/IMPACT_SUMMARY.md")
+    if summary is not None:
+        section = validator.extract_impact_section(summary, "changed")
         declared = set()
         for candidate in re.findall(r"`([^`\r\n]+)`", section):
             if candidate.startswith(("--", "http://", "https://")):
@@ -496,6 +667,8 @@ def impact(root, args):
             action("repo_docs.py drift", "Check current docs and code without writing state.", "[R]"),
             action("repo_docs.py gate --gear fast --skip-harness", "Run the Repo Docs validator alone.", "[L]"),
         ]
+    if data.get("impacted_features"):
+        actions.insert(0, action("repo_docs.py verify --impacted", "Run checks for affected features.", "[L]"))
     return "ok", data, {}, actions
 
 
@@ -849,6 +1022,187 @@ def local_link(root, source, target):
     return in_repo(root, candidate)
 
 
+FEATURE_MAP_PATH = "docs/FEATURES.md"
+FEATURE_HEADERS = {
+    "name": ("기능", {"feature", "features"}),
+    "entrypoints": ("진입", {"entrypoint", "entrypoints", "entry", "access"}),
+    "owners": ("모듈", {"owner", "owners", "module", "modules", "code"}),
+    "verify_commands": ("검증", {"verify", "verification", "command", "commands", "test", "tests"}),
+    "invariants": ("불변식", {"invariant", "invariants", "recovery", "failure"}),
+}
+FEATURE_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+FEATURE_TABLE_TOKEN = re.compile(rf"{FEATURE_CODE_SPAN.pattern}|(?<!\\)\|")
+FEATURE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+
+
+def feature_cells(line):
+    line = line.strip()
+    cells = []
+    start = 0
+    for token in FEATURE_TABLE_TOKEN.finditer(line):
+        if token.group() == "|":
+            cells.append(line[start:token.start()].strip().replace(r"\|", "|"))
+            start = token.end()
+    if not cells:
+        return []
+    cells.append(line[start:].strip().replace(r"\|", "|"))
+    if line.startswith("|"):
+        cells.pop(0)
+    if start == len(line):
+        cells.pop()
+    return cells
+
+
+def feature_columns(cells):
+    columns = {}
+    for index, header in enumerate(cells):
+        words = set(re.findall(r"[a-z]+", header.casefold()))
+        for field, (korean, english) in FEATURE_HEADERS.items():
+            if korean in header or english & words:
+                columns.setdefault(field, index)
+    return columns
+
+
+def feature_rows(text):
+    lines = strip_container_fences(text).splitlines()
+    index = 0
+    while index + 1 < len(lines):
+        headers = feature_cells(lines[index])
+        separator = feature_cells(lines[index + 1])
+        columns = feature_columns(headers)
+        if ("name" not in columns or len(headers) != len(separator)
+                or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in separator)):
+            index += 1
+            continue
+        index += 2
+        while index < len(lines) and (cells := feature_cells(lines[index])):
+            row = {field: cells[column] for field, column in columns.items() if column < len(cells)}
+            if row.get("name"):
+                yield row
+            index += 1
+
+
+def read_features(root):
+    source = root / FEATURE_MAP_PATH
+    text = read_repo_document(root, source)
+    if text is None:
+        return None
+    validator = load_sibling("validate_repo_docs_intelligence")
+    records = []
+    identifiers = set()
+    for number, row in enumerate(feature_rows(text), start=1):
+        name = row["name"]
+        slug = ""
+        for span in FEATURE_CODE_SPAN.finditer(name):
+            token = span[2].strip()
+            if FEATURE_ID.fullmatch(token):
+                slug = token
+                name = (name[:span.start()] + name[span.end():]).strip(" \t()") or token
+                break
+        slug = slug or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or f"feature-{number:02d}"
+        feature_id = slug
+        suffix = 2
+        while feature_id.casefold() in identifiers:
+            feature_id = f"{slug}-{suffix}"
+            suffix += 1
+        identifiers.add(feature_id.casefold())
+        owners = set()
+        for target in markdown_link_targets(row.get("owners", ""), validator):
+            target = target.replace("\\", "/")
+            if not target.startswith("/") and (owner := local_link(root, source, target)) is not None:
+                owners.add(owner.relative_to(root).as_posix())
+        commands = FEATURE_CODE_SPAN.findall(row.get("verify_commands", ""))
+        records.append({
+            "id": feature_id,
+            "name": name,
+            "entrypoints": row.get("entrypoints", ""),
+            "owners": sorted(owners),
+            "verify_commands": [value.strip() for _, value in commands if value.strip()],
+            "invariants": row.get("invariants", ""),
+        })
+    return records
+
+
+def path_prefix_matches(path, prefix):
+    prefix = prefix.rstrip("/")
+    return bool(prefix) and (path == prefix or path.startswith(prefix + "/"))
+
+
+def feature_matches_paths(feature, paths):
+    return any(
+        path_prefix_matches(path, owner) or path_prefix_matches(owner, path)
+        or path_prefix_matches(path, posixpath.dirname(owner))
+        for owner in feature["owners"] for path in paths
+    )
+
+
+def impacted_features(records, paths):
+    return [
+        {key: value for key, value in feature.items() if key != "entrypoints"}
+        for feature in records or () if feature_matches_paths(feature, paths)
+    ]
+
+
+def features(root, args):
+    records = read_features(root)
+    paths = normalized_changes(root, args.path or [])
+    selected = [
+        feature for feature in records or ()
+        if (args.id is None or args.id.casefold() == feature["id"].casefold())
+        and (not paths or feature_matches_paths(feature, paths))
+    ]
+    return "ok", {"present": records is not None, "features": selected}, {}, []
+
+
+def verification_command_paths(command, validator):
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""  # Keep Windows separators while still recognizing quoted paths.
+    lexer.commenters = ""
+    try:
+        arguments = list(lexer)
+    except ValueError:
+        return []
+    extensions = (*validator.CODE_CONTRACT_EXTENSIONS, ".sh", ".ps1", ".bat", ".cmd")
+    paths = set()
+    for index, argument in enumerate(arguments):
+        if index and arguments[index - 1] in {"-c", "-m", "-Command"}:
+            continue
+        if argument.startswith("-") and "=" in argument:
+            argument = argument.split("=", 1)[1]
+        path = argument.replace("\\", "/")
+        if (not path.startswith(("/", "-")) and ":" not in path
+                and path.lower().endswith(extensions)):
+            paths.add(posixpath.normpath(path))
+    return sorted(paths)
+
+
+def verification_path_exists(root, path):
+    resolved = in_repo(root, root / path)
+    if resolved is None:
+        return False
+    if not any(character in path for character in "*?["):
+        return resolved.is_file()
+    try:
+        return any(
+            (match := in_repo(root, candidate)) is not None and match.is_file()
+            for candidate in root.glob(resolved.relative_to(root).as_posix())
+        )
+    except ValueError:
+        return False
+
+
+def dead_verification_commands(root, records, validator):
+    dead = []
+    for feature in records:
+        for command in feature["verify_commands"]:
+            paths = verification_command_paths(command, validator)
+            missing = [path for path in paths if not verification_path_exists(root, path)]
+            if missing:
+                dead.append({"feature_id": feature["id"], "command": command, "missing_paths": missing})
+    return dead
+
+
 def module_has_source(root, directory, validator, include_tests):
     ignored = validator.IGNORED_SCAN_DIRS | UNMAPPED_EXCLUDED
     if not include_tests:
@@ -947,6 +1301,9 @@ def drift(root, args):
         "unmapped_directories": unmapped,
         "unrecorded_live_legacy": unrecorded,
     }
+    records = read_features(root)
+    if records is not None:
+        data["dead_verification_commands"] = dead_verification_commands(root, records, validator)
     next_actions = []
     if any(data.values()):
         next_actions = [
@@ -957,12 +1314,12 @@ def drift(root, args):
     return "ok", data, {}, next_actions
 
 
-HARNESS_SECTIONS = ("fast_checks", "full_checks", "benchmarks")
+HARNESS_SECTIONS = ("fast_checks", "full_checks", "benchmarks", "feature_checks")
 HARNESS_CHECK_FIELDS = {
     "name", "cmd", "timeout_seconds", "required", "cwd",
     "expect_json_field", "min_value", "max_value",
 }
-HARNESS_SUMMARY_PATH = "state/repo_docs_harness_last.json"
+VERIFICATION_SCHEMA = "repo-docs-verification/v1"
 
 
 def finite_number(value):
@@ -993,12 +1350,20 @@ def harness_checks(path, gear):
             raise ValueError(f"{section} must be a list of mappings.")
         for index, entry in enumerate(entries, 1):
             where = f"{section}[{index}]"
-            if not isinstance(entry, dict) or entry.keys() - HARNESS_CHECK_FIELDS:
+            fields = HARNESS_CHECK_FIELDS | {"feature", "paths"} if section == "feature_checks" else HARNESS_CHECK_FIELDS
+            if not isinstance(entry, dict) or entry.keys() - fields:
                 raise ValueError(f"{where} must use supported check fields.")
             check = {"timeout_seconds": 60, "required": True, "cwd": ".", **entry}
-            for key in ("name", "cmd", "cwd"):
+            text_fields = ("name", "cmd", "cwd", "feature") if "feature" in check else ("name", "cmd", "cwd")
+            for key in text_fields:
                 if not isinstance(check.get(key), str) or not check[key].strip():
                     raise ValueError(f"{where}.{key} must be a non-empty string.")
+            if "paths" in check:
+                paths = check["paths"]
+                if not isinstance(paths, list) or not paths or any(
+                    not isinstance(value, str) or not value.strip() for value in paths
+                ):
+                    raise ValueError(f"{where}.paths must be a non-empty list of non-empty strings.")
             if not isinstance(check["required"], bool):
                 raise ValueError(f"{where}.required must be a boolean.")
             timeout = check["timeout_seconds"]
@@ -1015,15 +1380,71 @@ def harness_checks(path, gear):
                     raise ValueError(f"{where} metric bounds must be finite numbers.")
                 if len(bounds) == 2 and check["min_value"] > check["max_value"]:
                     raise ValueError(f"{where}.min_value must not exceed max_value.")
-            if gear == "full" or section == "fast_checks":
+            if section == "feature_checks":
+                selected = gear == "feature"
+            else:
+                selected = gear == "full" or (gear == "fast" and section == "fast_checks")
+            if selected:
                 checks.append((section, check))
     return checks
 
 
-def output_tail(output):
-    if isinstance(output, bytes):
-        output = output.decode("utf-8", errors="replace")
-    return scrub_secrets(output or "")[-1000:]
+def local_output_text(output):
+    if not isinstance(output, bytes):
+        return output or ""
+    encodings = ["utf-8-sig", os.environ.get("PYTHONIOENCODING", "").partition(":")[0]]
+    if os.name == "nt":
+        get_encoding = getattr(locale, "getencoding", None)
+        encodings.append(get_encoding() if get_encoding else locale.getpreferredencoding(False))
+    for encoding in filter(None, encodings):
+        with suppress(LookupError, UnicodeDecodeError):
+            return output.decode(encoding)
+    return output.decode("utf-8", errors="replace")
+
+
+def redaction_safe_cut(text, cut, *, keep_head):
+    marker = text.find(REDACTED, max(0, cut - len(REDACTED) + 1), cut + len(REDACTED))
+    if 0 <= marker < cut < marker + len(REDACTED):
+        return marker if keep_head else marker + len(REDACTED)
+    return cut
+
+
+def cap_output(text, max_chars=1000):
+    """Keep both head and tail within max_chars so first failures and final summaries survive."""
+    text = text or ""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    header_match = TRUNCATION_HEADER_RE.match(text)
+    if header_match and TRUNCATION_MARK in text[header_match.end():]:
+        header = header_match[0]
+        head, _, tail = text[header_match.end():].partition(TRUNCATION_MARK)
+    else:
+        header = f"[truncated {len(text)} chars, middle removed]\n"
+        head = tail = text
+
+    budget = max_chars - len(header) - len(TRUNCATION_MARK)
+    if budget < 2:
+        start = redaction_safe_cut(tail, max(0, len(tail) - max_chars), keep_head=False)
+        return tail[start:]
+    head_len = min(len(head), budget // 2)
+    tail_len = min(len(tail), budget - head_len)
+    head_end = redaction_safe_cut(head, min(len(head), budget - tail_len), keep_head=True)
+    tail_start = redaction_safe_cut(tail, len(tail) - tail_len, keep_head=False)
+    return f"{header}{head[:head_end]}{TRUNCATION_MARK}{tail[tail_start:]}"
+
+
+def output_tail(output, max_chars=1000):
+    text = scrub_secrets(local_output_text(output))
+    while True:
+        clipped = cap_output(text, max_chars)
+        if clipped == text:
+            return clipped
+        # A cut into a word can expose a new credential prefix at the start of the tail.
+        text = scrub_secrets(clipped)
+        if text == clipped:
+            return clipped
 
 
 def benchmark_metric(stdout, check):
@@ -1091,7 +1512,7 @@ def run_harness_check(root, section, check):
             command = command.replace("{python}", quoted_python)
         proc = subprocess.Popen(
             command, shell=True, cwd=cwd, start_new_session=os.name != "nt",
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         )
     except (OSError, OverflowError, ValueError) as exc:
@@ -1125,7 +1546,7 @@ def run_harness_check(root, section, check):
     if proc.returncode != 0:
         result.update(code="harness.nonzero_exit", message=f"Check exited with {proc.returncode}.")
     elif check.get("expect_json_field"):
-        result["metric"], error = benchmark_metric(stdout, check)
+        result["metric"], error = benchmark_metric(local_output_text(stdout), check)
         if error:
             result.update(code="harness.metric_failed", message=error)
     if "code" not in result:
@@ -1133,34 +1554,181 @@ def run_harness_check(root, section, check):
     return result
 
 
+def configured_harness(root, override, gear):
+    path = root / (override or DEFAULT_HARNESS)
+    resolved = in_repo(root, path)
+    if resolved is None:
+        raise ValueError("Harness policy must resolve inside the repository.")
+    if override is None and not resolved.exists() and not path.is_symlink():
+        return None
+    return harness_checks(resolved, gear)
+
+
+def harness_blockers(results, source="harness"):
+    return [
+        {
+            "source": source, "code": check["code"], "message": check["message"],
+            "name": check["name"], "section": check["section"],
+        }
+        for check in results
+        if check["required"] and check["status"] != "passed"
+    ]
+
+
 def run_harness(root, args, gear):
-    path = root / (args.harness or DEFAULT_HARNESS)
-    report = {"path": str(path), "status": "skipped", "checks": []}
+    report = {"path": str(root / (args.harness or DEFAULT_HARNESS)), "status": "skipped", "checks": []}
     if args.skip_harness:
         return report, []
     try:
-        resolved = in_repo(root, path)
-        if resolved is None:
-            raise ValueError("Harness policy must resolve inside the repository.")
-        if args.harness is None and not resolved.exists() and not path.is_symlink():
-            report["status"] = "missing"
-            return report, []
-        checks = harness_checks(resolved, gear)
+        checks = configured_harness(root, args.harness, gear)
     except (OSError, ValueError) as exc:
         report["status"] = "failed"
         return report, [{"source": "harness", "code": "harness.config_invalid", "message": str(exc)}]
-
+    if checks is None:
+        report["status"] = "missing"
+        return report, []
     report["checks"] = [run_harness_check(root, section, check) for section, check in checks]
-    blockers = [
-        {
-            "source": "harness", "code": check["code"], "message": check["message"],
-            "name": check["name"], "section": check["section"],
-        }
-        for check in report["checks"]
-        if check["required"] and check["status"] != "passed"
-    ]
+    blockers = harness_blockers(report["checks"])
     report["status"] = "failed" if blockers else "passed"
     return report, blockers
+
+
+def verification_digest(payload):
+    fields = {key: value for key, value in payload.items() if key != "evidence_digest"}
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def verification_evidence(root):
+    """Summarize a complete, unmodified local verification record."""
+    try:
+        validator = load_sibling("validate_repo_docs_intelligence")
+        path = state_path(root, validator.VERIFICATION_PATH)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != VERIFICATION_SCHEMA:
+            return None
+        if payload["status"] not in ("ok", "gate_blocked") or payload["mode"] not in ("impacted", "feature", "all"):
+            return None
+        if not isinstance(payload["changed_files"], list) or not all(
+            isinstance(path, str) for path in payload["changed_files"]
+        ):
+            return None
+        if datetime.fromisoformat(payload["recorded_at"]).tzinfo is None:
+            return None
+        checks = payload["checks"]
+        if not isinstance(checks, list) or not checks or any(
+            check.get("status") not in ("passed", "failed", "timed_out") for check in checks
+        ):
+            return None
+        if payload["evidence_digest"] != verification_digest(payload):
+            return None
+    except (CliError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    passed = sum(check["status"] == "passed" for check in checks)
+    return {
+        "status": payload["status"],
+        "recorded_at": payload["recorded_at"],
+        "evidence_digest": payload["evidence_digest"],
+        "passed_count": passed,
+        "failed_count": len(checks) - passed,
+    }
+
+
+def other_gate_artifact_paths(root, output):
+    validator = load_sibling("validate_repo_docs_intelligence")
+    names = (*validator.GATE_ARTIFACT_PATHS, validator.DEFAULT_FINALIZE_RECEIPT)
+    return {in_repo(root, root / name) for name in names if name != output}
+
+
+def verification_destination(root, args):
+    validator = load_sibling("validate_repo_docs_intelligence")
+    destination = state_path(root, validator.VERIFICATION_PATH)
+    protected = other_gate_artifact_paths(root, validator.VERIFICATION_PATH)
+    protected.add(in_repo(root, root / (args.harness or DEFAULT_HARNESS)))
+    if args.changed_files:
+        protected.add(in_repo(root, root / args.changed_files))
+    if destination in protected:
+        raise CliError("verify.path_conflict", "Verification evidence must use a distinct path.", "usage_error")
+    return destination
+
+
+def feature_check_labels(check):
+    return {check[key].strip().casefold() for key in ("feature", "name") if key in check}
+
+
+def check_affected_paths(check, changed):
+    prefixes = [posixpath.normpath(prefix.strip().replace("\\", "/")) for prefix in check.get("paths", ())]
+    return any(prefix == "." or path_prefix_matches(path, prefix) for prefix in prefixes for path in changed)
+
+
+def verify(root, args):
+    selector = args.feature.strip().casefold() if args.feature is not None else None
+    if selector == "":
+        raise CliError("verify.invalid_feature", "Feature name must be non-empty.", "usage_error")
+    mode = "all" if args.all else "feature" if selector else VERIFY_DEFAULT_MODE
+    files = changed_files(root, args.changed_files) if args.changed_files or mode == "impacted" else []
+    data = {"mode": mode, "changed_files": files, "selected_checks": [], "checks": [], "blockers": []}
+    diagnostics = {}
+    try:
+        configured = configured_harness(root, args.harness, "feature") or []
+    except (OSError, ValueError) as exc:
+        data["blockers"].append({"source": "verify", "code": "harness.config_invalid", "message": str(exc)})
+        return "gate_blocked", data, diagnostics, []
+
+    if mode == "feature":
+        selected = [(section, check) for section, check in configured if any(
+            selector in label for label in feature_check_labels(check)
+        )]
+        if not selected:
+            matches = [
+                {"id": feature["id"], "name": feature["name"], "verify_commands": feature["verify_commands"]}
+                for feature in read_features(root) or []
+                if any(selector in feature[key].casefold() for key in ("id", "name"))
+            ]
+            if matches:
+                diagnostics["feature_verification_commands"] = matches
+    elif mode == "impacted":
+        features = impacted_features(read_features(root) or [], files)
+        labels = {feature[key].casefold() for feature in features for key in ("id", "name")}
+        selected = [
+            (section, check) for section, check in configured
+            if feature_check_labels(check) & labels or check_affected_paths(check, files)
+        ]
+    else:
+        selected = configured
+    data["selected_checks"] = [{"section": section, **check} for section, check in selected]
+    if not selected:
+        actions = [] if selector else [action("repo_docs.py gate --gear fast", "Run the general fast checks.", "[L]")]
+        return "ok", data, diagnostics, actions
+    if args.dry_run:
+        return "ok", data, diagnostics, []
+
+    destination = verification_destination(root, args)
+    data["checks"] = [run_harness_check(root, section, check) for section, check in selected]
+    data["blockers"] = harness_blockers(data["checks"], source="verify")
+    status = "gate_blocked" if data["blockers"] else "ok"
+    evidence = scrub_secrets({
+        "schema_version": VERIFICATION_SCHEMA,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "mode": mode,
+        "changed_files": files,
+        "status": status,
+        "checks": data["checks"],
+    })
+    evidence["evidence_digest"] = verification_digest(evidence)
+    if verification_destination(root, args) != destination:
+        raise CliError("verify.path_conflict", "Verification evidence path was redirected during the checks.")
+    atomic_write(destination, json.dumps(evidence, indent=2) + "\n")
+    actions = []
+    if status == "gate_blocked":
+        mode_flag = "--feature <name>" if mode == "feature" else f"--{mode}"
+        retry = f"repo_docs.py verify {mode_flag}"
+        if args.harness:
+            retry += " --harness <policy>"
+        if args.changed_files:
+            retry += " --changed-files <list>"
+        actions.append(action(retry, "Resolve blockers and reuse the original option values.", "[L]"))
+    return status, data, diagnostics, actions
 
 
 def verification_temp_directory(root):
@@ -1208,8 +1776,9 @@ def validate_gate(root, args, receipt, changed_list, blockers, ephemeral_content
 
 
 def gate(root, args):
+    validator_module = load_sibling("validate_repo_docs_intelligence")
     final_gate = args.finalize or args.verify_finalized
-    receipt = state_path(root, args.receipt or DEFAULT_RECEIPT) if final_gate else args.receipt
+    receipt = state_path(root, args.receipt or validator_module.DEFAULT_FINALIZE_RECEIPT) if final_gate else args.receipt
     changed_list = (root / args.changed_files).resolve() if args.changed_files else None
     policy_path = root / (args.harness or DEFAULT_HARNESS)
     generated_list = final_gate and changed_list is None
@@ -1217,15 +1786,15 @@ def gate(root, args):
 
     if final_gate:
         if generated_list and args.finalize:
-            changed_list = default_list = state_path(root, CHANGED_LIST)
-        elif generated_list:
-            with suppress(CliError, OSError, RuntimeError):
-                default_list = state_path(root, CHANGED_LIST)
-        artifacts = {changed_list, in_repo(root, root / HARNESS_SUMMARY_PATH)}
-        if generated_list:
-            artifacts.update((root / CHANGED_LIST, default_list))
+            changed_list = default_list = state_path(root, validator_module.DEFAULT_CHANGED_LIST)
+        exclusions = validator_module.gate_artifact_exclusions(root)
+        artifacts = {changed_list, *(root / name for name in exclusions)}
         if receipt in artifacts:
             raise CliError("gate.path_conflict", "Receipt and other gate artifacts must use distinct paths.", "usage_error")
+        if generated_list and args.finalize and changed_list in other_gate_artifact_paths(
+            root, validator_module.DEFAULT_CHANGED_LIST,
+        ):
+            raise CliError("gate.path_conflict", "Changed list and other gate artifacts must use distinct paths.", "usage_error")
         if args.finalize and not args.skip_harness:
             policy = in_repo(root, policy_path)
             if policy is not None and (receipt == policy or (generated_list and changed_list == policy)):
@@ -1245,18 +1814,21 @@ def gate(root, args):
         harness, blockers = run_harness(root, args, gear)
     if any(check["executed"] for check in harness["checks"]):
         try:
-            summary = state_path(root, HARNESS_SUMMARY_PATH)
-            if summary in (changed_list, receipt, in_repo(root, policy_path)):
+            summary_path = validator_module.HARNESS_SUMMARY_PATH
+            summary = state_path(root, summary_path)
+            if summary in {changed_list, receipt, in_repo(root, policy_path)} | other_gate_artifact_paths(
+                root, summary_path,
+            ):
                 raise CliError("gate.path_conflict", "Harness summary must use a distinct path.")
             atomic_write(summary, json.dumps(scrub_secrets({"gear": gear, **harness}), ensure_ascii=True, indent=2) + "\n")
-        except (CliError, OSError) as exc:
+        except (CliError, OSError, RuntimeError) as exc:
             blockers.append({"source": "harness", "code": "harness.summary_write_failed", "message": str(exc)})
         else:
             harness["summary_path"] = str(summary)
 
     ephemeral_content = None
     if generated_list:
-        observed, git_status = load_sibling("validate_repo_docs_intelligence").collect_git_changed_files(root)
+        observed, git_status = validator_module.collect_git_changed_files(root)
         if observed is None:
             blockers.append({
                 "source": "git", "code": "gate.changes_unavailable",
@@ -1264,20 +1836,19 @@ def gate(root, args):
             })
             changed_list = None
         else:
-            exclusions = {HARNESS_SUMMARY_PATH, CHANGED_LIST, receipt.relative_to(root).as_posix()}
-            if default_list is not None:
-                exclusions.add(default_list.relative_to(root).as_posix())
+            exclusions = validator_module.gate_artifact_exclusions(root)
+            exclusions.add(receipt.relative_to(root).as_posix())
             paths = normalized_changes(root, observed - exclusions)
             content = "".join(path + "\n" for path in paths)
             if args.verify_finalized:
                 ephemeral_content = content
             else:
                 try:
-                    changed_list = state_path(root, CHANGED_LIST)
+                    changed_list = state_path(root, validator_module.DEFAULT_CHANGED_LIST)
                     if changed_list != default_list:
                         raise CliError("gate.path_conflict", "Changed list path was redirected during the gate.")
                     if not changed_list.is_file() or changed_list.read_text(encoding="utf-8") != content:
-                        if state_path(root, CHANGED_LIST) != changed_list:
+                        if state_path(root, validator_module.DEFAULT_CHANGED_LIST) != changed_list:
                             raise CliError("gate.path_conflict", "Changed list path was redirected during the gate.")
                         atomic_write(changed_list, content)
                 except (CliError, OSError, RuntimeError, UnicodeError) as exc:
@@ -1293,6 +1864,9 @@ def gate(root, args):
         blockers.extend({**issue, "source": "validator"} for issue in errors)
 
     data = {"gear": gear, "harness": harness, "validator": validator, "blockers": blockers}
+    evidence = verification_evidence(root)
+    if evidence is not None:
+        data["verification_evidence"] = evidence
     if changed_list is not None:
         data["changed_list_path"] = str(changed_list)
     if args.verify_finalized and any(blocker["code"] == "finalize.receipt_stale" for blocker in blockers):
@@ -1309,6 +1883,523 @@ def gate(root, args):
                 command_safety(args),
             )
         ]
+    return "ok", data, diagnostics, []
+
+
+LOOP_SCHEMA_VERSION = "repo-docs-loop/v1"
+LOOP_AUDIT_MAX = 30
+LOOP_TIMESTAMP = re.compile(
+    r"\b(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\b",
+    re.IGNORECASE,
+)
+LOOP_MESSAGE_PATH = re.compile(
+    r"""(?P<quote>[`"'])(?:(?:[a-z]:)?[\\/]|[\w.-]+[\\/])(?:(?!(?P=quote)).)+(?P=quote)"""
+    r"""|(?<![\w:])(?:(?:[a-z]:)?[\\/]+|[\w.-]+[\\/])[^\s`"'<>|()\[\]{},;]+""",
+    re.IGNORECASE,
+)
+
+
+def loop_blocker_message(blocker):
+    return next(iter(scrub_secrets(blocker.get("message", "")).splitlines()), "")
+
+
+def loop_blocker_fingerprint(blockers):
+    def identity(blocker):
+        message = LOOP_TIMESTAMP.sub("<time>", LOOP_MESSAGE_PATH.sub("<path>", loop_blocker_message(blocker)))
+        return (
+            blocker.get("source", ""), blocker.get("code", ""), blocker.get("name", ""),
+            " ".join(message.split()),
+        )
+
+    fields = json.dumps(sorted(identity(blocker) for blocker in blockers), separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(fields.encode("utf-8")).hexdigest()
+
+
+def loop_state_path(root):
+    relative = load_sibling("validate_repo_docs_intelligence").LOOP_STATE_PATH
+    path = state_path(root, relative)
+    if path != root / relative:
+        raise CliError("loop.state_redirected", "The loop state path must not be redirected.", "usage_error")
+    return path
+
+
+@contextmanager
+def loop_writer(root):
+    relative = load_sibling("validate_repo_docs_intelligence").LOOP_LOCK_PATH
+    path = state_path(root, relative)
+    if path != root / relative:
+        raise CliError("loop.lock_redirected", "The loop lock path must not be redirected.", "usage_error")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                raise CliError("loop.busy", "Another loop command holds the workspace lock.") from None
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise CliError("loop.busy", "Another loop command holds the workspace lock.") from None
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+    finally:
+        # Leave the lock file in place so concurrent commands open the same inode.
+        os.close(descriptor)
+
+
+def loop_elapsed(state):
+    started = datetime.fromisoformat(state["started_at"].replace("Z", "+00:00"))
+    if started.tzinfo is None:
+        raise ValueError("the start time must include a time zone")
+    return max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
+
+
+def read_loop_state(path):
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError):
+        state = None
+    try:
+        if not isinstance(state, dict) or state.get("schema_version") != LOOP_SCHEMA_VERSION:
+            raise ValueError("unsupported schema")
+        if state.get("loop_state") not in ("running", "stuck", "ready_to_finalize"):
+            raise ValueError("invalid state")
+        for field in ("max_rounds", "max_repeated_blockers", "time_budget_seconds", "round", "consecutive_repeats"):
+            if type(state.get(field)) is not int or state[field] < 0:
+                raise ValueError(f"invalid {field}")
+        if min(state["max_rounds"], state["max_repeated_blockers"], state["time_budget_seconds"]) < 1:
+            raise ValueError("invalid budget")
+        if not isinstance(state.get("history"), list) or len(state["history"]) != state["round"]:
+            raise ValueError("invalid history")
+        if "blocker_fingerprint" not in state or (
+            state["blocker_fingerprint"] is not None and not isinstance(state["blocker_fingerprint"], str)
+        ):
+            raise ValueError("invalid blocker fingerprint")
+        synthetic_turns = state.get("synthetic_turns_since_human", 0)
+        if type(synthetic_turns) is not int or synthetic_turns < 0:
+            raise ValueError("invalid synthetic_turns_since_human")
+        state["synthetic_turns_since_human"] = synthetic_turns
+        audit_log = state.get("audit_log", [])
+        if not isinstance(audit_log, list) or any(not isinstance(entry, dict) for entry in audit_log):
+            raise ValueError("invalid audit_log")
+        state["audit_log"] = audit_log[-LOOP_AUDIT_MAX:]
+        loop_elapsed(state)
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+        raise CliError("loop.state_invalid", f"Invalid loop state ({exc}). Run loop reset or loop start.") from None
+    return state
+
+
+def write_loop_state(root, path, state):
+    if loop_state_path(root) != path:
+        raise CliError("loop.state_redirected", "The loop state path changed during the command.")
+    content = json.dumps(scrub_secrets(state), ensure_ascii=True, indent=2)
+    atomic_write(path, content + "\n")
+
+
+def append_loop_audit(state, event, origin, decision, reason, **extra):
+    entry = {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "event": event,
+        "origin": origin,
+        "decision": decision,
+        "reason": reason,
+        "round": state["round"],
+        **extra,
+    }
+    log = state.setdefault("audit_log", [])
+    log.append(entry)
+    del log[:-LOOP_AUDIT_MAX]
+
+
+def build_continuation(allowed, reason, *, origin="synthetic", content=""):
+    return {
+        "hook": "turn.end",
+        "action": "session.continue" if allowed else "stop",
+        "allowed": bool(allowed),
+        "origin": origin,
+        "reason": reason,
+        "content": output_tail(content, 600) if allowed and content else "",
+    }
+
+
+def continuation_prompt(state, retry_context):
+    blockers = [
+        f"{row['code']}: {row['message']}" if row.get("message") else row["code"]
+        for row in retry_context.get("blockers", [])[:3]
+    ]
+    invariants = [
+        f"{row['name']}: {row['invariants']}"
+        for row in retry_context.get("feature_invariants", [])[:2]
+        if row.get("invariants")
+    ]
+    parts = [f"Continue goal '{state['goal']}' (round {state['round']}/{state['max_rounds']})."]
+    if blockers:
+        parts.append("Fix blockers: " + "; ".join(blockers) + ".")
+    if invariants:
+        parts.append("Preserve invariants: " + "; ".join(invariants) + ".")
+    parts.append("Run repo_docs.py loop step after fixing.")
+    return " ".join(parts)
+
+
+def loop_result(state, elapsed=None):
+    if state is None:
+        return {"present": False, "loop_state": "inactive"}
+    elapsed = loop_elapsed(state) if elapsed is None else elapsed
+    return {
+        **state, "present": True, "elapsed_seconds": elapsed,
+        "remaining_rounds": max(0, state["max_rounds"] - state["round"]),
+        "remaining_seconds": max(0.0, state["time_budget_seconds"] - elapsed),
+    }
+
+
+def loop_actions(state):
+    review = action("repo_docs.py review-packet", "Build an isolated review packet.", "[R]")
+    if state == "stuck":
+        return [
+            review,
+            action('repo_docs.py loop steer --note "<guidance>"', "Record human guidance and reset repeated-blocker state.", "[L]"),
+            action("repo_docs.py loop start --goal <goal>", "Inspect the blockers manually before restarting.", "[L]"),
+        ]
+    if state == "ready_to_finalize":
+        return [review, action("repo_docs.py gate --finalize", "Finalize after review and the last intended edit.", "[L]")]
+    return [action("repo_docs.py loop step", "Resolve the blockers and run the next round.", "[L]")]
+
+
+def loop_retry_context(root, args, blockers, checks, files, diagnostics):
+    failed_checks = [
+        {
+            "name": check["name"], "code": check.get("code"),
+            "stdout_tail": output_tail(check.get("stdout_tail", ""), 300),
+            "stderr_tail": output_tail(check.get("stderr_tail", ""), 300),
+        }
+        for check in checks if check["status"] != "passed"
+    ]
+    try:
+        if files is None:
+            files = changed_files(root, args.changed_files)
+        impacted = impact_data(root, files).get("impacted_features", [])
+    except (CliError, OSError, RuntimeError, ValueError) as exc:
+        diagnostics["feature_context_unavailable"] = str(exc)
+        impacted = []
+    return {
+        "failed_checks": failed_checks,
+        "blockers": [
+            {
+                "source": blocker["source"], "code": blocker["code"],
+                "name": blocker.get("name"),
+                "message": output_tail(loop_blocker_message(blocker), 300),
+            }
+            for blocker in blockers
+        ],
+        "feature_invariants": [
+            {"id": feature["id"], "name": feature["name"], "invariants": feature["invariants"]}
+            for feature in impacted
+        ],
+    }
+
+
+def loop_step(root, args, path, state):
+    elapsed = loop_elapsed(state)
+    if getattr(args, "user_input_waiting", False):
+        continuation = build_continuation(False, "vetoed_user_input_waiting")
+        state["continuation"] = continuation
+        append_loop_audit(state, "step", "human", "vetoed", "vetoed_user_input_waiting")
+        write_loop_state(root, path, state)
+        actions = [action('repo_docs.py loop steer --note "<guidance>"', "Apply the queued user guidance before resuming.", "[L]")]
+        return "ok", loop_result(state, elapsed), {"vetoed_by": "user_input_waiting"}, actions
+
+    if (state["loop_state"] == "stuck" or state["round"] >= state["max_rounds"]
+            or elapsed > state["time_budget_seconds"]):
+        reason = (
+            "time_budget_exhausted" if elapsed > state["time_budget_seconds"]
+            else "round_budget_exhausted" if state["round"] >= state["max_rounds"]
+            else "already_stuck"
+        )
+        state["loop_state"] = "stuck"
+        state["continuation"] = build_continuation(False, reason)
+        append_loop_audit(state, "step", "synthetic", "stopped", reason)
+        write_loop_state(root, path, state)
+        return "stuck_loop", loop_result(state, elapsed), {}, loop_actions("stuck")
+
+    blockers = []
+    checks = []
+    diagnostics = {}
+    files = None
+    if args.verify_impacted:
+        verify_args = argparse.Namespace(
+            feature=None, all=False, changed_files=args.changed_files, harness=args.harness, dry_run=False,
+        )
+        _, verification, verify_diagnostics, _ = verify(root, verify_args)
+        blockers.extend(verification["blockers"])
+        checks.extend(verification["checks"])
+        files = verification.get("changed_files")
+        if verify_diagnostics:
+            diagnostics["verify"] = verify_diagnostics
+    gate_args = argparse.Namespace(
+        command="gate", gear=args.gear, harness=args.harness, skip_harness=args.skip_harness,
+        changed_files=args.changed_files, finalize=False, verify_finalized=False, receipt=None,
+    )
+    _, gated, gate_diagnostics, _ = gate(root, gate_args)
+    blockers.extend(gated["blockers"])
+    checks.extend(gated["harness"]["checks"])
+    if gate_diagnostics:
+        diagnostics["gate"] = gate_diagnostics
+
+    state["round"] += 1
+    state["synthetic_turns_since_human"] = state.get("synthetic_turns_since_human", 0) + 1
+    fingerprint = loop_blocker_fingerprint(blockers) if blockers else None
+    repeats = 0
+    if fingerprint:
+        repeats = state["consecutive_repeats"] + 1 if state["blocker_fingerprint"] == fingerprint else 1
+    elapsed = loop_elapsed(state)
+    if (elapsed > state["time_budget_seconds"] or repeats >= state["max_repeated_blockers"]
+            or (blockers and state["round"] >= state["max_rounds"])):
+        status, phase = "stuck_loop", "stuck"
+        reason = (
+            "time_budget_exhausted" if elapsed > state["time_budget_seconds"]
+            else "repeated_blocker" if repeats >= state["max_repeated_blockers"]
+            else "round_budget_exhausted"
+        )
+    elif blockers:
+        status, phase, reason = "gate_blocked", "running", "retry_blockers"
+    else:
+        status, phase, reason = "ok", "ready_to_finalize", "ready_to_finalize"
+    if status == "ok":
+        state.pop("retry_context", None)
+        continuation = build_continuation(False, reason)
+        audit_decision = "completed"
+    else:
+        retry_context = loop_retry_context(root, args, blockers, checks, files, diagnostics)
+        state["retry_context"] = retry_context
+        if status == "gate_blocked":
+            continuation = build_continuation(True, reason, content=continuation_prompt(state, retry_context))
+            audit_decision = "accepted"
+        else:
+            continuation = build_continuation(False, reason)
+            audit_decision = "stopped"
+    state.update(
+        loop_state=phase, blocker_fingerprint=fingerprint,
+        consecutive_repeats=repeats, continuation=continuation,
+    )
+    state["history"].append({
+        "round": state["round"], "status": status, "blocker_fingerprint": fingerprint,
+        "consecutive_repeats": repeats, "origin": "synthetic",
+        "continuation_allowed": continuation["allowed"], "reason": reason,
+    })
+    append_loop_audit(state, "step", "synthetic", audit_decision, reason, blocker_fingerprint=fingerprint)
+    write_loop_state(root, path, state)
+    return status, loop_result(state, elapsed), diagnostics, loop_actions(phase)
+
+
+def loop_steer(root, args, path, state):
+    note = scrub_secrets(args.note.strip())
+    if not note:
+        raise CliError("loop.note_required", "The steering note must not be empty.", "usage_error")
+    state["max_rounds"] += args.add_rounds
+    state["time_budget_seconds"] += args.add_seconds
+    state["consecutive_repeats"] = 0
+    state["blocker_fingerprint"] = None
+    state["synthetic_turns_since_human"] = 0
+    now = datetime.now(timezone.utc).isoformat()
+    state["last_steer"] = {
+        "at": now, "origin": "human", "note": note,
+        "added_rounds": args.add_rounds, "added_seconds": args.add_seconds,
+    }
+    elapsed = loop_elapsed(state)
+    can_resume = state["round"] < state["max_rounds"] and elapsed <= state["time_budget_seconds"]
+    if can_resume:
+        status, phase, reason, decision = "ok", "running", "human_steered", "steered_resumed"
+        actions = loop_actions("running")
+    else:
+        status, phase, reason, decision = "stuck_loop", "stuck", "budget_still_exhausted", "steered_budget_exhausted"
+        actions = [
+            action(
+                'repo_docs.py loop steer --note "<guidance>" --add-rounds 2 --add-seconds 600',
+                "Extend remaining round or time budgets before resuming.", "[L]",
+            ),
+            *loop_actions("stuck"),
+        ]
+    state["loop_state"] = phase
+    state["continuation"] = build_continuation(False, reason, origin="human")
+    append_loop_audit(
+        state, "steer", "human", decision, reason,
+        note=output_tail(note, 200), added_rounds=args.add_rounds, added_seconds=args.add_seconds,
+    )
+    write_loop_state(root, path, state)
+    return status, loop_result(state, elapsed), {}, actions
+
+
+def mutate_loop(root, args, path):
+    if args.action == "reset":
+        retry_windows_permission(path.unlink, missing_ok=True)
+        return "ok", loop_result(None), {}, []
+    if args.action == "start":
+        goal = scrub_secrets(args.goal.strip())
+        if not goal:
+            raise CliError("loop.goal_required", "The loop goal must not be empty.", "usage_error")
+        state = {
+            "schema_version": LOOP_SCHEMA_VERSION, "loop_state": "running",
+            "goal": goal, "started_at": datetime.now(timezone.utc).isoformat(),
+            "max_rounds": args.max_rounds, "max_repeated_blockers": args.max_repeated_blockers,
+            "time_budget_seconds": args.time_budget_seconds,
+            "round": 0, "history": [], "blocker_fingerprint": None, "consecutive_repeats": 0,
+            "synthetic_turns_since_human": 0, "audit_log": [],
+        }
+        append_loop_audit(state, "start", "human", "started", "initialized")
+        write_loop_state(root, path, state)
+        return "ok", loop_result(state), {}, loop_actions("running")
+    state = read_loop_state(path)
+    if state is None:
+        raise CliError("loop.not_started", "Start a loop with loop start --goal before stepping.", "usage_error")
+    if args.action == "steer":
+        return loop_steer(root, args, path, state)
+    return loop_step(root, args, path, state)
+
+
+def loop(root, args):
+    path = loop_state_path(root)
+    if args.action == "status":
+        return "ok", loop_result(read_loop_state(path)), {}, []
+    with loop_writer(root):
+        return mutate_loop(root, args, loop_state_path(root))
+
+
+def review_git(root, collect_changes):
+    prefix = [
+        "git", "--no-optional-locks", "--no-pager", "-C", str(root),
+        "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotePath=false",
+    ]
+    # Inherited Git settings can redirect the worktree or open a trace file.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
+
+    def run(*arguments):
+        return subprocess.run([*prefix, *arguments], capture_output=True, env=env, timeout=15)
+
+    def git_text(output):
+        return output.decode("utf-8", errors="replace")
+
+    files, stat, excerpt, diagnostics = [], "", "", {}
+    try:
+        probe = run("rev-parse", "--is-inside-work-tree")
+        if probe.returncode or probe.stdout.strip() != b"true":
+            return files, stat, excerpt, {"git_status": "not_git"}
+
+        # A worktree comparison can invoke clean/process filters even with
+        # external diff and text conversion disabled.
+        config = run("config", "--includes", "-z", "--name-only", "--get-regexp", r"^filter\.")
+        if config.returncode not in (0, 1):
+            return files, stat, excerpt, {"git_status": "git_config_failed", "git_stderr": output_tail(config.stderr)}
+        drivers = {key.rpartition(".")[0] for key in git_text(config.stdout).split("\0") if key}
+        for driver in sorted(drivers):
+            prefix.extend(("-c", f"{driver}.process=", "-c", f"{driver}.clean=", "-c", f"{driver}.required=false"))
+
+        diff = (
+            "diff", "--relative", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--ignore-submodules=dirty", "--submodule=short",
+        )
+        pathspec = ("--", ".")
+        stat_result = run(*diff, "--stat", *pathspec)
+        patch_result = run(*diff, "--patch", *pathspec)
+        results = [stat_result, patch_result]
+        if collect_changes:
+            paths = [run(*diff, "--name-only", "-z", *scope, *pathspec) for scope in ((), ("--cached",))]
+            paths.append(run("ls-files", "--others", "--exclude-standard", "-z", *pathspec))
+            results.extend(paths)
+            files = [
+                path.decode("utf-8", errors="surrogateescape")
+                for result in paths if result.returncode == 0
+                for path in result.stdout.split(b"\0") if path
+            ]
+        if stat_result.returncode == 0:
+            stat = git_text(stat_result.stdout)
+        if patch_result.returncode == 0:
+            excerpt = git_text(patch_result.stdout)
+        failed = next((result for result in results if result.returncode != 0), None)
+        if failed is not None:
+            diagnostics.update(git_status="git_diff_failed", git_stderr=output_tail(failed.stderr))
+    except OSError:
+        diagnostics["git_status"] = "git_unavailable"
+    except subprocess.TimeoutExpired:
+        diagnostics["git_status"] = "git_timeout"
+    return files, stat, excerpt, diagnostics
+
+
+def harness_summary(root):
+    try:
+        validator = load_sibling("validate_repo_docs_intelligence")
+        path = state_path(root, validator.HARNESS_SUMMARY_PATH)
+        if not path.is_file():
+            return None
+        summary = json.loads(path.read_text(encoding="utf-8"))
+    except (CliError, OSError, RuntimeError, ValueError):
+        return None
+    if (not isinstance(summary, dict) or summary.get("status") not in ("passed", "failed")
+            or summary.get("gear") not in ("fast", "full") or not isinstance(summary.get("checks"), list)):
+        return None
+    checks = summary["checks"]
+    if any(not isinstance(check, dict) or check.get("status") not in ("passed", "failed", "timed_out")
+           for check in checks):
+        return None
+    passed = sum(check["status"] == "passed" for check in checks)
+    return {"gear": summary["gear"], "status": summary["status"], "passed_count": passed,
+            "failed_count": len(checks) - passed}
+
+
+def review_packet(root, args):
+    explicit = args.changed_files is not None
+    if explicit:
+        path = root / args.changed_files
+        if not path.is_file():
+            raise CliError("invalid_changed_list", "Changed-file list must be a regular file.", "usage_error")
+        paths = changed_files(root, path)
+    git_paths, git_stat, git_diff, diagnostics = review_git(root, not explicit)
+    if not explicit:
+        paths = [path for path in normalized_changes(root, git_paths) if not path.startswith("state/")]
+    impact = impact_data(root, paths)
+    features = impact.get("impacted_features", [])
+    excerpt = scrub_secrets(git_diff)
+    end = args.max_diff_chars
+    # Keep whole redaction markers so the envelope's scrub does not expand a
+    # partial marker back past the configured limit.
+    split_marker = excerpt.find(REDACTED, max(0, end - len(REDACTED) + 1), end + len(REDACTED))
+    if 0 <= split_marker < end:
+        end = split_marker
+    packet = scrub_secrets({
+        "changed_files": paths,
+        "diff_stat": git_stat,
+        "diff_excerpt": excerpt[:end],
+        "feature_invariants": [
+            {key: feature[key] for key in ("id", "name", "invariants")} for feature in features
+        ],
+    })
+    digest = hashlib.sha256(json.dumps(packet, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    data = {
+        **packet,
+        "impact": {key: impact[key] for key in ("recommended_gear", "required_doc_surfaces")} | {
+            "impacted_features": features,
+        },
+        "verification_evidence": verification_evidence(root),
+        "harness_summary": harness_summary(root),
+        "diff_scope": "unstaged_tracked",
+        "diff_truncated": len(excerpt) > end,
+        "packet_digest": f"sha256:{digest}",
+    }
     return "ok", data, diagnostics, []
 
 
@@ -1371,7 +2462,7 @@ def main(argv=None):
                 pass
     argv = sys.argv[1:] if argv is None else argv
     common = common_parser()
-    parser, sub = build_parser(common)
+    parser, sub, loop_parsers = build_parser(common)
     # Parse the common prefix only. The selected command owns its untouched tail.
     common.add_argument("command_args", nargs=argparse.REMAINDER)
     settings = argparse.Namespace(repo_root=".", format="json", compact=False, help_json=False)
@@ -1389,13 +2480,22 @@ def main(argv=None):
             parser.parse_args(argv)  # Render root --help or its normal argument error.
         command, *tail = remaining
         safety = COMMANDS[command][0]
+        if command == "loop":
+            prefix, _ = common.parse_known_args(tail, namespace=argparse.Namespace(**vars(settings)))
+            if prefix.command_args and prefix.command_args[0] in loop_parsers:
+                loop_action, *action_args = prefix.command_args
+                safety = LOOP_ACTIONS[loop_action][0]
+                options, _ = common_parser(inherit=True).parse_known_args(action_args, namespace=prefix)
+                if options.help_json:
+                    emit_json(help_payload(command, loop_parsers[loop_action], loop_action), options.compact)
+                    return EXIT_CODES["ok"]
         try:
             sub[command].parse_args(tail, namespace=settings)
         except CliError:
             if not settings.help_json:
                 raise
         if settings.help_json:
-            emit_json(help_payload(command, sub[command]), settings.compact)
+            emit_json(help_payload(command, sub[command], loop_parsers=loop_parsers), settings.compact)
             return EXIT_CODES["ok"]
         args = settings
         args.command = command
@@ -1403,7 +2503,10 @@ def main(argv=None):
         safety = command_safety(args)
         if not root.is_dir():
             raise CliError("repo_root_missing", "Repository root must be an existing directory.", "usage_error")
-        handler = {"orient": orient, "impact": impact, "drift": drift, "gate": gate}.get(command, dispatch)
+        handler = {
+            "orient": orient, "impact": impact, "verify": verify, "gate": gate,
+            "features": features, "drift": drift, "loop": loop, "review-packet": review_packet,
+        }.get(command, dispatch)
         status, data, diagnostics, actions = handler(root, args)
         payload = envelope(command, safety, root, status, data, diagnostics, actions)
         if command == "orient":

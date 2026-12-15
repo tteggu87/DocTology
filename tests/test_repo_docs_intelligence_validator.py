@@ -201,9 +201,14 @@ class RepoDocsIntelligenceValidatorTest(unittest.TestCase):
         agents_text = agents_template.read_text(encoding="utf-8")
 
         self.assertLessEqual(len(agents_text.splitlines()), 70)
+        self.assertLessEqual(len(agents_text.splitlines()), 45)
+        self.assertNotIn("<!--", agents_text)
+        self.assertNotIn("-->", agents_text)
         workflow = agents_text.partition("## Two-gear workflow\n")[2].split("\n## ", 1)[0]
         self.assertIn("**Fast path**", workflow)
         self.assertIn("**Full gate**", workflow)
+        for command in ("orient", "impact", "verify --impacted", "gate --finalize", "--help"):
+            self.assertIn(f"repo_docs.py {command}", workflow)
         self.assertIn("## Verification harness (Done when)", agents_text)
         self.assertIn("<replace with project test, lint, and benchmark commands>", agents_text)
         self.assertIn(

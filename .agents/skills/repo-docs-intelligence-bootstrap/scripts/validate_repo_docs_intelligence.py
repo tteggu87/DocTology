@@ -91,6 +91,16 @@ FINALIZE_RECEIPT_VERSION: Final = 1
 DEFAULT_FINALIZE_RECEIPT: Final = "state/repo_docs_finalize.json"
 DEFAULT_CHANGED_LIST: Final = "state/repo-docs-changed.txt"
 HARNESS_SUMMARY_PATH: Final = "state/repo_docs_harness_last.json"
+VERIFICATION_PATH: Final = "state/repo_docs_verification.json"
+LOOP_STATE_PATH: Final = "state/repo_docs_loop.json"
+LOOP_LOCK_PATH: Final = "state/repo_docs_loop.lock"
+GATE_ARTIFACT_PATHS: Final = (
+    DEFAULT_CHANGED_LIST,
+    HARNESS_SUMMARY_PATH,
+    VERIFICATION_PATH,
+    LOOP_STATE_PATH,
+    LOOP_LOCK_PATH,
+)
 PLACEHOLDER_PREFIXES: Final = ("list ", "record ", "describe ", "replace ")
 PLACEHOLDER_VALUES: Final = {"todo", "tbd", "n/a", "na", "placeholder", "replace me"}
 DECISION_STATUSES: Final = {
@@ -2464,6 +2474,19 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
     )
 
 
+def gate_artifact_exclusions(repo_root: Path) -> set[str]:
+    root = repo_root.resolve()
+    exclusions = set(GATE_ARTIFACT_PATHS)
+    for name in GATE_ARTIFACT_PATHS:
+        try:
+            resolved = (root / name).resolve()
+            if root / "state" in resolved.parents:
+                exclusions.add(resolved.relative_to(root).as_posix())
+        except (OSError, RuntimeError):
+            pass
+    return exclusions
+
+
 def validate_git_changed_file_coverage(
     repo_root: Path,
     changed: list[str],
@@ -2480,14 +2503,8 @@ def validate_git_changed_file_coverage(
                 repo_root,
             )
         return
-    exclusions = {HARNESS_SUMMARY_PATH, DEFAULT_CHANGED_LIST}
+    exclusions = gate_artifact_exclusions(repo_root)
     resolved_root = repo_root.resolve()
-    try:
-        default_list = (resolved_root / DEFAULT_CHANGED_LIST).resolve()
-        if resolved_root / "state" in default_list.parents:
-            exclusions.add(default_list.relative_to(resolved_root).as_posix())
-    except (OSError, RuntimeError):
-        pass
     for path in (changed_files_path, receipt_path):
         if path is None:
             continue

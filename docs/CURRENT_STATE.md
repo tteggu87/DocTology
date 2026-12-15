@@ -42,7 +42,7 @@ The [Windows source launcher](../Studio-v2.bat) opens its own dynamically assign
 
 [Real-document verification](evidence/2026-12-13-studio-real-search.md) compares 48 tracked documents with up to 9,952 synthetic distractors. The optional `ko_technical` policy expands Korean technical concepts to English terms. A session override leaves the saved policy unchanged and disables reranking. Retrieval validates vector blocks and current file excerpts. Chat with insufficient evidence skips generation. Partial matches remain advisory and can still reach the model.
 
-The [Step 3 search evaluation](IMPACT_SUMMARY.md) retained a broader [Korean–English vocabulary](../studio/core/technical_terms.py), document-length normalization for translated matches in full scans, and E5 cosine calibration for `ko_technical` and `ko_precision` [in retrieval](../studio/core/retrieval.py). The six-metric mean rose from 0.63741 to 0.77727 on 61 training questions. The single evaluation on 48 held-out questions yielded 0.77829 for both profiles, with 32 first hits, 40 top-five hits, and zero false verifications. These measurements use the pinned 48-document corpus at size 0.
+The [Step 3 search evaluation](IMPACT_SUMMARY.md#studio-v2-step-3-search-evaluation) retained a broader [Korean–English vocabulary](../studio/core/technical_terms.py), document-length normalization for translated matches in full scans, and E5 cosine calibration for `ko_technical` and `ko_precision` [in retrieval](../studio/core/retrieval.py). The six-metric mean rose from 0.63741 to 0.77727 on 61 training questions. The single evaluation on 48 held-out questions yielded 0.77829 for both profiles, with 32 first hits, 40 top-five hits, and zero false verifications. These measurements use the pinned 48-document corpus at size 0.
 
 Studio v2 can use an existing local E5 bundle with [index preparation](../scripts/prepare_studio_index.py). Post-ingest refresh reuses compatible vectors and embeds changed chunks. [Local search tuning](../scripts/tune_studio_search.py) compares seven policies without a reranker and validates the selected challenger against held-out document families. Only explicit application persists the winner in the evaluated workspace. See [measurements and limits](evidence/2026-12-13-studio-search-tuning.md).
 
@@ -91,20 +91,32 @@ The repository has no active ontology operator, root ontology pipeline, workbenc
 Verification uses `python3 -m unittest discover -s tests` and the validator bundled in `repo-docs-intelligence-bootstrap`.
 
 The [Repo Docs Agent CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
-provides a standard-library entrypoint with the `repo-docs-cli/v1` JSON envelope.
-Use `orient` for context, `impact` for the recommended workflow, `drift` for
-live findings, and `gate --finalize` followed by `gate --verify-finalized` for
-full-gate closeout. `--help-json` describes commands without opening a repository.
-Receipt verification is read-only `[R]`. It skips the project harness and uses
-a temporary file outside the repository when deriving the Git change list.
-Drift checks each entrypoint documentation surface and validates inline and
-reference-style links. Orientation omits superseded and rejected ADRs.
-On Windows, text output uses CP949-safe separators, next-action commands match `cmd.exe`,
-atomic writes retry transient file-lock permission errors across `repo_docs.py`,
-the validator, `repo_docs_retrieval.py`, and `manage_skills.py`.
-`bootstrap_repo_docs.py` normalizes shell wrappers to LF, and `repo_docs_query.ps1`
-binds UTF-8 hex values over SQLite stdin in batch mode with fixed output settings
-(covered by the `windows-repo-docs` CP949/UTF-8 matrix job in [CI](../.github/workflows/ci.yml)).
+uses the Python standard library and the `repo-docs-cli/v1` JSON envelope.
+Root help groups commands by workflow. Run `orient` before an edit, then use
+`impact` to choose a gear and see affected workflows from the
+[feature verification map](FEATURES.md). `drift` checks documented entrypoints,
+links, and feature verification paths. `verify --impacted` runs applicable configured checks.
+`loop step` can run those checks before the gate and returns a `turn.end`
+continuation decision. Pass `--user-input-waiting` to stop before checks without
+using a round or synthetic turn. Failed-round output retains the head and tail
+of each redacted stream within 300 characters. Repeated blockers and exhausted
+budgets stop the loop with exit code 6. `loop steer` records redacted human
+guidance, clears the blocker fingerprint and counters, and resumes when both
+budgets allow another round. Older loop state loads with default audit and
+synthetic-turn fields. The read-only
+`review-packet` gives a reviewer the change inventory, affected invariants,
+saved check summaries, and a bounded, redacted diff of unstaged tracked edits.
+
+Use `gate --finalize` and then `gate --verify-finalized` for full-gate closeout.
+Receipt verification runs without the harness and can derive its change list
+in temporary storage outside the repository. The CLI emits UTF-8 with ASCII
+escapes in JSON. Windows checks run through `cmd.exe`, with a native encoding
+fallback for child output using the configured or system Windows locale.
+Atomic writes retry transient file-lock permission errors. Bootstrap normalizes
+shell wrappers to LF, and the PowerShell SQLite reader binds UTF-8 hex over
+stdin. The `windows-repo-docs` [CI matrix](../.github/workflows/ci.yml) defines
+CP949 and UTF-8 jobs.
+
 DocTology's [active harness](../intelligence/policies/harness.yaml) runs the skill
 inventory and focused Repo Docs tests on the fast gear. Full gear also runs the
 Repo Docs suite, the [Studio v2 smoke test](../tests/test_studio_v2_e2e_smoke.py),
@@ -114,6 +126,9 @@ The harness replaces each `{python}` token with the quoted path to that
 interpreter, and the Studio child commands load its site packages.
 The smoke fixture drafts and applies a page, checks metadata, retrieves and
 verifies a citation, and reopens the same temporary wiki with fresh instances.
+Optional `feature_checks` configure targeted verification separately from gate
+checks. DocTology defines `repo-docs-harness` and `studio-v2-e2e`. The gate can
+report the latest feature-check run from `state/repo_docs_verification.json`.
 Other projects can start from the [optional harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml).
 The standard-library parser rejects duplicate keys,
 unknown sections, and explicit null sections. Policy files and check working
@@ -126,11 +141,10 @@ Skill installation retains the previous copy if both publication and rollback fa
 
 The Repo Docs [bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
 creates missing scaffold files, detects legacy records, and runs read-only
-post-validation. The compact [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
-keeps reading routes, authority rules, and project checks in one place. Fast path
-uses focused tests, lint, and read-only checks for local edits. Full gate syncs
-affected docs, contracts, and wiki memory and verifies the final receipt against
-the exact Git change list. The [14 evaluations](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
+post-validation. The [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
+keeps reading routes, authority rules, and project checks within 45 lines. If
+`AGENTS.md` already exists, bootstrap preserves it and includes a workflow
+snippet in the result. The [14 evaluations](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
 include a local percentage boundary fix and a case where live code and tests supersede stale
 configuration defaults in the docs and wiki.
 

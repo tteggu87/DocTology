@@ -17,29 +17,28 @@ Run focused tests and lint for edits. Use read-only validation and retrieval
 **Full gate** covers bootstrapping, structural, entrypoint or contract changes,
 and milestone closeout. Sync affected surfaces and finalize after the last edit.
 
-- For discovery checklists, change-to-file mappings, validator invocations, and
-  the handoff format, read the [workflow guide](references/workflow-guide.md).
-- For SQLite setup, retrieval commands, scripts, and ready-to-adapt templates,
-  use the [retrieval and template catalog](references/retrieval-and-templates.md).
-- The target repository owns its naming and layout. Bundled files are starting
-  points for an initial scaffold or a missing document.
+- Use the [workflow guide](references/workflow-guide.md) for checks, governance, and handoff.
+- Use the [retrieval and template catalog](references/retrieval-and-templates.md) for SQLite and scaffold assets.
 
-`<SKILL_DIR>` is the directory containing this `SKILL.md`.
-On Windows, use your active environment's `python` in place of `python3`.
+`<SKILL_DIR>` is the directory containing this `SKILL.md`. The CLI runs with
+Python's standard library. On Windows, use your active environment's `python`.
 
 ```bash
-python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help-json
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help
 ```
 
-Run `orient` before editing, then `impact`, `drift`, and `gate --finalize` for
-full-gate changes. Bootstrap new profiles with the bundled script.
+Run `orient` before editing and `impact` afterward. Use `verify --impacted`
+for configured feature checks, `loop start|step|steer` for bounded verification
+rounds, and `drift` plus `gate --finalize` for full-gate changes.
+Read the `loop step` continuation decision. Pass `--user-input-waiting` to yield
+before running checks. Get scoped JSON help with `<command> --help-json`.
 
 ```bash
-python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on
+python3 -S "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root "<path>" --profile full --retrieval on --intelligence on
 ```
 
-The command creates only missing files and runs read-only validation afterward.
-Use `--profile minimal` for the core scaffold or `--dry-run` to preview writes.
+Bootstrap creates missing files and runs read-only validation. Use `--dry-run`
+to preview changes. If `AGENTS.md` exists, the report offers an optional snippet.
 
 ## Unified profile contract
 
@@ -53,13 +52,9 @@ stable identities.
 | `intelligence/` | Machine-readable terms, actions, datasets, policies, schemas, and capability bindings |
 | `wiki/` | Derived analyses, source notes, decisions, open questions, and cross-session reading routes |
 
-Discover the actual package root, scripts, registrations, live imports, tests,
-CI, contracts, and memory before writing guidance. Keep root `AGENTS.md` a
-50–70-line router pairing project tests, lint, and benchmarks with the Repo Docs
-gate. Route `docs/`, `wiki/`, and `intelligence/` to their source files from
-the root. Do not create folder-specific `AGENTS.md` files there. Reserve nested
-`AGENTS.md` for independent operating roots with their own build, test, deploy,
-or safety boundary. Map other important directories in the repo map.
+Use the [root AGENTS template](assets/AGENTS.template.md) to route to project
+checks and source files. Reserve nested `AGENTS.md` for independent operating
+roots outside `docs/`, `wiki/`, and `intelligence/`.
 
 ## Documentation Authority Lifecycle
 
@@ -194,11 +189,12 @@ canonical surface first.
 
 ## Validate and report
 
-Run the repository-local validator when available. Otherwise run the
-bundled skill validator at `"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"`
-against the target repository with `--repo-root`. Supply a changed-file list
-when it can be derived. Report warnings and errors. If neither validator runs,
-report the cause and describe the scope of the manual check.
+Use the CLI gate to run the harness and validator together. When running
+project checks separately, use the repository-local validator if available
+or the bundled skill validator at `"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"`.
+Pass `--repo-root` and supply a changed-file list when available. Report
+warnings and errors. If validation is unavailable, describe the cause and the
+scope of the manual check.
 
 Validation checks Python entrypoints in `pyproject.toml` and performs lightweight
 target and documentation checks for root `package.json` `bin` and `Cargo.toml`
@@ -208,18 +204,19 @@ portal links, record IDs, statuses, supersession, implementation evidence,
 canonical decision sources, and plan next actions. Read the code and records
 to assess what the evidence supports.
 
-For the full gate, run the selected validator after the last intended change.
-The following commands use the bundle.
+After the last intended change, use `gate --finalize` and
+`gate --verify-finalized`. When validating directly after separate project
+checks, pass the receipt options to the validator.
 
 ```bash
-python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files <path-list> --finalize
-python3 "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files <path-list> --verify-finalized
+python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files "<path-list>" --finalize
+python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files "<path-list>" --verify-finalized
 ```
 
 Use a normalized, duplicate-free, newline-delimited list matching tracked and
-untracked Git changes, excluding the list itself and the receipt. Name every
-changed path under `## Changed` in `docs/IMPACT_SUMMARY.md`. Fill its required
-sections and resolve warnings before finalization.
+untracked Git changes after the [gate exclusions](references/workflow-guide.md#10-run-the-validator-as-a-self-check).
+Name every changed path under `## Changed` in `docs/IMPACT_SUMMARY.md`, fill its
+required sections, and resolve warnings before finalization.
 
 The state-bound receipt defaults to `state/repo_docs_finalize.json`. Verify
 the receipt against the final file contents. A later change to a listed
