@@ -12,7 +12,7 @@ from langgraph.graph import END, START, StateGraph
 from studio.core.citations import CitationIndex, answer_links, normalize_citations, source_ids
 from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
-from studio.core.llm import LLMClient, LLMMessage, LLMRequest
+from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
 from studio.core.retrieval import DocumentInventory, ReadReceipt, UnifiedRetrieval
 from studio.core.passage_windows import PassageRef
 from studio.core.skills import SkillLoader
@@ -443,7 +443,12 @@ class WikiChatGraph:
             }.get(check["reason"], "읽은 발췌문과 질문의 일치 여부가 불확실합니다.")
             state.warnings.append(f"{caution} 인용된 원문을 확인해 주세요.")
         messages = self._build_messages(state, excerpts, history)
-        request = LLMRequest(messages=messages, model=state.model, reasoning_effort=reasoning_effort)
+        request = LLMRequest(
+            messages=messages,
+            model=state.model,
+            reasoning_effort=reasoning_effort,
+            cancel_check=(cancel_event.is_set if cancel_event is not None else None),
+        )
         chunks: list[str] = []
         for token in self.llm.stream(request):
             self._check_cancel(cancel_event)
@@ -536,7 +541,7 @@ class WikiChatGraph:
             for event in self.compiled_graph.stream({"run_id": run_id}, stream_mode="custom"):
                 if isinstance(event, GraphEvent):
                     yield event, state
-        except CancelledError as exc:
+        except (CancelledError, LLMCancelledError) as exc:
             state.status = "cancelled"
             state.warnings.append(str(exc))
             yield GraphEvent("error", {"error": str(exc), "cancelled": True}), state

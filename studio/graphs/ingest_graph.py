@@ -38,7 +38,7 @@ from studio.core.gates import (
     verify_ingest_gates,
 )
 from studio.core.incremental import manifest_units, reusable_units
-from studio.core.llm import LLMClient, LLMMessage, LLMRequest
+from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
 from studio.core.meta_sync import sync_wiki_meta
 from studio.core.retrieval import DocumentInventory, UnifiedRetrieval
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
@@ -262,7 +262,7 @@ class WikiIngestGraph:
         checkpointer: BaseCheckpointSaver | None = None,
         controls: IngestControls | None = None,
         max_unit_bytes: int = 16384,
-        parallelism: int = 4,
+        parallelism: int = 3,
         max_retries: int = 2,
         autonomous: bool = False,
         incremental: bool = False,
@@ -476,17 +476,21 @@ class WikiIngestGraph:
         )
         if self.controls.requested(run_id):
             return None
-        response = self.llm.complete(
-            LLMRequest(
-                messages=[
-                    LLMMessage(role="system", content=system_prompt),
-                    LLMMessage(role="user", content=user_prompt),
-                ],
-                model=model,
-                reasoning_effort=reasoning_effort,
-                temperature=0.0,
+        try:
+            response = self.llm.complete(
+                LLMRequest(
+                    messages=[
+                        LLMMessage(role="system", content=system_prompt),
+                        LLMMessage(role="user", content=user_prompt),
+                    ],
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    temperature=0.0,
+                    cancel_check=lambda: self.controls.requested(run_id),
+                )
             )
-        )
+        except LLMCancelledError:
+            return None
         parsed = _parse_json_object(response.content)
         action = "project"
         target_path = default_target
@@ -614,6 +618,7 @@ class WikiIngestGraph:
                         model=model,
                         reasoning_effort=reasoning_effort,
                         temperature=0.0,
+                        cancel_check=lambda: self.controls.requested(run_id),
                     )
                 )
                 parsed = _parse_json_object(resp.content)
@@ -621,6 +626,8 @@ class WikiIngestGraph:
                     candidate = str(parsed.get("merged_markdown") or "").strip()
                     if candidate.startswith("# "):
                         merged_text = candidate + "\n"
+            except LLMCancelledError:
+                raise
             except Exception:
                 merged_text = fallback_text
 
@@ -1111,14 +1118,17 @@ class WikiIngestGraph:
             except (OSError, ValueError):
                 base_target_hashes.setdefault(target_path, "__absent__")
 
-            merged_rel = self._merge_drafts(
-                run_id,
-                target_path,
-                group,
-                existing_text=existing_text,
-                model=model,
-                reasoning_effort=reasoning_effort,
-            )
+            try:
+                merged_rel = self._merge_drafts(
+                    run_id,
+                    target_path,
+                    group,
+                    existing_text=existing_text,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                )
+            except LLMCancelledError:
+                return self._cancelled(lg, by_uid)
             draft_manifest[target_path] = merged_rel
             distinct_sources = sorted({str(m["sourcePath"]) for m in group})
             if len(distinct_sources) > 1:

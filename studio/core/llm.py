@@ -1,21 +1,40 @@
 """Provider-agnostic LLM client interface using Python stdlib."""
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import datetime as dt
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
+import ipaddress
 import json
+import math
 import os
 from pathlib import Path
+import random
+import re
 import secrets
 import stat
 import threading
+import time
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from studio.core.reasoning import reasoning_fields, reasoning_profile, validate_format
+
+_DEFAULT_REMOTE_MAX_RPM = 45.0
+_DEFAULT_REMOTE_MAX_TPM = 450_000
+_MAX_RETRY_WAIT_SECONDS = 65.0
+_MAX_COOLDOWN_SECONDS = 300.0
+_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
+
+
+class LLMCancelledError(RuntimeError):
+    """Raised when a queued or backing-off LLM call is cancelled by the caller."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +50,7 @@ class LLMRequest:
     temperature: float = 0.0
     max_tokens: int = 2048
     reasoning_effort: str | None = None  # None inherits the default model's setting; "" omits controls.
+    cancel_check: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,11 +112,295 @@ def _provider_error(exc: HTTPError, request: Request) -> RuntimeError:
     # Never echo upstream error bodies (some include credentials or the prompt).
     exc.close()
     message = f"LLM HTTP error: status {exc.code}"
-    if exc.code in (400, 422):
+    if exc.code == 429:
+        message += " · 요청 한도(RPM/TPM) 초과 — 병렬 워커 수를 낮추거나 잠시 후 다시 시도하세요."
+    elif exc.code in (400, 422):
         controls = {"reasoning_effort", "thinking", "enable_thinking", "chat_template_kwargs"}
         if controls.intersection(json.loads(request.data)):
             message += " · API 설정에서 추론 요청 형식을 확인하거나 추론을 기본값으로 변경해 보세요."
     return RuntimeError(message)
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(0.0, val)
+
+
+def _parse_duration_seconds(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        return val if math.isfinite(val) and val >= 0.0 else None
+    except ValueError:
+        pass
+    matches = list(_DURATION_TOKEN_RE.finditer(text))
+    if not matches or "".join(m.group(0) for m in matches).replace(" ", "") != text.replace(" ", ""):
+        return None
+    total = 0.0
+    for match in matches:
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        if unit == "ms":
+            total += amount / 1000.0
+        elif unit == "s":
+            total += amount
+        elif unit == "m":
+            total += amount * 60.0
+        elif unit == "h":
+            total += amount * 3600.0
+    return total if math.isfinite(total) else None
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    """Parse Retry-After or OpenAI-style x-ratelimit-reset-* headers into uncapped positive seconds."""
+    if headers is None:
+        return None
+    retry_after = headers.get("Retry-After")
+    if retry_after:
+        parsed = _parse_duration_seconds(str(retry_after))
+        if parsed is not None:
+            return max(0.25, parsed)
+        try:
+            when = parsedate_to_datetime(str(retry_after))
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=dt.timezone.utc)
+            delta = (when - dt.datetime.now(dt.timezone.utc)).total_seconds()
+            if math.isfinite(delta) and delta > 0.0:
+                return max(0.25, delta)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    best: float | None = None
+    for header in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+        val = headers.get(header)
+        if not val:
+            continue
+        parsed = _parse_duration_seconds(str(val))
+        if parsed is not None and parsed > 0.0:
+            best = parsed if best is None else max(best, parsed)
+    return max(0.25, best) if best is not None else None
+
+
+def _estimate_prompt_tokens(request: LLMRequest) -> int:
+    chars = sum(len(m.content) for m in request.messages)
+    # Conservative prompt estimate (~2 chars/token for Korean/English mixed text).
+    return max(32, int(chars / 2.0))
+
+
+def _estimate_request_tokens(request: LLMRequest) -> int:
+    return max(64, _estimate_prompt_tokens(request) + max(0, int(request.max_tokens)))
+
+
+def _sleep_cancellable(
+    seconds: float,
+    cancel_check: Callable[[], bool] | None,
+    *,
+    wake_cond: threading.Condition | None = None,
+    abort_check: Callable[[], bool] | None = None,
+) -> None:
+    if seconds <= 0.0:
+        if cancel_check is not None and cancel_check():
+            raise LLMCancelledError("LLM request cancelled")
+        if abort_check is not None and abort_check():
+            raise RuntimeError("LLM configuration changed while request was waiting")
+        return
+    deadline = time.monotonic() + seconds
+    while True:
+        if cancel_check is not None and cancel_check():
+            raise LLMCancelledError("LLM request cancelled")
+        if abort_check is not None and abort_check():
+            raise RuntimeError("LLM configuration changed while request was waiting")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        step = min(0.25, remaining)
+        if wake_cond is not None:
+            with wake_cond:
+                notified = wake_cond.wait(timeout=step)
+            if notified:
+                # Re-evaluate immediately under caller's permit-at-dispatch loop.
+                return
+        else:
+            time.sleep(step)
+
+
+class _RateLimiter:
+    """Permit-at-dispatch RPM/TPM sliding-window pacer with shared 429 cooldown and debounced slowdown."""
+
+    def __init__(self, *, max_rpm: float | None = None, max_tpm: int | None = None) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._explicit_rpm = max_rpm
+        self._explicit_tpm = max_tpm
+        self._window: deque[list[Any]] = deque()  # [id, actual_dispatch_ts, tokens]
+        self._next_id = 0
+        self._last_dispatch = 0.0
+        self._cooldown_until = 0.0
+        self._last_tighten_until = 0.0
+        self._adaptive_interval = 0.0
+        self._consecutive_ok = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._window.clear()
+            self._last_dispatch = 0.0
+            self._cooldown_until = 0.0
+            self._last_tighten_until = 0.0
+            self._adaptive_interval = 0.0
+            self._consecutive_ok = 0
+            self._cond.notify_all()
+
+    def wake_waiters(self) -> None:
+        with self._lock:
+            self._cond.notify_all()
+
+    def _effective_limits(self, base_url: str) -> tuple[float, int]:
+        rpm = self._explicit_rpm
+        if rpm is None:
+            rpm = _env_float("STUDIO_LLM_MAX_RPM")
+        if rpm is None:
+            rpm = 0.0 if _is_loopback_url(base_url) else _DEFAULT_REMOTE_MAX_RPM
+        tpm = self._explicit_tpm
+        if tpm is None:
+            env_tpm = _env_float("STUDIO_LLM_MAX_TPM")
+            tpm = int(env_tpm) if env_tpm is not None else None
+        if tpm is None:
+            tpm = 0 if _is_loopback_url(base_url) else _DEFAULT_REMOTE_MAX_TPM
+        return max(0.0, float(rpm)), max(0, int(tpm))
+
+    def acquire(
+        self,
+        base_url: str,
+        estimated_tokens: int,
+        cancel_check: Callable[[], bool] | None = None,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> int:
+        effective_rpm, effective_tpm = self._effective_limits(base_url)
+        base_interval = (60.0 / effective_rpm) if effective_rpm > 0.0 else 0.0
+        capped_tokens = min(estimated_tokens, effective_tpm) if effective_tpm > 0 else estimated_tokens
+
+        while True:
+            if cancel_check is not None and cancel_check():
+                raise LLMCancelledError("LLM request cancelled")
+            if abort_check is not None and abort_check():
+                raise RuntimeError("LLM configuration changed while request was waiting")
+
+            with self._lock:
+                now = time.monotonic()
+                cutoff = now - 60.0
+                while self._window and self._window[0][1] < cutoff:
+                    self._window.popleft()
+
+                wait_until = max(now, self._cooldown_until)
+                spacing = max(base_interval, self._adaptive_interval)
+                if spacing > 0.0 and self._last_dispatch > 0.0:
+                    wait_until = max(wait_until, self._last_dispatch + spacing)
+
+                if effective_rpm > 0.0:
+                    rpm_cap = max(1, int(effective_rpm))
+                    if len(self._window) >= rpm_cap:
+                        oldest_blocking = self._window[len(self._window) - rpm_cap][1]
+                        wait_until = max(wait_until, oldest_blocking + 60.05)
+
+                if effective_tpm > 0 and self._window:
+                    used = sum(entry[2] for entry in self._window)
+                    if used + capped_tokens > effective_tpm:
+                        freed = 0
+                        need = (used + capped_tokens) - effective_tpm
+                        for entry in self._window:
+                            freed += entry[2]
+                            if freed >= need:
+                                wait_until = max(wait_until, entry[1] + 60.05)
+                                break
+
+                delay = wait_until - now
+                if delay <= 0.0:
+                    self._next_id += 1
+                    res_id = self._next_id
+                    if spacing > 0.0:
+                        self._last_dispatch = now
+                    if effective_rpm > 0.0 or effective_tpm > 0 or spacing > 0.0:
+                        self._window.append([res_id, now, capped_tokens])
+                    return res_id
+
+            _sleep_cancellable(delay, cancel_check, wake_cond=self._cond, abort_check=abort_check)
+
+    def release(self, res_id: int) -> None:
+        with self._lock:
+            for idx, entry in enumerate(self._window):
+                if entry[0] == res_id:
+                    del self._window[idx]
+                    self._cond.notify_all()
+                    break
+
+    def record_success(self, res_id: int, actual_tokens: int | None = None) -> None:
+        with self._lock:
+            shrunk = False
+            if actual_tokens is not None and actual_tokens > 0:
+                for entry in self._window:
+                    if entry[0] == res_id:
+                        shrunk = int(actual_tokens) < entry[2]
+                        entry[2] = int(actual_tokens)
+                        break
+            self._consecutive_ok += 1
+            if self._adaptive_interval > 0.0 and self._consecutive_ok >= 8:
+                self._consecutive_ok = 0
+                self._adaptive_interval *= 0.85
+                if self._adaptive_interval < 0.25:
+                    self._adaptive_interval = 0.0
+            if shrunk:
+                self._cond.notify_all()
+
+    def record_rate_limit(
+        self,
+        base_url: str,
+        attempt: int,
+        retry_after_s: float | None,
+    ) -> float:
+        effective_rpm, _ = self._effective_limits(base_url)
+        base_interval = (60.0 / effective_rpm) if effective_rpm > 0.0 else 0.0
+        base_delay = retry_after_s if retry_after_s is not None else min(30.0, 2.0 * (2 ** attempt))
+        jitter = random.uniform(0.15, 0.75)
+        delay = max(0.25, base_delay) + jitter
+        cooldown_delay = min(_MAX_COOLDOWN_SECONDS, delay)
+        now = time.monotonic()
+        with self._lock:
+            self._consecutive_ok = 0
+            target = now + cooldown_delay
+            self._cooldown_until = max(self._cooldown_until, target)
+            # Debounce adaptive slowdown so simultaneous 429s from parallel workers only tighten once per cooldown.
+            if now >= self._last_tighten_until:
+                self._last_tighten_until = target
+                if self._adaptive_interval <= 0.0:
+                    self._adaptive_interval = max(1.35, base_interval * 1.25)
+                else:
+                    self._adaptive_interval = min(6.0, self._adaptive_interval * 1.35)
+        return delay
 
 
 def _normalize_model(item: dict[str, Any], model_id: str) -> dict[str, Any]:
@@ -207,9 +511,19 @@ class OpenAICompatibleClient:
         default_reasoning_effort: str = "",
         reasoning_format: str = "auto",
         timeout: float = 60.0,
+        max_rpm: float | None = None,
+        max_tpm: int | None = None,
+        max_retries_429: int = 6,
+        max_retries_transient: int = 3,
     ) -> None:
         self._lock = threading.Lock()
         self._api_key = ""
+        self._explicit_max_rpm = max_rpm
+        self._explicit_max_tpm = max_tpm
+        self._config_generation = 0
+        self._limiter = _RateLimiter(max_rpm=max_rpm, max_tpm=max_tpm)
+        self.max_retries_429 = max(0, int(max_retries_429))
+        self.max_retries_transient = max(0, int(max_retries_transient))
         self.configure(base_url=base_url, api_key=api_key, reasoning_format=reasoning_format,
                        default_model=default_model, default_reasoning_effort=default_reasoning_effort)
         self.timeout = float(timeout)
@@ -221,12 +535,22 @@ class OpenAICompatibleClient:
             reasoning_format = validate_format(reasoning_format)
         if api_key and (not api_key.isascii() or any(not c.isprintable() for c in api_key)):
             raise ValueError("Invalid API key")
+        retired_limiter: _RateLimiter | None = None
         with self._lock:
+            url_changed = False
+            auth_changed = False
             if base_url is not None:
-                self.base_url = validate_base_url(base_url)
+                validated = validate_base_url(base_url)
+                if getattr(self, "base_url", None) is not None and self.base_url != validated:
+                    url_changed = True
+                self.base_url = validated
             if clear_api_key:
+                if self._api_key != "":
+                    auth_changed = True
                 self._api_key = ""
             elif api_key:
+                if self._api_key != api_key:
+                    auth_changed = True
                 self._api_key = api_key
             if default_model is not None:
                 self.default_model = default_model.strip()
@@ -234,6 +558,12 @@ class OpenAICompatibleClient:
                 self.reasoning_format = reasoning_format
             if default_reasoning_effort is not None:
                 self.default_reasoning_effort = default_reasoning_effort.strip().lower()
+            if url_changed or auth_changed:
+                self._config_generation += 1
+                retired_limiter = self._limiter
+                self._limiter = _RateLimiter(max_rpm=self._explicit_max_rpm, max_tpm=self._explicit_max_tpm)
+        if retired_limiter is not None:
+            retired_limiter.wake_waiters()
 
     def private_config(self) -> dict[str, str]:
         """Coherent settings for provider requests and the private config file."""
@@ -261,8 +591,17 @@ class OpenAICompatibleClient:
         return {**config, "provider": "openai_compatible", "apiKeyPreview": preview, "hasApiKey": bool(key),
                 "configured": bool(config["defaultModel"] and (parsed.hostname != "api.openai.com" or key))}
 
-    def _build_request(self, request: LLMRequest, *, stream: bool) -> Request:
-        config = self.private_config()
+    def _snapshot_request(self, request: LLMRequest, *, stream: bool) -> tuple[Request, _RateLimiter, int]:
+        with self._lock:
+            config = {
+                "baseUrl": self.base_url,
+                "apiKey": self._api_key,
+                "defaultModel": self.default_model,
+                "defaultReasoningEffort": self.default_reasoning_effort,
+                **({"reasoningFormat": self.reasoning_format} if self.reasoning_format != "auto" else {}),
+            }
+            limiter = self._limiter
+            generation = self._config_generation
         model = (request.model or config["defaultModel"]).strip()
         if not model:
             raise ValueError("LLM model must be specified")
@@ -287,17 +626,83 @@ class OpenAICompatibleClient:
         req = Request(_provider_endpoint(config["baseUrl"], "/chat/completions"), data=data, headers=headers, method="POST")
         if config["apiKey"]:
             req.add_unredirected_header("Authorization", f"Bearer {config['apiKey']}")
+        return req, limiter, generation
+
+    def _build_request(self, request: LLMRequest, *, stream: bool) -> Request:
+        req, _, _ = self._snapshot_request(request, stream=stream)
         return req
 
+    def _is_generation_stale(self, generation: int) -> bool:
+        with self._lock:
+            return self._config_generation != generation
+
+    def _open_with_retry(self, request: LLMRequest, *, stream: bool) -> tuple[Any, Request, _RateLimiter, int]:
+        http_req, limiter, generation = self._snapshot_request(request, stream=stream)
+        est_tokens = _estimate_request_tokens(request)
+        base_url = http_req.full_url
+        rate_limit_attempts = 0
+        transient_attempts = 0
+
+        def abort_check() -> bool:
+            return self._is_generation_stale(generation)
+
+        while True:
+            res_id = limiter.acquire(base_url, est_tokens, request.cancel_check, abort_check=abort_check)
+            try:
+                resp = urlopen(http_req, timeout=self.timeout)
+                return resp, http_req, limiter, res_id
+            except HTTPError as exc:
+                if exc.code == 429:
+                    retry_after = _parse_retry_after(exc.headers)
+                    limiter.release(res_id)
+                    delay = limiter.record_rate_limit(base_url, rate_limit_attempts, retry_after)
+                    if (
+                        rate_limit_attempts < self.max_retries_429
+                        and (retry_after is None or retry_after <= _MAX_RETRY_WAIT_SECONDS)
+                        and not abort_check()
+                    ):
+                        exc.close()
+                        rate_limit_attempts += 1
+                        _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
+                        continue
+                    raise _provider_error(exc, http_req) from None
+                if exc.code in _RETRYABLE_STATUSES and transient_attempts < self.max_retries_transient:
+                    retry_after = _parse_retry_after(exc.headers)
+                    limiter.release(res_id)
+                    if (retry_after is None or retry_after <= _MAX_RETRY_WAIT_SECONDS) and not abort_check():
+                        exc.close()
+                        delay = (
+                            retry_after
+                            if retry_after is not None
+                            else min(15.0, (1.0 * (2 ** transient_attempts)) + random.uniform(0.1, 0.5))
+                        )
+                        transient_attempts += 1
+                        _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
+                        continue
+                    raise _provider_error(exc, http_req) from None
+                limiter.release(res_id)
+                raise _provider_error(exc, http_req) from None
+            except (URLError, TimeoutError, HTTPException, ConnectionError) as exc:
+                limiter.release(res_id)
+                if transient_attempts < self.max_retries_transient and not abort_check():
+                    delay = min(10.0, (1.0 * (2 ** transient_attempts)) + random.uniform(0.1, 0.5))
+                    transient_attempts += 1
+                    _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
+                    continue
+                reason = exc.reason if isinstance(exc, URLError) else str(exc)
+                raise RuntimeError(f"LLM connection failed: {reason}") from None
+
     def complete(self, request: LLMRequest) -> LLMResponse:
-        http_req = self._build_request(request, stream=False)
+        resp, http_req, limiter, res_id = self._open_with_retry(request, stream=False)
         try:
-            with urlopen(http_req, timeout=self.timeout) as resp:
+            with resp:
                 raw = json.loads(resp.read().decode("utf-8"))
-        except HTTPError as exc:
-            raise _provider_error(exc, http_req) from None
-        except URLError as exc:
-            raise RuntimeError(f"LLM connection failed: {exc.reason}") from None
+        except (OSError, HTTPException, ValueError) as exc:
+            # Keep the window entry because the upstream provider already accepted the request.
+            raise RuntimeError(f"LLM response error: {exc}") from None
+        usage = dict(raw.get("usage") or {})
+        total_tokens = usage.get("total_tokens")
+        limiter.record_success(res_id, int(total_tokens) if isinstance(total_tokens, int) else None)
         choices = raw.get("choices") or []
         if not choices:
             raise RuntimeError("LLM response contained no choices")
@@ -306,33 +711,40 @@ class OpenAICompatibleClient:
         return LLMResponse(
             content=content,
             model=str(raw.get("model") or json.loads(http_req.data)["model"]),
-            usage=dict(raw.get("usage") or {}),
+            usage=usage,
         )
 
     def stream(self, request: LLMRequest) -> Iterator[str]:
-        http_req = self._build_request(request, stream=True)
+        resp, _http_req, limiter, res_id = self._open_with_retry(request, stream=True)
+        prompt_est = _estimate_prompt_tokens(request)
+        streamed_chars = 0
+        reported_tokens: int | None = None
         try:
-            resp = urlopen(http_req, timeout=self.timeout)
-        except HTTPError as exc:
-            raise _provider_error(exc, http_req) from None
-        except URLError as exc:
-            raise RuntimeError(f"LLM connection failed: {exc.reason}") from None
-        with resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                payload_str = line[5:].strip()
-                if payload_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(payload_str)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                text = delta.get("content")
-                if isinstance(text, str) and text:
-                    yield text
+            with resp:
+                for raw_line in resp:
+                    if request.cancel_check is not None and request.cancel_check():
+                        raise LLMCancelledError("LLM request cancelled")
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload_str = line[5:].strip()
+                    if payload_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(payload_str)
+                    except json.JSONDecodeError:
+                        continue
+                    usage = chunk.get("usage")
+                    if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+                        reported_tokens = int(usage["total_tokens"])
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    text = delta.get("content")
+                    if isinstance(text, str) and text:
+                        streamed_chars += len(text)
+                        yield text
+        finally:
+            settled = reported_tokens if reported_tokens is not None else max(64, prompt_est + max(1, int(streamed_chars / 2.0)))
+            limiter.record_success(res_id, settled)

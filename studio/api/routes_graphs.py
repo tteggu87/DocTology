@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from itertools import chain
 import re
+import select
+import socket
 import threading
 from typing import TYPE_CHECKING, Any, Iterable
 from urllib.parse import parse_qs, unquote
@@ -192,6 +194,36 @@ def handle_conversation_promote(handler: Any, app: "StudioServerApp", conv_id: s
     handler._send_json(_refresh_after_intake(app.workspace_root, saved), code=201)
 
 
+class _DisconnectCancelEvent(threading.Event):
+    """Cancel event that also detects browser socket disconnect during silent waits (e.g. 429 backoff)."""
+
+    def __init__(self, handler: Any) -> None:
+        super().__init__()
+        self._sock = getattr(handler, "connection", None)
+
+    def is_set(self) -> bool:
+        if super().is_set():
+            return True
+        sock = self._sock
+        if sock is None or not hasattr(sock, "fileno"):
+            return False
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                self.set()
+                return True
+            readable, _, _ = select.select([sock], [], [], 0.0)
+            if readable:
+                peek = sock.recv(1, socket.MSG_PEEK)
+                if peek == b"":
+                    self.set()
+                    return True
+        except (OSError, ValueError):
+            self.set()
+            return True
+        return False
+
+
 def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
     body = handler._read_json_body()
     if body is None:
@@ -209,7 +241,7 @@ def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
         handler._send_json({"error": "Conversation already has an active run"}, code=409)
         return
 
-    cancel_event = threading.Event()
+    cancel_event = _DisconnectCancelEvent(handler)
     try:
         try:
             history = app.store.chat_context(conversation_id, str(app.workspace_root))

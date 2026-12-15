@@ -311,7 +311,7 @@ function boardOptions(sourcePaths = [...state.selectedRaw]) {
   const requireReview = $("require-review-checkbox").checked;
   return {
     sourcePaths,
-    parallelism: Number($("ingest-parallelism-select")?.value || 6),
+    parallelism: Number($("ingest-parallelism-select")?.value || 3),
     autonomous: !requireReview && $("autonomous-ingest-checkbox").checked,
     incremental: $("incremental-ingest-checkbox").checked,
     requireReview,

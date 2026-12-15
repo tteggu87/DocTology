@@ -494,7 +494,7 @@ export function createIngestController({
           if (mapping.targetPath) updateIngestGraph("unit_drafted", mapping);
         }
       } else {
-        options = { ...options, parallelism: options.parallelism || Number($("ingest-parallelism-select")?.value || 6) };
+        options = { ...options, parallelism: options.parallelism || Number($("ingest-parallelism-select")?.value || 3) };
         ingestLoom.reset(options);
         pipelineDeck.beginRun(options);
         card?.loom?.reset(options);
