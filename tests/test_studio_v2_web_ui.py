@@ -168,6 +168,12 @@ assert.equal(get("file-pager").hidden, true);
                     ("/", "text/html"),
                     ("/styles.css", "text/css"),
                     ("/app.js", "application/javascript"),
+                    ("/chat.js", "application/javascript"),
+                    ("/ingest.js", "application/javascript"),
+                    ("/intake.js", "application/javascript"),
+                    ("/outlook.js", "application/javascript"),
+                    ("/reader.js", "application/javascript"),
+                    ("/layout_resize.js", "application/javascript"),
                     ("/lint_actions.js", "application/javascript"),
                 ):
                     with urlopen(f"{base}{path}") as resp:
@@ -186,15 +192,20 @@ assert.equal(get("file-pager").hidden, true);
                             for control in ("stop-ingest-btn", "continue-ingest-btn", "lint-select-btn",
                                             "resize-left-handle", "resize-right-handle"):
                                 self.assertEqual(body.count(f'id="{control}"'), 1)
-                        elif path == "/app.js":
+                        elif path.endswith(".js"):
                             self.assertNotIn("innerHTML", body)
                             self.assertNotIn("outerHTML", body)
-                            self.assertIn("/api/v2/chat/stream", body)
-                            self.assertIn("/api/v2/ingest/start", body)
-                            self.assertIn("/api/v2/ingest/resume", body)
-                            self.assertIn("/api/v2/ingest/cancel", body)
-                            self.assertNotIn('from "/lint_actions.js"', body)
-                            self.assertIn('import("/lint_actions.js")', body)
+                            if path == "/app.js":
+                                for mod in ("/chat.js", "/ingest.js", "/intake.js", "/outlook.js", "/reader.js", "/layout_resize.js"):
+                                    self.assertIn(f'from "{mod}"', body)
+                                self.assertNotIn('from "/lint_actions.js"', body)
+                                self.assertIn('import("/lint_actions.js")', body)
+                            elif path == "/chat.js":
+                                self.assertIn("/api/v2/chat/stream", body)
+                            elif path == "/ingest.js":
+                                self.assertIn("/api/v2/ingest/start", body)
+                                self.assertIn("/api/v2/ingest/resume", body)
+                                self.assertIn("/api/v2/ingest/cancel", body)
             finally:
                 server.shutdown()
                 server.server_close()

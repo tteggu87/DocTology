@@ -25,8 +25,9 @@ SKILLS = {
                            "vault_config_lock", "wiki_retrieval"),
     "llm-wiki-loop": ("pipeline_check", "wiki_batch", "wiki_loop", "wiki_workflow"),
 }
-WEB = ("app.js", "graph.js", "index.html", "intro.css", "intro.js", "loom.js",
-       "lint_actions.js", "markdown.js", "pipeline_deck.js", "styles.css")
+WEB = ("app.js", "chat.js", "graph.js", "index.html", "ingest.js", "intake.js",
+       "intro.css", "intro.js", "layout_resize.js", "lint_actions.js", "loom.js",
+       "markdown.js", "outlook.js", "pipeline_deck.js", "reader.js", "styles.css")
 EXCLUDED = {".onnx", ".ort", ".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".onnx_data",
             ".sqlite", ".sqlite3", ".db", ".env", ".pem", ".key"}
 PRIVATE_NAMES = {"tokenizer.json", "tokenizer_config.json", "pytorch_model.bin", "model.bin",

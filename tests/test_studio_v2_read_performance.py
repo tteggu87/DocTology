@@ -374,9 +374,23 @@ class StudioReadPerformanceTests(unittest.TestCase):
             self.assertEqual(current_spy.call_count, 1)
 
     def test_app_js_opens_documents_with_deferred_relations(self):
-        app_js = (Path(__file__).resolve().parent.parent / "studio/web/app.js").read_text(encoding="utf-8")
-        self.assertIn("&relations=0", app_js)
-        self.assertIn("/api/v2/files/relations?path=", app_js)
+        web = Path(__file__).resolve().parent.parent / "studio/web"
+        app_js = (web / "app.js").read_text(encoding="utf-8")
+        reader_js = (web / "reader.js").read_text(encoding="utf-8")
+        self.assertIn('from "/reader.js"', app_js)
+        self.assertIn("&relations=0", reader_js)
+        self.assertIn("/api/v2/files/relations?path=", reader_js)
+        port = self.serve()
+        for module_name in ("chat.js", "ingest.js", "outlook.js", "intake.js", "reader.js", "layout_resize.js"):
+            with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+                conn.request("GET", f"/{module_name}")
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200, module_name)
+                self.assertIn("javascript", resp.getheader("Content-Type", ""))
+                self.assertNotRegex(
+                    body, r"(?:inner|outer)HTML|\.style\s*[.\[]|setAttribute\(\s*[\"']style[\"']"
+                )
 
 
 if __name__ == "__main__":

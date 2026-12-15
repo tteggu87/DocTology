@@ -6,8 +6,20 @@
 import { renderKnowledgeGraph } from "/graph.js";
 import { createKnowledgeLoom } from "/loom.js";
 import { createPipelineDeck } from "/pipeline_deck.js";
+import { createOutlookController } from "/outlook.js";
+import { createIntakeController } from "/intake.js";
+import { createReaderController } from "/reader.js";
+import { createChatController } from "/chat.js";
+import { createIngestController } from "/ingest.js";
+import { setupPanelResizers } from "/layout_resize.js";
 import * as markdown from "/markdown.js";
 const { renderMarkdownDom } = markdown;
+
+let readerController = null;
+let outlookController = null;
+let intakeController = null;
+let chatController = null;
+let ingestController = null;
 
 const state = {
   token: "",
@@ -906,263 +918,27 @@ function appendUsageBar(container, usage) {
 }
 
 function citationRow(receipts) {
-  const row = document.createElement("div");
-  row.className = "citation-row";
-  const label = document.createElement("span");
-  label.className = "citation-label";
-  label.textContent = "검증된 인용";
-  row.append(label, ...receipts.map(buildCitationChip));
-  return row;
+  return readerController?.citationRow(receipts);
 }
 
 function openCitation(receipt) {
   return openDocument(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt, false, receipt);
 }
 
-function citationLabel(receipt) {
-  const page = receipt.pageNumber && receipt.heading !== "Page " + receipt.pageNumber ? `${receipt.pageNumber}쪽` : "";
-  return [receipt.path, page, receipt.heading, receipt.line && `${receipt.line}행`].filter(Boolean).join(" · ");
-}
-
-function buildCitationChip(receipt) {
-  const chip = document.createElement("button");
-  chip.type = "button";
-  chip.className = receipt.origin === "graph_bridge" ? "citation-chip citation-chip-bridge" : "citation-chip";
-  const pathText = document.createElement("span");
-  pathText.textContent = citationLabel(receipt);
-  chip.appendChild(pathText);
-  if (receipt.origin === "graph_bridge") {
-    const tag = document.createElement("span");
-    tag.className = "bridge-tag";
-    tag.textContent = "Graph 브릿지";
-    chip.appendChild(tag);
-  }
-  chip.title = ["발췌 위치 확인", citationLabel(receipt), receipt.claim, receipt.excerpt].filter(Boolean).join("\n");
-  chip.addEventListener("click", () => openCitation(receipt));
-  return chip;
-}
-
-let originalFile = null;
-let pdfLocation = "";
-let citationTarget = null;
-
-function rawFileUrl(value, path) {
-  if (!value || !path) return "";
-  try {
-    const url = new URL(value, location.origin);
-    if (url.origin === location.origin && url.pathname === "/api/v2/files/raw" &&
-        url.searchParams.get("path") === path) return url.pathname + url.search;
-  } catch { /* Incomplete metadata leaves the action unavailable. */ }
-  return "";
-}
-
 async function openNative(path) {
-  const res = await apiPost("/api/v2/files/open-native", { path });
-  if (!res.ok || !res.body.opened) throw new Error(res.body.error || "기본 앱을 열 수 없습니다.");
-  showToast("기본 앱에서 열었습니다.");
-}
-
-function configureOriginal(file, page) {
-  originalFile = file;
-  const view = file?.inlinePreview === true && rawFileUrl(file.viewUrl, file.path);
-  pdfLocation = view ? view + (page ? "#page=" + page : "") : "";
-  $("doc-original-actions").hidden = !file?.path;
-  $("doc-original-btn").hidden = $("doc-excerpt-pdf").hidden = !pdfLocation;
-  const download = $("doc-download-link");
-  const url = rawFileUrl(file?.downloadUrl, file?.path);
-  download.hidden = !url;
-  if (url) download.href = url;
-  else download.removeAttribute("href");
+  return readerController?.openNative(path);
 }
 
 function setReaderMode(mode) {
-  const pdf = mode === "original" && Boolean(pdfLocation);
-  const raw = mode === "raw";
-  const reading = !pdf && !raw;
-  $("doc-viewer").hidden = !raw;
-  $("doc-rendered").hidden = !reading;
-  $("doc-rendered").parentElement.hidden = pdf;
-  $("doc-original-view").classList.toggle("hidden", !pdf);
-  $("doc-raw-btn").setAttribute("aria-pressed", String(raw));
-  $("doc-read-btn").setAttribute("aria-pressed", String(reading));
-  $("doc-original-btn").setAttribute("aria-pressed", String(pdf));
-  $("doc-excerpt-banner").hidden = !reading || !citationTarget?.classList.contains("md-quote-highlight");
-  if (pdf && $("doc-pdf-frame").getAttribute("src") !== pdfLocation) $("doc-pdf-frame").src = pdfLocation;
-  if (reading && citationTarget && $("document-dialog").open) {
-    citationTarget.scrollIntoView({ block: "center", behavior: reducedMotion.matches ? "instant" : "smooth" });
-  }
-}
-
-function locateCitation(heading, excerpt, path, sourceLine) {
-  const reader = $("doc-rendered");
-  const slug = markdown.headingSlug(heading || "");
-  const anchor = slug ? [...reader.querySelectorAll("[data-heading-slug]")].find(el => el.dataset.headingSlug === slug) : null;
-  if (anchor) {
-    anchor.classList.add("md-heading-target");
-    setTimeout(() => anchor.classList.remove("md-heading-target"), 1600);
-  }
-  if (!excerpt) return anchor;
-  if (Number.isInteger(sourceLine)) {
-    const exact = [...reader.querySelectorAll("[data-source-line]")].find(block =>
-      Number(block.dataset.sourceLine) <= sourceLine &&
-      sourceLine <= Number(block.dataset.endLine || block.dataset.sourceLine));
-    if (exact) exact.classList.add("md-quote-highlight");
-    return exact || anchor;
-  }
-  const normalize = text => text.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
-  const content = excerpt.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
-  const line = content.split(/\r?\n/).map(s => s.trim()).find(s =>
-    s && !/^(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-_*]{3,}$)/.test(s));
-  if (!line) return anchor;
-  const phrase = normalize(renderMarkdownDom(line, { sourcePath: path }).textContent).slice(0, 80).trim();
-  if (!phrase) return anchor;
-  const blocks = [...reader.querySelectorAll("p, li, td, blockquote, pre")];
-  const matches = blocks.filter(el => !el.closest(".md-properties") &&
-    normalize(el.textContent).includes(phrase));
-  const match = (anchor && matches.find(el => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) || matches[0];
-  if (match) match.classList.add("md-quote-highlight");
-  return match || anchor;
-}
-
-let documentRequest = 0;
-function renderRelations(relations) {
-  const container = $("doc-relations");
-  container.replaceChildren();
-  for (const [key, label] of [["rawSources", "원문"], ["outgoing", "이 문서가 참조"], ["incoming", "이 문서를 참조"]]) {
-    const items = relations?.[key];
-    if (!items?.length) continue;
-    const row = element("div", null, "relation-row");
-    row.append(element("strong", label));
-    for (const item of items) {
-      const button = actionButton(item.title || item.path, () => openDocument(item.path), "relation-chip");
-      button.title = item.path;
-      row.append(button);
-    }
-    container.append(row);
-  }
-}
-
-async function loadDocumentRelations(relPath, request) {
-  try {
-    const data = await apiGet(`/api/v2/files/relations?path=${encodeURIComponent(relPath)}`);
-    if (request !== documentRequest) return;
-    renderRelations(data?.relations);
-  } catch {
-    // Keep the already-rendered document intact if relation lookup fails.
-  }
+  return readerController?.setReaderMode(mode);
 }
 
 async function openDocument(relPath, heading = "", expectedHash = "", highlightExcerpt = "", preferOriginal = false, receipt = null) {
-  const request = ++documentRequest;
-  state.activeDocPath = relPath;
-  const dialog = $("document-dialog");
-  if (!dialog.open) dialog.showModal();
-  $("inspector-tab-doc").disabled = false;
-  $("doc-title").textContent = relPath.split("/").pop();
-  $("doc-placeholder").hidden = false;
-  for (const file of $("file-list").querySelectorAll(".item-btn")) {
-    file.classList.toggle("active", file.title === relPath);
-  }
-  for (const node of $("graph-canvas").querySelectorAll("[data-node-id]")) {
-    node.classList.toggle("selected", node.dataset.nodeId === relPath);
-  }
-  citationTarget = null;
-  configureOriginal(null);
-  setReaderMode("read");
-  $("doc-pdf-frame").removeAttribute("src");
-  $("doc-meta").classList.remove("warning-chip");
-  $("doc-meta").textContent = relPath + " 불러오는 중…";
-  $("doc-viewer").textContent = "";
-  $("doc-rendered").replaceChildren();
-  renderRelations(null);
-  $("doc-sha").classList.add("hidden");
-  const scroller = $("doc-rendered").parentElement;
-  scroller.scrollTop = 0;
-
-  try {
-    const focus = Number.isSafeInteger(receipt?.offset) && receipt.offset >= 0 ? "&focusOffset=" + receipt.offset : "";
-    const doc = await apiGet(`/api/v2/files/read?path=${encodeURIComponent(relPath)}${focus}&relations=0`);
-    if (request !== documentRequest) return;
-    $("doc-placeholder").hidden = true;
-    $("doc-title").textContent = doc.title || relPath.split("/").pop();
-    const changed = expectedHash && expectedHash !== doc.sha256;
-    const issues = doc.extractionIssues || [];
-    $("doc-meta").classList.toggle("warning-chip", Boolean(changed || issues.length));
-    $("doc-meta").textContent = [doc.path, doc.totalChars + "자", doc.truncated && "일부 표시",
-      changed && "인용 당시와 현재 문서의 SHA-256이 다릅니다.",
-      issues.length && "원본 확인 필요 · " + issues.join(", ")].filter(Boolean).join(" · ");
-    $("doc-sha").textContent = "SHA-256 " + (doc.sha256 || "").slice(0, 12);
-    $("doc-sha").title = "SHA-256 " + (doc.sha256 || "");
-    $("doc-sha").classList.toggle("hidden", !doc.sha256);
-    $("doc-viewer").textContent = doc.content ?? "";
-    if (doc.relations) {
-      renderRelations(doc.relations);
-    } else {
-      loadDocumentRelations(doc.path || relPath, request);
-    }
-    $("doc-rendered").replaceChildren(renderMarkdownDom(doc.content, {
-      knownPaths: knownPathSet(), sourcePath: doc.path, onOpenPath: openDocument
-    }));
-    enhanceCodeBlocks($("doc-rendered"), doc.content, true);
-    const page = receipt?.pageNumber;
-    const pageNumber = !changed && !issues.length && receipt?.pageMode === "layout" &&
-      receipt.originalVerified && doc.originalFile?.pageMode === "layout" &&
-      Number.isSafeInteger(page) && page > 0 ? page : null;
-    configureOriginal(doc.originalFile, pageNumber);
-    const sourceLine = receipt?.line - (doc.firstLine || 1) + 1;
-    citationTarget = changed ? null : locateCitation(heading, highlightExcerpt, doc.path, sourceLine);
-    setReaderMode(dialog.open && (preferOriginal || pageNumber) ? "original" : "read");
-  } catch (err) {
-    if (request === documentRequest) {
-      $("doc-placeholder").hidden = true;
-      $("doc-meta").textContent = "문서를 열 수 없습니다 · " + err.message;
-    }
-  }
+  return readerController?.openDocument(relPath, heading, expectedHash, highlightExcerpt, preferOriginal, receipt);
 }
 
 function renderReceiptsInspector(receipts = [], paths = [], hasAnswer = false) {
-  const list = $("receipt-list");
-  list.replaceChildren();
-  state.citedPaths = [...new Set(receipts.map(r => r.path).filter(Boolean))];
-  state.readPaths = [...new Set([...paths, ...state.citedPaths])];
-  renderGraphPanel();
-  $("reference-count").textContent = String(receipts.length);
-  $("reference-reads").textContent = paths.length ? ` · 읽은 문서 ${state.readPaths.length}개` : "";
-  $("receipts-panel").hidden = !receipts.length;
-  $("reference-prompt").hidden = Boolean(receipts.length);
-  $("reference-prompt").textContent = hasAnswer
-    ? (state.isStreaming ? "답변의 인용을 확인하고 있습니다." : "이 답변에는 검증된 인용이 없습니다.")
-    : "질문을 보내거나 답변을 선택하면 검증된 인용이 여기에 표시됩니다.";
-  receipts.forEach((receipt, index) => {
-    const row = element("li");
-    const button = actionButton("", () => openCitation(receipt), "reference-card");
-    const title = element("strong", receipt.title || receipt.path.split("/").pop(), "reference-title");
-    const format = /\.(pdf|pptx|docx|doc|rtf|csv|html?|hwpx?|hml|hwpml|xlsx?|png|jpe?g|webp)\.extracted\.md$/i.exec(receipt.path)?.[1];
-    if (format) title.append(element("span", format.toUpperCase(), "source-format-tag"));
-    button.append(element("span", `[${index + 1}]`, "reference-number"),
-      title,
-      element("span", citationLabel(receipt), "reference-path"),
-      element("span", [receipt.evidenceId ? "발췌 위치 확인" : "문서 확인", receipt.originalVerified && "원본 대조",
-        receipt.sha256 && "SHA-256 " + receipt.sha256.slice(0, 12)].filter(Boolean).join(" · "), "reference-status"));
-    if (receipt.claim) button.append(element("span", receipt.claim, "reference-path"));
-    for (const cell of receipt.tableCells || []) {
-      button.append(element("span", "추출 표 " + cell.row + "행 " + cell.column + "열 · " +
-        cell.header + " " + cell.value, "reference-path"));
-    }
-    if (receipt.excerpt) button.append(element("span", receipt.excerpt, "reference-path"));
-    row.append(button);
-    list.append(row);
-  });
-  const other = state.readPaths.filter(path => !state.citedPaths.includes(path));
-  const disclosure = $("uncited-disclosure");
-  disclosure.hidden = !other.length;
-  disclosure.open = !receipts.length && other.length > 0 && !state.isStreaming;
-  disclosure.querySelector("summary").textContent = `읽은 문서 ${other.length}개 · 인용 미확인`;
-  disclosure.querySelector("ul").replaceChildren(...other.map(path => {
-    const row = element("li");
-    row.append(actionButton(path, () => openDocument(path), "read-path"));
-    return row;
-  }));
+  return readerController?.renderReceiptsInspector(receipts, paths, hasAnswer);
 }
 
 /* Open cited Markdown links with the same receipt as the numbered reference card. */
@@ -1175,438 +951,12 @@ function answerMarkdown(content, receipts) {
   return dom;
 }
 
-/* ---------- Conversations & Chat SSE ---------- */
-
-function renderConversationList() {
-  const list = $("conversation-list");
-  clearElement(list);
-  if (!state.conversations.length) {
-    const li = document.createElement("li");
-    li.className = "doc-meta";
-    li.textContent = "저장된 대화가 없습니다.";
-    list.appendChild(li);
-    return;
-  }
-  for (const conv of state.conversations) {
-    const li = document.createElement("li");
-    li.className = "conversation-row";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "item-btn" + (state.activeConversationId === conv.id ? " active" : "");
-    btn.textContent = conv.title || conv.id;
-    btn.addEventListener("click", () => loadConversation(conv.id));
-    const remove = actionButton("×", () => confirmDelete(conv), "conversation-delete");
-    remove.setAttribute("aria-label", (conv.title || conv.id) + " 대화 삭제");
-    li.append(btn, remove);
-    list.appendChild(li);
-  }
-}
-
-let deleteTarget;
-const deleting = new Set();
-function confirmDelete(conv) {
-  if (deleting.has(conv.id)) return;
-  deleteTarget = conv.id;
-  $("delete-description").textContent = "대화 기록을 영구 삭제합니다. " + (conv.title || conv.id);
-  $("delete-dialog").returnValue = "";
-  $("delete-dialog").showModal();
-}
-
-async function deleteConversation(id) {
-  deleting.add(id);
-  try {
-    const res = await apiPost(`/api/v2/conversations/${encodeURIComponent(id)}/delete`, {});
-    if (!res.ok || !res.body.deleted) throw new Error(res.body.error || "대화 삭제 실패");
-    if (id === state.activeConversationId) newConversation();
-    chatLoomCards.delete(id);
-    state.conversations = state.conversations.filter(conv => conv.id !== id);
-    renderConversationList();
-    showToast("대화를 삭제했습니다.");
-  } catch (err) {
-    showToast(err.message, "error");
-  } finally {
-    deleting.delete(id);
-  }
-}
-
-function updateChatJump() {
-  const chat = $("chat-messages");
-  const max = chat.scrollHeight - chat.clientHeight;
-  $("chat-jump-controls").classList.toggle("hidden", !chat.clientHeight || max <= 1);
-  $("chat-jump-top").disabled = chat.scrollTop <= 1;
-  $("chat-jump-bottom").disabled = chat.scrollTop >= max - 1;
-}
-
-function jumpChat(bottom) {
-  const chat = $("chat-messages");
-  chat.scrollTo({ top: bottom ? chat.scrollHeight : 0,
-    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-}
+/* ---------- Conversations & Chat SSE (delegated to /chat.js) ---------- */
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-let disposeTruss;
-
-function syncTruss() {
-  disposeTruss?.();
-  disposeTruss = null;
-  const canvas = $("empty-truss-canvas");
-  if (!canvas || document.hidden || !$("view-chat").classList.contains("active") || !$("studio-intro").hidden) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const listeners = new AbortController();
-  const options = { signal: listeners.signal };
-  const staticFrame = reducedMotion.matches;
-  let seed = 0x446f6354;
-  function random() {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return seed / 4294967296;
-  }
-  const glyphs = ["∑", "λ", "∂", "§", "π", "·", "⌁", "·"];
-  const floor = Array.from({ length: 38 }, (_, i) => ({
-    x: 17 + (i % 19 + random()) * 18, y: 112 + (Math.floor(i / 19) + random()) * 15,
-    glyph: glyphs[i % glyphs.length], reach: 4 + random() ** 3 * 11, dx: 0, dy: 0,
-  }));
-  // Three staggered elliptical rings form the triangulated base and converge at the emblem.
-  const points = [];
-  const edges = [];
-  const count = 8;
-  for (const [ring, [radius, height]] of [[80, 0], [46, 16], [17, 34]].entries()) {
-    for (let i = 0; i < count; i++) {
-      const angle = Math.PI * (2 * i + ring * .5) / count;
-      points.push({ x: Math.cos(angle) * radius, z: Math.sin(angle) * radius * .58, h: height });
-      const index = ring * count + i;
-      const next = ring * count + (i + 1) % count;
-      edges.push([index, next]);
-      if (ring < 2) edges.push([index, index + count], [next, index + count]);
-    }
-  }
-  const pointer = { x: 190, y: 78, active: false };
-  let frame = 0, last = 0, elapsed = 0, yaw = 0, pitch = 0;
-  function line(x, y, endX, endY) {
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(endX, endY);
-    ctx.stroke();
-  }
-  function dot(x, y, radius) {
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  function draw(dt) {
-    elapsed += dt;
-    const growth = staticFrame ? 1 : Math.min(1, .18 + elapsed * .92);
-    const follow = 1 - Math.exp(-8 * dt);
-    yaw += ((pointer.active ? (pointer.x - 190) / 190 : 0) - yaw) * follow;
-    pitch += ((pointer.active ? (pointer.y - 78) / 78 : 0) - pitch) * follow;
-    const angle = .20 + Math.sin(elapsed * .22) * .05 + yaw * .17;
-    const cos = Math.cos(angle), sin = Math.sin(angle);
-    ctx.clearRect(0, 0, 380, 156);
-    ctx.font = "9px ui-monospace, monospace";
-    ctx.fillStyle = "#84909c";
-    for (const mark of floor) {
-      const dx = mark.x - pointer.x, dy = mark.y - pointer.y;
-      const dist = Math.hypot(dx, dy);
-      const exposure = pointer.active ? Math.max(0, 1 - dist / 44) ** 2 : 0;
-      const force = exposure * mark.reach / (dist || 1);
-      const damping = 1 - Math.exp(-dt * (exposure ? 8 : 5));
-      mark.dx += (dx * force - mark.dx) * damping;
-      mark.dy += (dy * force - mark.dy) * damping;
-      if (!exposure && Math.abs(mark.dx) + Math.abs(mark.dy) < .04) mark.dx = mark.dy = 0;
-      ctx.globalAlpha = (mark.y - 78) / 105;
-      ctx.fillText(mark.glyph, mark.x + mark.dx, mark.y + mark.dy);
-    }
-    ctx.globalAlpha = 1;
-    for (const p of points) {
-      p.depth = p.z * cos - p.x * sin;
-      p.px = 190 + p.x * cos + p.z * sin;
-      p.py = 122 - p.h * growth + p.depth * (.19 + pitch * .035);
-    }
-    for (const [a, b] of edges) {
-      const p = points[a], q = points[b];
-      const front = p.depth + q.depth > 0;
-      ctx.strokeStyle = front ? "#53616d" : "#abb6c1";
-      ctx.lineWidth = front ? 1.05 : .7;
-      line(p.px, p.py, q.px, q.py);
-    }
-    ctx.fillStyle = "#39454f";
-    for (const p of points) dot(p.px, p.py, p.depth > 0 ? 1.8 : 1.2);
-
-    // The bowl, mast and radial joints use the studio-mark's proportions.
-    const cx = 190 + yaw * 3, cy = 122 - 59 * growth, radius = 24;
-    ctx.strokeStyle = "#232a31";
-    ctx.lineWidth = 5.5;
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-    ctx.stroke();
-    line(cx + radius, cy + 19, cx + radius, cy - 44);
-    ctx.lineWidth = .95;
-    line(cx, cy, cx + radius, cy - 44);
-    line(cx - radius, cy, cx + radius, cy);
-    line(cx, cy - radius, cx, cy + radius);
-    dot(cx, cy, 3.4);
-    if (!staticFrame && elapsed > 1.1) {
-      const phase = (elapsed - 1.1) % 4.8;
-      if (phase < 1.5) {
-        const route = [points[4], points[12], points[20], { px: cx, py: cy }];
-        const leg = phase * 2, a = route[Math.floor(leg)], b = route[Math.floor(leg) + 1];
-        ctx.fillStyle = "#2b54c4";
-        dot(a.px + (b.px - a.px) * (leg % 1), a.py + (b.py - a.py) * (leg % 1), 2.2);
-      }
-    }
-  }
-  function resize() {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = Math.min(devicePixelRatio || 1, 2);
-    canvas.width = Math.max(1, Math.round(rect.width * dpr));
-    canvas.height = Math.max(1, Math.round(rect.height * dpr));
-    ctx.setTransform(canvas.width / 380, 0, 0, canvas.height / 156, 0, 0);
-    draw(0);
-  }
-  function settled() {
-    return elapsed >= 1.35 && !pointer.active && Math.abs(yaw) < 0.002 && Math.abs(pitch) < 0.002
-      && floor.every(mark => !mark.dx && !mark.dy);
-  }
-  function animate(now) {
-    if (!last || now - last >= 1000 / 60 - .5) {
-      draw(last ? Math.min((now - last) / 1000, .05) : 0);
-      last = now;
-    }
-    if (settled()) {
-      frame = 0;
-      last = 0;
-      return;
-    }
-    frame = requestAnimationFrame(animate);
-  }
-  function wake() {
-    if (!frame && !staticFrame) {
-      last = 0;
-      frame = requestAnimationFrame(animate);
-    }
-  }
-  resize();
-  const observer = new ResizeObserver(entries => {
-    const rect = entries[0].contentRect;
-    const dpr = Math.min(devicePixelRatio || 1, 2);
-    if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) resize();
-  });
-  observer.observe(canvas);
-  if (!staticFrame) {
-    canvas.addEventListener("pointermove", e => {
-      const rect = canvas.getBoundingClientRect();
-      pointer.x = (e.clientX - rect.left) * 380 / rect.width;
-      pointer.y = (e.clientY - rect.top) * 156 / rect.height;
-      pointer.active = true;
-      wake();
-    }, options);
-    const leave = () => { pointer.active = false; wake(); };
-    canvas.addEventListener("pointerleave", leave, options);
-    canvas.addEventListener("pointercancel", leave, options);
-    window.addEventListener("blur", leave, options);
-    frame = requestAnimationFrame(animate);
-  }
-  disposeTruss = () => {
-    cancelAnimationFrame(frame);
-    listeners.abort();
-    observer.disconnect();
-  };
-}
-
-function renderChatOpening() {
-  const opening = $("chat-opening").content.cloneNode(true);
-  opening.querySelector(".workspace-summary").textContent = state.filesLoaded
-    ? (state.filePage.total ? `작업 공간에 문서 ${state.filePage.total}개가 있습니다. 질문과 관련된 근거를 찾아 답합니다.` : "현재 작업 공간에 읽을 문서가 없습니다.")
-    : "작업 공간의 문서를 불러오는 중입니다.";
-  const prompts = opening.querySelector(".suggestions");
-  const wiki = state.files.filter(f => f.group === "wiki" && !f.path.includes("/_meta/"));
-  const raw = state.files.filter(f => f.group === "raw");
-  const articles = wiki.filter(f => !/\/(index|readme)\.md$/i.test(f.path));
-  const ordered = [...new Set([...articles, ...wiki, ...raw, ...state.files])];
-  const first = ordered[0];
-  const second = raw.find(f => f !== first) || ordered[1];
-  for (const [file, suffix] of [[first, "의 핵심을 요약해 줘"], [second, "에서 중요한 근거를 찾아 줘"]]) {
-    if (!file) continue;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "suggestion";
-    const name = file.path.split("/").pop().replace(/\.md$/i, "");
-    btn.textContent = "「" + name + "」" + suffix;
-    btn.title = file.path;
-    btn.addEventListener("click", () => {
-      $("chat-input").value = file.path + suffix;
-      $("chat-form").requestSubmit();
-    });
-    prompts.append(btn);
-  }
-  $("chat-messages").replaceChildren(opening);
-  syncTruss();
-}
-
-function traceSummary(readPaths, receipts) {
-  const details = element("details", null, "chat-trace-summary");
-  const paths = [...new Set(readPaths)];
-  details.append(element("summary", `검색 완료 · 문서 ${paths.length}개 읽음 · 검증 인용 ${receipts.length}개`));
-  const list = element("ul");
-  for (const path of paths) {
-    const row = element("li");
-    row.append(actionButton(path, () => openDocument(path), "read-path"));
-    list.append(row);
-  }
-  if (paths.length) details.append(list);
-  else details.append(element("p", "읽은 문서가 없습니다."));
-  return details;
-}
-
-function liveChatTrace(host) {
-  const steps = ["질의 분석 · 하이브리드 검색", "문서 읽는 중", "답변 생성 중"].map(label => {
-    const step = element("div", null, "trace-step");
-    step.append(element("span", label), element("small"));
-    return step;
-  });
-  host.replaceChildren(...steps);
-  let candidates;
-  function phase(index) {
-    steps.forEach((step, i) => { step.dataset.status = i === index ? "running" : i < index ? "done" : "pending"; });
-  }
-  phase(0);
-  return {
-    retrieved(count) {
-      candidates = count;
-      steps[0].lastChild.textContent = `${count}건 탐색`;
-    },
-    read(path, count) {
-      phase(1);
-      const counter = candidates >= count ? `${count}/${candidates}` : count;
-      steps[1].lastChild.textContent = `읽음 ${counter} · ${path.split("/").pop()}`;
-      steps[1].lastChild.title = path;
-    },
-    writing() { phase(2); },
-  };
-}
 
 function nearChatBottom(chat) {
   return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 90;
-}
-
-function appendMessageElement(role, content, receipts = [], warnings = [], readPaths, usage) {
-  const container = $("chat-messages");
-  const follow = nearChatBottom(container);
-  const empty = container.querySelector(".empty-state");
-  if (empty) {
-    empty.remove();
-    syncTruss();
-  }
-
-  const box = document.createElement("div");
-  box.className = `msg msg-${role}`;
-
-  const roleEl = document.createElement("div");
-  roleEl.className = "msg-role";
-  roleEl.textContent = role === "user" ? "나" : "DocTology Studio";
-  box.appendChild(roleEl);
-
-  const bodyEl = document.createElement("div");
-  bodyEl.className = "msg-body";
-  const evidence = { content, receipts, readPaths: readPaths || [] };
-  let trace, actions;
-  function selectAnswer() {
-    const previous = container.querySelector(".msg-focused");
-    previous?.classList.remove("msg-focused");
-    previous?.removeAttribute("aria-current");
-    box.classList.add("msg-focused");
-    box.setAttribute("aria-current", "true");
-    renderReceiptsInspector(evidence.receipts, evidence.readPaths, true);
-  }
-  if (role === "assistant") {
-    box.tabIndex = 0;
-    box.setAttribute("role", "group");
-    box.setAttribute("aria-label", "답변 근거 선택");
-    box.addEventListener("click", () => {
-      if (!box.classList.contains("msg-focused")) selectAnswer();
-    });
-    box.addEventListener("keydown", event => {
-      if (event.target === box && event.key === "Enter") {
-        event.preventDefault();
-        selectAnswer();
-      }
-    });
-    trace = element("div", null, "chat-run-trace");
-    if (content && readPaths) trace.append(traceSummary(readPaths, receipts));
-    box.append(trace);
-    actions = element("div", null, "msg-actions");
-    actions.hidden = !content;
-    const copy = copyButton("답변 복사", () => formatAnswerForCopy(evidence.content, evidence.receipts), "btn-sm answer-copy answer-copy-btn");
-    copy.title = "원문 마크다운과 검증된 출처 복사";
-    actions.append(copy);
-    bodyEl.appendChild(answerMarkdown(content, receipts));
-  } else {
-    bodyEl.textContent = content;
-  }
-  box.appendChild(bodyEl);
-
-  if (receipts && receipts.length) {
-    box.append(citationRow(receipts));
-  }
-
-  if (role === "assistant" && usage) appendUsageBar(box, usage);
-  if (warnings && warnings.length) {
-    for (const w of warnings) {
-      const warnEl = document.createElement("div");
-      warnEl.className = "warning-chip";
-      warnEl.textContent = `주의: ${w}`;
-      box.appendChild(warnEl);
-    }
-  }
-
-  if (actions) box.append(actions);
-  container.appendChild(box);
-  if (follow) container.scrollTop = container.scrollHeight;
-  return { box, bodyEl, evidence, selectAnswer, trace, actions };
-}
-
-let chatRequest = 0;
-async function loadConversation(convId) {
-  const request = ++chatRequest;
-  state.activeAbort?.abort();
-  state.isStreaming = false;
-  state.activeScanPaths.clear();
-  renderGraphPanel();
-  try {
-    const conv = await apiGet(`/api/v2/conversations/${encodeURIComponent(convId)}`);
-    if (request !== chatRequest || !state.conversations.some(item => item.id === convId)) return;
-    destroyMiniLooms();
-    state.activeConversationId = conv.id;
-    renderConversationList();
-    const container = $("chat-messages");
-    clearElement(container);
-    switchTab("chat");
-    if (!conv.messages?.length) renderChatOpening();
-    $("stream-status").classList.add("hidden");
-    let lastAnswer;
-    for (const m of conv.messages || []) {
-      const message = appendMessageElement(m.role, m.content, m.receipts, m.warnings, m.readPaths, m.retrievalUsage);
-      if (m.role === "assistant") lastAnswer = message;
-    }
-    updatePromoteButtonVisibility();
-    restoreMiniCards(conv.id);
-    if (lastAnswer) lastAnswer.selectAnswer();
-    else renderReceiptsInspector([]);
-  } catch (err) {
-    if (request === chatRequest) showToast("대화를 열 수 없습니다 · " + err.message, "error");
-  }
-}
-
-const nodeLabels = {
-  classify_query: "분류", hybrid_retrieve: "검색", read_and_expand: "읽기",
-  synthesize_answer: "작성", verify_citations: "검증"
-};
-
-function updateNodePill(nodeName, status) {
-  const pill = [...$("node-pills").children].find(node => node.dataset.node === nodeName);
-  if (!pill) return;
-  pill.className = "node-pill " + status;
-  pill.setAttribute("aria-label", pill.textContent + (status === "done" ? " 완료" : " 진행 중"));
 }
 
 async function* readEvents(response) {
@@ -1637,782 +987,33 @@ async function* readEvents(response) {
   }
 }
 
-async function sendChatMessage(query) {
-  if (!query.trim() || state.activeAbort) return;
+function renderConversationList() { return chatController?.renderConversationList(); }
+function deleteConversation(id) { return chatController?.deleteConversation(id); }
+function updateChatJump() { return chatController?.updateChatJump(); }
+function jumpChat(bottom) { return chatController?.jumpChat(bottom); }
+function syncTruss() { return chatController?.syncTruss(); }
+function renderChatOpening() { return chatController?.renderChatOpening(); }
+function loadConversation(convId) { return chatController?.loadConversation(convId); }
+function sendChatMessage(query) { return chatController?.sendChatMessage(query); }
+function newConversation() { return chatController?.newConversation(); }
 
-  const request = ++chatRequest;
-  appendMessageElement("user", query);
-  const assistantUi = appendMessageElement("assistant", "");
-  const trace = liveChatTrace(assistantUi.trace);
-  const chat = $("chat-messages");
+/* ---------- Ingest Runner & Interrupt Review (delegated to /ingest.js) ---------- */
 
-  state.activeScanPaths.clear();
-  state.isStreaming = true;
-  assistantUi.evidence.content = "";
-  assistantUi.selectAnswer();
-  const statusBar = $("stream-status");
-  $("node-pills").replaceChildren(...Object.entries(nodeLabels).map(([key, text]) => {
-    const step = element("span", text, "node-pill");
-    step.dataset.node = key;
-    return step;
-  }));
-  statusBar.classList.remove("hidden");
-  $("send-chat-btn").disabled = true;
-  $("stop-chat-btn").classList.remove("hidden");
-
-  const controller = new AbortController();
-  state.activeAbort = controller;
-  updatePromoteButtonVisibility();
-
-  let completed = false;
-  let accumulated = "";
-  let verifiedReceipts = [];
-  let invalidated = [];
-  let retrievalUsage = null;
-  let warnings = [];
-  let timer = null;
-  let frame = null;
-  let lastPaint = -Infinity;
-  function cancelPaint() {
-    clearTimeout(timer);
-    cancelAnimationFrame(frame);
-    timer = frame = null;
-  }
-  function schedulePaint() {
-    if (frame !== null || timer !== null) return;
-    timer = setTimeout(() => {
-      timer = null;
-      frame = requestAnimationFrame(() => {
-        frame = null;
-        if (request !== chatRequest) return;
-        const follow = nearChatBottom(chat);
-        assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated, verifiedReceipts));
-        lastPaint = performance.now();
-        if (follow) jumpChat(true);
-      });
-    }, Math.max(0, lastPaint + 65 - performance.now()));
-  }
-  function finishScan() {
-    state.isStreaming = false;
-    state.activeScanPaths.clear();
-    assistantUi.evidence.receipts = verifiedReceipts;
-    if (assistantUi.box.classList.contains("msg-focused")) {
-      renderReceiptsInspector(verifiedReceipts, assistantUi.evidence.readPaths, true);
-    } else {
-      renderGraphPanel();
-    }
-  }
-
-  try {
-    const resp = await fetch("/api/v2/chat/stream", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Studio-Token": state.token,
-      },
-      body: JSON.stringify({
-        query,
-        conversationId: state.activeConversationId || undefined,
-        model: $("model-input").value.trim(),
-        reasoningEffort: state.reasoningEffort,
-        expectedRoot: state.workspaceRoot,
-      }),
-      signal: controller.signal,
-    });
-
-    if (!resp.ok || !resp.body) {
-      const errBody = await resp.json().catch(() => ({}));
-      throw new Error(errBody.error || `HTTP ${resp.status}`);
-    }
-
-    for await (const { eventType, payload } of readEvents(resp)) {
-      if (request !== chatRequest) return;
-      if (eventType === "node_start" && payload.node) {
-        updateNodePill(payload.node, "running");
-      } else if (eventType === "node_end" && payload.node) {
-        updateNodePill(payload.node, "done");
-      } else if (eventType === "token" && payload.text) {
-        if (!accumulated) {
-          trace.writing();
-          assistantUi.bodyEl.classList.add("is-streaming");
-        }
-        accumulated += payload.text;
-        assistantUi.evidence.content = accumulated;
-        schedulePaint();
-      } else if (eventType === "tool_call" && state.isStreaming) {
-        const follow = nearChatBottom(chat);
-        if (payload.tool === "hybrid_retrieve") {
-          trace.retrieved(payload.candidateCount ?? payload.candidates?.length ?? 0);
-          for (const candidate of payload.candidates || []) {
-            const path = typeof candidate === "string" ? candidate : candidate?.path;
-            if (path) state.activeScanPaths.add(path);
-          }
-        } else if (payload.tool === "read_document" && payload.path) {
-          state.activeScanPaths.add(payload.path);
-          const paths = assistantUi.evidence.readPaths;
-          if (!paths.includes(payload.path)) paths.push(payload.path);
-          trace.read(payload.path, paths.length);
-        }
-        renderGraphPanel();
-        if (follow) jumpChat(true);
-      } else if (eventType === "citations") {
-        // The server resolves explicit source IDs to this turn's read paths.
-        if (typeof payload.answer === "string") {
-          accumulated = payload.answer;
-          assistantUi.evidence.content = accumulated;
-        }
-        invalidated = payload.invalidated || [];
-        verifiedReceipts = payload.verified || [];
-        warnings = payload.warnings || [];
-        finishScan();
-      } else if (eventType === "error") {
-        throw new Error(payload.error || "응답 생성 실패");
-      } else if (eventType === "done") {
-        completed = true;
-        state.activeConversationId = payload.conversationId || state.activeConversationId;
-        verifiedReceipts = payload.verifiedCitations || verifiedReceipts;
-        finishScan();
-        retrievalUsage = payload.retrievalUsage || null;
-        warnings = payload.warnings || warnings;
-        break;
-      }
-    }
-    if (!completed) throw new Error("답변 연결이 완료 전에 종료되었습니다.");
-
-    const follow = nearChatBottom(chat);
-    cancelPaint();
-    assistantUi.bodyEl.classList.remove("is-streaming");
-    assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || "(응답이 비어 있습니다.)", verifiedReceipts));
-    assistantUi.trace.replaceChildren(traceSummary(assistantUi.evidence.readPaths, verifiedReceipts));
-    if (verifiedReceipts.length) {
-      assistantUi.box.append(citationRow(verifiedReceipts));
-    }
-
-    for (const entry of invalidated) {
-      const location = entry.path + (entry.anchor ? "#" + entry.anchor : "");
-      if (warnings.some(warning => warning.endsWith(location))) continue;
-      const note = document.createElement("div");
-      note.className = "warning-chip";
-      note.textContent = "인용 제외 · " + location;
-      assistantUi.box.append(note);
-    }
-    if (retrievalUsage) {
-      appendUsageBar(assistantUi.box, retrievalUsage);
-    }
-    for (const w of warnings) {
-      const warnEl = document.createElement("div");
-      warnEl.className = "warning-chip";
-      warnEl.textContent = `주의: ${w}`;
-      assistantUi.box.appendChild(warnEl);
-    }
-    assistantUi.box.append(assistantUi.actions);
-    assistantUi.actions.hidden = !accumulated;
-    if (follow) jumpChat(true);
-    await refreshConversations().catch(reportError);
-    updatePromoteButtonVisibility();
-  } catch (err) {
-    if (request !== chatRequest) return;
-    const stopped = err.name === "AbortError";
-    assistantUi.trace.textContent = stopped ? "답변 생성 중지" : "답변 생성 실패";
-    assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || (stopped ? "사용자가 생성을 중지했습니다." : err.message), verifiedReceipts));
-    assistantUi.actions.hidden = !accumulated;
-    if (!stopped) showToast(err.message, "error");
-  } finally {
-    cancelPaint();
-    assistantUi.bodyEl.classList.remove("is-streaming");
-    if (request === chatRequest && state.isStreaming) finishScan();
-    if (request === chatRequest) statusBar.classList.add("hidden");
-    if (state.activeAbort === controller) {
-      state.activeAbort = null;
-      updatePromoteButtonVisibility();
-      $("send-chat-btn").disabled = false;
-      $("stop-chat-btn").classList.add("hidden");
-    }
-  }
-}
-
-/* ---------- Ingest Runner & Interrupt Review ---------- */
-
-function renderRunList() {
-  const list = $("run-list");
-  clearElement(list);
-  if (!state.runs.length) {
-    const li = document.createElement("li");
-    li.className = "doc-meta";
-    li.textContent = "위키 추가 기록이 없습니다.";
-    list.appendChild(li);
-    return;
-  }
-  for (const run of state.runs) {
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "item-btn" + (state.activeRun && state.activeRun.run_id === run.id ? " active" : "");
-    const idSpan = document.createElement("span");
-    idSpan.textContent = run.id;
-    const statusSpan = document.createElement("span");
-    statusSpan.className = "item-sub";
-    statusSpan.textContent = ingestLabel(run.state || run);
-    btn.disabled = Boolean(state.ingestGraph);
-    btn.appendChild(idSpan);
-    btn.appendChild(statusSpan);
-    btn.addEventListener("click", () => {
-      switchTab("ingest");
-      renderIngestState(run.state);
-      showRunOnLoom(run.state);
-      if (run.state.status === "cancelled") $("continue-ingest-btn").focus();
-    });
-    li.appendChild(btn);
-    list.appendChild(li);
-  }
-}
-
-function renderIngestState(runState) {
-  if (state.activeRun?.run_id !== runState.run_id) $("review-feedback").value = "";
-  state.activeRun = runState;
-  setIngestStage("active");
-  $("continue-ingest-btn").hidden = Boolean(state.ingestGraph) || runState.status !== "cancelled";
-  renderRunList();
-
-  const resultCard = $("ingest-result-card");
-  resultCard.classList.remove("hidden");
-  $("ingest-run-title").textContent = `실행 ${runState.run_id}`;
-  setStatusBadge($("ingest-status-badge"), runState);
-
-  // Meta grid
-  const meta = $("ingest-meta");
-  clearElement(meta);
-  const skippedSources = runState.skipped_sources || [];
-  const quarantinedTargets = runState.quarantined_targets || [];
-  const refreshStatusMap = { refreshed: "갱신 완료", skipped: "스킵", error: "오류" };
-  const refreshLabel = refreshStatusMap[runState.retrieval_refresh?.status] || "-";
-  const sourceLabel = skippedSources.length
-    ? `${(runState.source_paths || []).length} (스킵 ${skippedSources.length})`
-    : String((runState.source_paths || []).length);
-  const stats = [
-    ["모드", runState.autonomous ? "무인 자율" : "표준"],
-    ["원본", sourceLabel],
-    ["자율 수선", `${runState.repair_attempts || 0}/${runState.max_retries || 0}`],
-    ["격리", String(quarantinedTargets.length)],
-    ["검색 인덱스", refreshLabel],
-  ];
-  for (const [label, value] of stats) {
-    const box = document.createElement("div");
-    box.className = "meta-box";
-    const l = document.createElement("div");
-    l.className = "meta-label";
-    l.textContent = label;
-    const v = document.createElement("div");
-    v.className = "meta-value";
-    v.textContent = value;
-    box.appendChild(l);
-    box.appendChild(v);
-    meta.appendChild(box);
-  }
-
-  // Written targets + diff tags + audit report chip
-  const targetsWrap = $("ingest-targets");
-  clearElement(targetsWrap);
-  const diffByTarget = new Map((runState.diff_summary || []).map((d) => [d.targetPath, d]));
-  for (const t of runState.written_targets || []) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "citation-chip";
-    chip.textContent = t;
-    const diff = diffByTarget.get(t);
-    if (diff) {
-      const tag = document.createElement("span");
-      tag.className = "diff-tag";
-      tag.textContent = diff.action === "created"
-        ? `신규 +${diff.addedLines || 0}`
-        : `수정 +${diff.addedLines || 0}/-${diff.removedLines || 0}`;
-      chip.appendChild(tag);
-    }
-    chip.addEventListener("click", () => openDocument(t));
-    targetsWrap.appendChild(chip);
-  }
-  const reportPath = (runState.meta_updates || []).find((p) => p.includes("ingest_reports/"));
-  if (reportPath) {
-    const reportChip = document.createElement("button");
-    reportChip.type = "button";
-    reportChip.className = "citation-chip report-chip";
-    reportChip.textContent = "사후 감사 리포트";
-    reportChip.addEventListener("click", () => openDocument(reportPath));
-    targetsWrap.appendChild(reportChip);
-  }
-
-  // Skipped incremental sources
-  const skippedWrap = $("ingest-skipped");
-  if (skippedSources.length) {
-    skippedWrap.classList.remove("hidden");
-    skippedWrap.textContent = `증분 스킵 (${skippedSources.length}건): ${skippedSources.join(", ")}`;
-  } else {
-    skippedWrap.classList.add("hidden");
-    skippedWrap.textContent = "";
-  }
-
-  // Quarantined targets
-  const quarantineList = $("ingest-quarantine");
-  clearElement(quarantineList);
-  if (quarantinedTargets.length) {
-    quarantineList.classList.remove("hidden");
-    for (const q of quarantinedTargets) {
-      const li = document.createElement("li");
-      const reason = (q.errors || []).join(" · ") || "게이트 미통과";
-      li.textContent = `격리됨(원복): ${q.targetPath} · ${reason}`;
-      quarantineList.appendChild(li);
-    }
-  } else {
-    quarantineList.classList.add("hidden");
-  }
-
-  // Coverage receipts table
-  const receiptsWrap = $("ingest-receipts");
-  clearElement(receiptsWrap);
-  for (const warning of runState.warnings || []) {
-    if (warning.startsWith("removed_sections:")) {
-      receiptsWrap.append(element("p", warning.slice("removed_sections:".length).trim(), "source-issue"));
-    }
-  }
-  if (runState.coverage_receipts && runState.coverage_receipts.length) {
-    const table = document.createElement("table");
-    table.className = "receipt-table";
-    const thead = document.createElement("thead");
-    const hr = document.createElement("tr");
-    for (const h of ["원본", "전체 단위", "반영", "반영 중 재사용", "생략", "보류"]) {
-      const th = document.createElement("th");
-      th.textContent = h;
-      hr.appendChild(th);
-    }
-    thead.appendChild(hr);
-    table.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
-    for (const r of runState.coverage_receipts) {
-      const tr = document.createElement("tr");
-      for (const val of [r.rawPath, r.totalUnits, r.projectedUnits, r.reusedUnits ?? 0, r.omittedUnits, r.deferredUnits]) {
-        const td = document.createElement("td");
-        td.textContent = String(val);
-        tr.appendChild(td);
-      }
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-    receiptsWrap.appendChild(table);
-  }
-
-  // Errors
-  const errList = $("ingest-errors");
-  clearElement(errList);
-  if (runState.gate_errors && runState.gate_errors.length) {
-    errList.classList.remove("hidden");
-    for (const e of runState.gate_errors) {
-      const li = document.createElement("li");
-      li.textContent = e;
-      errList.appendChild(li);
-    }
-  } else {
-    errList.classList.add("hidden");
-  }
-
-  // Review / Interrupt Card
-  const reviewCard = $("review-card");
-  if (runState.status === "interrupted") {
-    reviewCard.classList.remove("hidden");
-    $("review-reason-badge").textContent = runState.interrupt?.reason || "review_required";
-    const summary = runState.interrupt?.summary || {};
-    $("review-summary").textContent =
-      `원본 ${summary.sourceCount || 0}개 · 단위 ${summary.unitCount || 0}개 · 대상 페이지 ${(summary.targetPaths || []).join(", ") || "없음"}`;
-
-    const conflictWrap = $("review-conflicts");
-    clearElement(conflictWrap);
-    for (const c of runState.interrupt?.conflicts || []) {
-      const item = document.createElement("div");
-      item.className = "conflict-item";
-      item.textContent = `충돌 대상: ${c.targetPath} (원본: ${(c.sources || []).join(", ")})`;
-      conflictWrap.appendChild(item);
-    }
-    loadDrafts(runState);
-  } else {
-    reviewCard.classList.add("hidden");
-  }
-}
-
-async function loadDrafts(run) {
-  const host = $("review-drafts");
-  host.textContent = "초안을 불러오는 중…";
-  try {
-    const data = await apiGet(`/api/v2/ingest/runs/${encodeURIComponent(run.run_id)}/drafts`);
-    if (state.activeRun !== run) return;
-    host.replaceChildren();
-    for (const draft of data.drafts || []) {
-      const details = element("details", null, "draft-review");
-      const title = element("summary", draft.targetPath);
-      title.append(element("span", draft.exists ? "수정" : "신규", "count"));
-      const diff = element("pre", null, "draft-diff");
-      const full = element("pre", draft.draftContent, "draft-full");
-      full.hidden = true;
-      for (const line of draft.diffLines || []) {
-        const cls = /^(?:@@|--- |\+\+\+ )/.test(line) ? "diff-hunk"
-          : line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : "";
-        diff.append(element("span", line + "\n", cls));
-      }
-      if (!diff.childNodes.length) diff.textContent = "변경된 줄이 없습니다.";
-      const toggle = actionButton("초안 전체 보기", () => {
-        full.hidden = !full.hidden;
-        diff.hidden = !full.hidden;
-        toggle.textContent = full.hidden ? "초안 전체 보기" : "변경 내역 보기";
-        toggle.setAttribute("aria-pressed", String(!full.hidden));
-      });
-      toggle.setAttribute("aria-pressed", "false");
-      details.append(title, toggle, diff, full);
-      host.append(details);
-    }
-    if (!host.childNodes.length) host.textContent = "표시할 초안이 없습니다.";
-  } catch (err) {
-    if (state.activeRun !== run) return;
-    host.replaceChildren(element("p", "초안을 열 수 없습니다 · " + err.message),
-      actionButton("초안 다시 확인", () => loadDrafts(run)));
-  }
-}
-
-const ingestStages = {
-  preflight_and_plan: "원문 확인", plan_units: "단위 계획", draft_units: "초안 작성",
-  reconcile_conflicts: "충돌 병합", review_gate: "검토 게이트", single_writer_apply: "위키 반영",
-  run_loop_gates: "품질 게이트 검증", repair_node: "자율 수선", seal_and_certify: "검증 및 메타 동기화",
-  apply_and_gate: "위키 반영·검증", refresh_retrieval: "검색 인덱스 갱신"
-};
-
-function runSummary(run) {
-  if (run.status === "certified") {
-    const skipped = run.skipped_sources?.length || 0;
-    const quarantine = run.quarantined_targets?.length || 0;
-    const parts = [`위키 ${run.written_targets?.length || 0}개 검증`];
-    if (skipped) parts.push(`원문 ${skipped}개 건너뜀`);
-    if (quarantine) parts.push(`대상 ${quarantine}개 격리`);
-    return parts.join(" · ");
-  }
-  if (run.status === "interrupted") return "위키 반영 전 검토 대기";
-  if (run.status === "cancelled") return `중단됨 · 초안 ${run.completed_unit_ids?.length || 0}개 보관 · 위키 미반영`;
-  if (run.status === "rejected") return "반영 거절";
-  return run.gate_errors?.join(" · ") || run.status;
-}
-
-function showRunOnLoom(run) {
-  previewSelection = false;
-  ingestLoom.hydrateRun(run);
-  pipelineDeck.applyFinalState(run);
-  $("loom-summary").textContent = runSummary(run);
-}
-
-function destroyMiniLooms() {
-  for (const card of visibleMiniLooms) {
-    card.loom.destroy();
-    card.loom = null;
-  }
-  visibleMiniLooms.clear();
-}
-
-function mountMiniCard(card, before = null) {
-  const timeline = $("chat-messages");
-  timeline.insertBefore(card.box, before);
-  card.stage.replaceChildren();
-  card.loom = createKnowledgeLoom(card.stage, { mode: "mini", onSelectPath: openDocument });
-  if (card.run) {
-    card.loom.hydrateRun(card.run);
-  } else {
-    card.loom.reset(boardOptions([card.path]));
-  }
-  for (const [type, event] of card.events) card.loom.ingestEvent(type, event);
-  visibleMiniLooms.add(card);
-}
-
-function restoreMiniCards(conversationId) {
-  const messages = $("chat-messages").querySelectorAll(".msg-user, .msg-assistant");
-  for (const card of chatLoomCards.get(conversationId) || []) {
-    mountMiniCard(card, messages[card.position] || null);
-  }
-}
-
-function createMiniCard(path, conversationId, position) {
-  const box = element("article", null, "msg msg-loom");
-  box.setAttribute("aria-label", "대화에서 위키 만들기");
-  const heading = element("header", null, "loom-heading");
-  const status = element("span", "원문 저장 완료");
-  status.setAttribute("role", "status");
-  heading.append(element("h3", "대화에서 위키로"), status);
-  const stage = element("div", null, "loom-host mini-loom-stage");
-  const links = element("div", null, "loom-results");
-  links.append(actionButton(path, () => openDocument(path), "citation-chip"));
-  box.append(heading, stage, links);
-  const card = { box, stage, status, links, path, position, loom: null, run: null, events: [] };
-  if (!chatLoomCards.has(conversationId)) chatLoomCards.set(conversationId, []);
-  chatLoomCards.get(conversationId).push(card);
-  if (conversationId === state.activeConversationId) {
-    mountMiniCard(card);
-    const timeline = $("chat-messages");
-    timeline.scrollTop = timeline.scrollHeight;
-  }
-  return card;
-}
-
-function updateIngestGraph(type, event) {
-  const live = state.ingestGraph;
-  if (!live) return;
-  let paths;
-  if (type === "unit_drafted") {
-    const source = event.rawPath || event.sourcePath;
-    const target = event.targetPath;
-    paths = [source, target];
-    if (source && target) live.edges.set(JSON.stringify([source, target]), { source, target });
-  } else if (type === "certified" || (type === "node_end" && event.node === "single_writer_apply")) {
-    paths = event.writtenTargets || [];
-  } else {
-    return;
-  }
-  for (const path of paths) {
-    if (!path) continue;
-    const title = path === event.targetPath ? event.title : live.nodes.get(path)?.title;
-    live.nodes.set(path, { id: path, title: title || path.split("/").pop() });
-    live.readPaths.delete(path);
-    live.readPaths.add(path);
-  }
-  // Keep the graph's force layout bounded while the Loom tracks the entire batch.
-  live.activeScanPaths = paths.filter(Boolean).slice(-16);
-  while (live.readPaths.size > 48) live.readPaths.delete(live.readPaths.values().next().value);
-  if (!live.frame) live.frame = requestAnimationFrame(() => {
-    live.frame = 0;
-    renderGraphPanel();
-  });
-}
-
-async function refreshIngestViews() {
-  const results = await Promise.allSettled([
-    refreshGraph(), refreshFiles(), refreshRawBoard(), refreshRuns(), refreshRetrievalStatus(),
-  ]);
-  const failure = results.find(result => result.status === "rejected");
-  if (failure) showToast("작업실 상태 갱신 실패 · " + failure.reason.message, "error");
-}
-
-async function ingestWithProgress(resume, payload, onEvent) {
-  const stream = resume ? "/api/v2/ingest/resume/stream" : "/api/v2/ingest/start/stream";
-  const route = resume ? "/api/v2/ingest/resume" : "/api/v2/ingest/start";
-  const resp = await fetch(stream, {
-    method: "POST",
-    headers: { Accept: "text/event-stream", "Content-Type": "application/json", "X-Studio-Token": state.token },
-    body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot }),
-  });
-  if ([404, 405, 406, 415, 501].includes(resp.status)) {
-    const result = await apiPost(route, payload);
-    if (result.body.run_id) return result.body;
-    throw new Error(result.body.error || `실행 실패 (${result.status})`);
-  }
-  if (!resp.ok || !resp.headers.get("Content-Type")?.includes("text/event-stream")) {
-    const data = await resp.json().catch(() => ({}));
-    if (data.run_id) return data;
-    throw new Error(data.error || `진행 응답을 읽을 수 없습니다 (${resp.status})`);
-  }
-  let failure = "";
-  for await (const { eventType, payload: event } of readEvents(resp)) {
-    onEvent(eventType, event);
-    if (eventType === "error") failure = event.error || event.errors?.join(" · ") || "위키 추가 실패";
-    if (eventType === "done") {
-      const record = event.run || event;
-      const run = record.state || record;
-      if (run.run_id) return run;
-    }
-  }
-  throw new Error(failure || "진행 연결이 종료되었습니다. 실행 기록을 확인하세요.");
-}
-
-function updateStopButtons(live) {
-  for (const button of live.stopButtons) {
-    button.hidden = !live.canCancel;
-    button.disabled = !live.runId || live.stopping;
-    button.textContent = live.stopping ? "중단 요청 중…" : "작업 중단";
-  }
-}
-
-async function stopIngest() {
-  const live = state.ingestGraph;
-  if (!live?.runId || !live.canCancel || live.stopping) return;
-  live.stopping = true;
-  updateStopButtons(live);
-  try {
-    const result = await apiPost("/api/v2/ingest/cancel", { runId: live.runId });
-    if (state.ingestGraph !== live || !live.canCancel) return;
-    if (result.status === 409) {
-      live.canCancel = false;
-      showToast("이미 반영 단계에 들어갔거나 종료된 작업입니다.");
-    } else if (!result.ok) {
-      throw new Error(result.body.error || "중단 요청 실패");
-    } else {
-      live.setProgress("진행 중인 요청이 끝나면 중단합니다. 완료한 초안은 보관합니다.");
-    }
-  } catch (err) {
-    if (state.ingestGraph === live) {
-      live.stopping = false;
-      reportError(err);
-    }
-  } finally {
-    if (state.ingestGraph === live) updateStopButtons(live);
-  }
-}
-
-async function runIngest(options, card = null) {
-  if (state.ingestGraph) return;
-  const resume = Boolean(options.runId);
-  const live = { nodes: new Map(), edges: new Map(), activeScanPaths: [], readPaths: new Set(), frame: 0 };
-  state.ingestGraph = live;
-  previewSelection = false;
-  setIngestStage("active");
-  let certifiedRefresh;
-  let drafted = resume ? state.activeRun.completed_unit_ids?.length || 0 : 0;
-  live.canCancel = !state.legacyServer && !options.decision;
-  live.stopButtons = [$("stop-ingest-btn")];
-  if (card && live.canCancel) {
-    live.chatStop = actionButton("작업 중단", stopIngest, "btn-danger");
-    card.links.append(live.chatStop);
-    live.stopButtons.push(live.chatStop);
-  }
-  live.setProgress = setProgress;
-  updateStopButtons(live);
-  const strip = $("ingest-stream-status");
-  function setProgress(message) {
-    strip.textContent = message;
-    if (card) card.status.textContent = message;
-  }
-  try {
-    if (resume) {
-      ingestLoom.hydrateRun(state.activeRun);
-      pipelineDeck.applyFinalState(state.activeRun);
-      for (const mapping of state.activeRun.unit_mappings || []) {
-        if (mapping.targetPath) updateIngestGraph("unit_drafted", mapping);
-      }
-    } else {
-      options = { ...options, parallelism: options.parallelism || Number($("ingest-parallelism-select")?.value || 6) };
-      ingestLoom.reset(options);
-      pipelineDeck.beginRun(options);
-      card?.loom?.reset(options);
-      if (!card) {
-        const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-        document.querySelector("#view-ingest .ingest-layout")?.scrollTo?.({ top: 0, behavior: reduced ? "auto" : "smooth" });
-      }
-    }
-    setProgress(options.decision ? "검토 결과 반영 중…" : "원문 확인 중…");
-    strip.classList.remove("hidden");
-    $("loom-summary").hidden = true;
-    $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = true;
-    updateSelection(false);
-    updatePromoteButtonVisibility();
-    renderRunList();
-    // Continue a stopped run with the saved model and effort, even after a reload.
-    const run = await ingestWithProgress(resume, resume && !options.decision ? options : {
-      ...options,
-      model: $("model-input").value.trim() || (resume ? state.activeRun.model : ""),
-      reasoningEffort: state.reasoningEffort,
-    }, (type, event) => {
-      if (type === "node_start" && event.runId) live.runId = event.runId;
-      if ((type === "node_start" && ["review_gate", "apply_and_gate", "refresh_retrieval"].includes(event.node))
-          || ["cancelled", "interrupted", "certified", "error", "done"].includes(type)) live.canCancel = false;
-      updateStopButtons(live);
-      ingestLoom.ingestEvent(type, event);
-      pipelineDeck.handleEvent(type, event);
-      if (card) {
-        card.events.push([type, event]);
-        card.loom?.ingestEvent(type, event);
-      }
-      updateIngestGraph(type, event);
-      if (live.stopping && live.canCancel) return;
-      if (type === "node_start" || type === "node_end") {
-        setProgress((ingestStages[event.node] || event.node) + (type === "node_end" ? " 완료" : " 진행 중…"));
-      } else if (type === "unit_drafted") {
-        setProgress(`초안 ${++drafted}개 · ${event.title || event.targetPath || event.unitId}`);
-      } else if (type === "quarantined") {
-        setProgress(`복구 불가 대상 ${event.targets?.length || 0}개 격리`);
-      } else if (type === "interrupt" || type === "interrupted") {
-        setProgress("위키 반영 전 검토 대기");
-      } else if (type === "certified") {
-        setProgress(`위키 ${event.writtenTargets?.length || 0}개 검증 · 검색 갱신 중`);
-        certifiedRefresh = refreshIngestViews();
-      } else if (type === "rejected") {
-        setProgress("위키 반영 거절");
-      } else if (type === "error") {
-        setProgress(event.error || event.errors?.join(" · ") || "위키 추가 오류");
-      }
-    });
-    if (resume) $("review-feedback").value = "";
-    showRunOnLoom(run);
-    renderIngestState(run);
-    if (run.status === "certified" && state.latestLint) void runWikiLint().catch(reportError);
-    if (run.status === "cancelled") showToast(runSummary(run));
-    if (card) {
-      card.run = run;
-      card.events = [];
-      card.loom?.hydrateRun(run);
-      card.status.textContent = runSummary(run);
-      card.status.dataset.status = run.status;
-      card.reviewButton?.remove();
-      if (run.status === "cancelled") {
-        card.reviewButton = actionButton("중단한 작업 보기", () => {
-          if (state.ingestGraph) return;
-          switchTab("ingest");
-          renderIngestState(run);
-          showRunOnLoom(run);
-          $("continue-ingest-btn").focus();
-        });
-        card.links.append(card.reviewButton);
-      } else if (run.status === "interrupted") {
-        card.reviewButton = actionButton("초안 검토하기", () => {
-          if (state.ingestGraph) return;
-          switchTab("ingest");
-          renderIngestState(run);
-          showRunOnLoom(run);
-          $("review-card").scrollIntoView({ block: "nearest" });
-        });
-        card.links.append(card.reviewButton);
-      }
-      if (run.status === "certified") {
-        for (const path of run.written_targets || []) {
-          card.links.append(actionButton(path, () => openDocument(path), "citation-chip"));
-        }
-      }
-    }
-  } catch (err) {
-    const message = "위키 추가 상태 확인 필요 · " + err.message;
-    pipelineDeck.handleEvent("connection_lost", { error: err.message });
-    $("loom-summary").textContent = message;
-    if (card) card.status.textContent = message;
-    showToast(message, "error");
-  } finally {
-    live.canCancel = false;
-    updateStopButtons(live);
-    live.chatStop?.remove();
-    // A later refresh must win even if certification and the final record arrive together.
-    await certifiedRefresh;
-    await refreshIngestViews();
-    cancelAnimationFrame(live.frame);
-    state.ingestGraph = null;
-    renderGraphPanel();
-    renderRunList();
-    strip.classList.add("hidden");
-    $("loom-summary").hidden = false;
-    $("approve-ingest-btn").disabled = $("reject-ingest-btn").disabled = false;
-    updateSelection(false);
-    updatePromoteButtonVisibility();
-  }
-}
+function renderRunList() { return ingestController?.renderRunList(); }
+function renderIngestState(runState) { return ingestController?.renderIngestState(runState); }
+function showRunOnLoom(run) { return ingestController?.showRunOnLoom(run); }
+function destroyMiniLooms() { return ingestController?.destroyMiniLooms(); }
+function restoreMiniCards(conversationId) { return ingestController?.restoreMiniCards(conversationId); }
+function createMiniCard(path, conversationId, position) { return ingestController?.createMiniCard(path, conversationId, position); }
+function stopIngest() { return ingestController?.stopIngest(); }
+async function runIngest(options, card = null) { return ingestController?.runIngest(options, card); }
 
 function startIngest() {
   if (state.selectedRaw.size && !promotingChat) return runIngest(boardOptions());
 }
 
 async function resumeIngest(decision) {
-  if (!state.activeRun || promotingChat) return;
-  const runId = state.activeRun.run_id;
-  const card = [...chatLoomCards.values()].flat().find(item => item.run?.run_id === runId);
-  if (!decision && state.activeRun.status === "cancelled") return runIngest({ runId }, card);
-  return runIngest({ runId, decision, feedback: $("review-feedback").value.trim() }, card);
+  return ingestController?.resumeIngest(decision);
 }
 
 /* ---------- Navigation & Bootstrap ---------- */
@@ -2436,374 +1037,10 @@ function switchTab(name) {
   syncTruss();
 }
 
-/* ---------- Outlook Email Tab ---------- */
+/* ---------- Outlook Email Tab (delegated to /outlook.js) ---------- */
 
-function formatEmailDate(iso) {
-  if (!iso) return "시각 미상";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const pad = n => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function updateEmailControls() {
-  const busy = state.emailBusy;
-  const available = Boolean(state.emailStatus?.canExport);
-  const hasFolders = state.emailFolders.length > 0;
-  const hasMessages = state.emailMessages.length > 0;
-  const selectedCount = state.emailSelected.size;
-  const exportedCount = state.emailMessages.filter(m => m.alreadyExported).length;
-  $("email-refresh-folders-btn").disabled = busy;
-  $("email-folder-select").disabled = busy || !hasFolders;
-  $("email-days-select").disabled = busy || !hasFolders;
-  $("email-limit-select").disabled = busy || !hasFolders;
-  $("email-subfolders-checkbox").disabled = busy || !hasFolders;
-  $("email-load-btn").disabled = busy || !available || !hasFolders || !$("email-folder-select").value;
-  $("email-select-new-btn").disabled = busy || !hasMessages;
-  $("email-select-all-btn").disabled = busy || !hasMessages;
-  $("email-clear-selection-btn").disabled = busy || !selectedCount;
-  $("email-save-images-checkbox").disabled = busy;
-  $("email-ocr-checkbox").disabled = busy;
-  $("email-export-btn").disabled = busy || !available || !selectedCount;
-  $("email-export-wiki-btn").disabled = busy || !available || !selectedCount;
-  $("email-selected-count").textContent = exportedCount
-    ? `${selectedCount}통 선택 · 이미 저장됨 ${exportedCount}통`
-    : `${selectedCount}통 선택`;
-}
-
-function renderEmailFolderOptions() {
-  const select = $("email-folder-select");
-  const prev = select.value;
-  select.replaceChildren();
-  if (!state.emailFolders.length) {
-    select.append(new Option("조회된 Outlook 폴더가 없습니다", ""));
-    updateEmailControls();
-    return;
-  }
-  const byStore = new Map();
-  for (const folder of state.emailFolders) {
-    const store = folder.storeName || "Outlook";
-    if (!byStore.has(store)) byStore.set(store, []);
-    byStore.get(store).push(folder);
-  }
-  let defaultPath = "";
-  for (const [store, folders] of byStore) {
-    const group = document.createElement("optgroup");
-    group.label = store;
-    for (const folder of folders) {
-      const label = `${folder.fullPath} (${folder.itemCount}통)`;
-      group.append(new Option(label, folder.fullPath));
-      if (!defaultPath && /(받은 편지함|inbox)$/i.test(folder.name)) defaultPath = folder.fullPath;
-    }
-    select.append(group);
-  }
-  const exists = state.emailFolders.some(f => f.fullPath === prev);
-  select.value = exists ? prev : (defaultPath || state.emailFolders[0].fullPath);
-  updateEmailControls();
-}
-
-function renderEmailMessageList() {
-  const host = $("email-message-list");
-  clearElement(host);
-  $("email-dest-label").textContent = state.emailOutputRelDir
-    ? `저장 위치 · ${state.emailOutputRelDir}/`
-    : "저장 위치 · raw/outlook/";
-  if (!state.emailMessages.length) {
-    host.append(element("p", "조회된 메일이 없습니다. 폴더나 조회 기간을 변경해 보세요.", "doc-meta"));
-    updateEmailControls();
-    return;
-  }
-  for (const msg of state.emailMessages) {
-    const row = element("div", null, "email-row");
-    const left = element("label", null, "email-row-left");
-    const checkbox = element("input");
-    checkbox.type = "checkbox";
-    checkbox.value = msg.dedupKey;
-    checkbox.checked = state.emailSelected.has(msg.dedupKey);
-    checkbox.addEventListener("change", () => {
-      if (checkbox.checked) state.emailSelected.add(msg.dedupKey);
-      else state.emailSelected.delete(msg.dedupKey);
-      updateEmailControls();
-    });
-    const body = element("span", null, "email-row-body");
-    body.append(element("span", msg.subject || "(제목 없음)", "email-row-subject"));
-    const sender = msg.senderName && msg.senderEmail
-      ? `${msg.senderName} <${msg.senderEmail}>`
-      : (msg.senderEmail || msg.senderName || "발신자 미상");
-    const extras = [
-      formatEmailDate(msg.receivedAt),
-      sender,
-      msg.imageCount > 0 && `이미지 ${msg.imageCount}`,
-      msg.attachmentCount > 0 && `첨부 ${msg.attachmentCount}`,
-    ].filter(Boolean).join(" · ");
-    body.append(element("span", extras, "email-row-meta"));
-    left.append(checkbox, body);
-
-    const right = element("div", null, "email-row-right");
-    right.append(element("span", msg.alreadyExported ? "저장됨" : "신규",
-      msg.alreadyExported ? "badge badge-success" : "badge badge-warn"));
-    if (msg.alreadyExported && msg.exportedFile && state.emailOutputRelDir) {
-      const relPath = `${state.emailOutputRelDir}/${msg.exportedFile}`;
-      right.append(actionButton("열기", () => openDocument(relPath), "btn-sm"));
-    }
-    row.append(left, right);
-    host.append(row);
-  }
-  updateEmailControls();
-}
-
-async function loadOutlookFolders() {
-  state.emailInitialized = true;
-  state.emailBusy = true;
-  $("email-status-badge").className = "badge";
-  $("email-status-badge").textContent = "연결 확인 중";
-  updateEmailControls();
-  try {
-    const status = await apiGet("/api/v2/outlook/status");
-    state.emailStatus = status;
-    $("email-status-note").textContent = status.reason || "";
-    if (!status.canExport) {
-      $("email-status-badge").className = "badge badge-warn";
-      $("email-status-badge").textContent = status.platform === "win32" ? "설정 필요" : "Windows 전용";
-      state.emailFolders = [];
-      renderEmailFolderOptions();
-      return;
-    }
-    const data = await apiGet("/api/v2/outlook/folders");
-    state.emailFolders = data.folders || [];
-    $("email-status-badge").className = "badge badge-success";
-    $("email-status-badge").textContent = `연결됨 · 폴더 ${state.emailFolders.length}개`;
-    renderEmailFolderOptions();
-  } catch (err) {
-    $("email-status-badge").className = "badge badge-danger";
-    $("email-status-badge").textContent = "연결 실패";
-    $("email-status-note").textContent = err.message;
-    state.emailFolders = [];
-    renderEmailFolderOptions();
-  } finally {
-    state.emailBusy = false;
-    updateEmailControls();
-  }
-}
-
-async function loadOutlookMessages(event) {
-  event?.preventDefault();
-  const folder = $("email-folder-select").value;
-  if (!folder || state.emailBusy) return;
-  state.emailBusy = true;
-  $("email-load-btn").textContent = "불러오는 중…";
-  updateEmailControls();
-  try {
-    const rawDays = $("email-days-select").value;
-    const days = rawDays === "all" ? null : Number(rawDays);
-    const limit = Number($("email-limit-select").value || 100);
-    const subfolders = $("email-subfolders-checkbox").checked;
-    const res = await apiPost("/api/v2/outlook/messages", { folder, days, limit, subfolders });
-    if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-    state.emailMessages = res.body.messages || [];
-    state.emailOutputRelDir = res.body.outputRelDir || "";
-    state.emailSelected = new Set(state.emailMessages.filter(m => !m.alreadyExported).map(m => m.dedupKey));
-    renderEmailMessageList();
-    if (res.body.errors?.length) {
-      showToast(`일부 메일(${res.body.errors.length}건)을 읽지 못했습니다.`, "error");
-    }
-  } catch (err) {
-    showToast("메일 불러오기 실패 · " + err.message, "error");
-  } finally {
-    state.emailBusy = false;
-    $("email-load-btn").textContent = "메일 불러오기";
-    updateEmailControls();
-  }
-}
-
-function renderEmailExportResult(result) {
-  const card = $("email-result-card");
-  card.classList.remove("hidden");
-  const badge = $("email-result-badge");
-  badge.className = result.failed > 0 ? "badge badge-warn" : "badge badge-success";
-  badge.textContent = result.failed > 0 ? "일부 실패" : "저장 완료";
-
-  const meta = $("email-result-meta");
-  clearElement(meta);
-  const stats = [
-    ["새로 저장", `${result.exported || 0}통`],
-    ["이미 저장됨(스킵)", `${result.skipped || 0}통`],
-    ["저장 이미지", `${result.imagesSaved || 0}장`],
-    ["실패", `${result.failed || 0}건`],
-  ];
-  for (const [label, value] of stats) {
-    const box = element("div", null, "meta-box");
-    box.append(element("div", label, "meta-label"), element("div", value, "meta-value"));
-    meta.append(box);
-  }
-
-  const filesWrap = $("email-result-files");
-  clearElement(filesWrap);
-  const paths = result.exportedPaths || [];
-  for (const relPath of paths.slice(0, 20)) {
-    filesWrap.append(actionButton(relPath, () => openDocument(relPath), "citation-chip"));
-  }
-  if (paths.length > 20) {
-    filesWrap.append(element("span", `외 ${paths.length - 20}건`, "doc-meta"));
-  }
-
-  const errList = $("email-result-errors");
-  clearElement(errList);
-  const errs = result.errors || [];
-  if (errs.length || result.indexError) {
-    errList.classList.remove("hidden");
-    for (const item of errs) {
-      errList.append(element("li", `${item.subject || item.entryId || item.folder || "메일"} · ${item.error}`));
-    }
-    if (result.indexError) errList.append(element("li", `인덱스 저장 실패 · ${result.indexError}`));
-  } else {
-    errList.classList.add("hidden");
-  }
-}
-
-function formatRemainingSeconds(seconds) {
-  if (!Number.isFinite(seconds) || seconds < 0) return "";
-  const rounded = Math.max(1, Math.round(seconds));
-  if (rounded < 60) return `약 ${rounded}초 남음`;
-  const min = Math.floor(rounded / 60);
-  const sec = rounded % 60;
-  return sec ? `약 ${min}분 ${sec}초 남음` : `약 ${min}분 남음`;
-}
-
-function showEmailExportProgress({ processed = 0, total = 0, exported = 0, imagesSaved = 0, subject = "", phaseText = "", startedAt = 0 } = {}) {
-  const wrap = $("email-export-progress-wrap");
-  const bar = $("email-export-progress-bar");
-  const label = $("email-export-progress-label");
-  const eta = $("email-export-progress-eta");
-  const current = $("email-export-progress-current");
-  wrap.hidden = false;
-  if (total > 0) {
-    bar.max = total;
-    bar.value = Math.min(total, processed);
-    const pct = Math.min(100, Math.round((processed * 100) / total));
-    label.textContent = phaseText || `${processed} / ${total}통 처리 (${pct}% · 저장 ${exported} · 이미지 ${imagesSaved}장)`;
-    const remaining = Math.max(0, total - processed);
-    if (remaining === 0) {
-      eta.textContent = phaseText ? "" : "마무리 중…";
-    } else if (processed > 0 && startedAt > 0) {
-      const elapsedSec = (Date.now() - startedAt) / 1000;
-      const etaText = formatRemainingSeconds((elapsedSec / processed) * remaining);
-      eta.textContent = `남은 메일 ${remaining}통${etaText ? " · " + etaText : ""}`;
-    } else {
-      eta.textContent = `남은 메일 ${remaining}통`;
-    }
-  } else {
-    bar.removeAttribute("value");
-    label.textContent = phaseText || `${processed}통 처리 중 (저장 ${exported} · 이미지 ${imagesSaved}장)`;
-    eta.textContent = "";
-  }
-  current.textContent = subject ? `현재 메일 · ${subject}` : "";
-}
-
-async function runEmailExportRequest(payload, onProgress) {
-  const response = await fetch("/api/v2/outlook/export/stream", {
-    method: "POST",
-    headers: {
-      Accept: "text/event-stream",
-      "Content-Type": "application/json",
-      "X-Studio-Token": state.token,
-    },
-    body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot }),
-  });
-  if (response.status === 404 || response.status === 405) {
-    await response.text();
-    const fallback = await apiPost("/api/v2/outlook/export", payload);
-    if (!fallback.ok) throw new Error(fallback.body.error || `HTTP ${fallback.status}`);
-    return fallback.body;
-  }
-  if (!response.ok || !response.body) {
-    const errBody = await response.json().catch(() => ({}));
-    throw new Error(errBody.error || `HTTP ${response.status}`);
-  }
-  let finalResult = null;
-  for await (const { eventType, payload: evt } of readEvents(response)) {
-    if (eventType === "start" || eventType === "progress" || eventType === "phase") {
-      onProgress(eventType, evt);
-    } else if (eventType === "error") {
-      throw new Error(evt.error || "이메일 저장 실패");
-    } else if (eventType === "done") {
-      finalResult = evt;
-      break;
-    }
-  }
-  if (!finalResult) throw new Error("저장 완료 응답을 받기 전에 연결이 종료되었습니다.");
-  return finalResult;
-}
-
-async function exportSelectedEmails(openInWikiTab = false) {
-  const folder = $("email-folder-select").value;
-  if (!folder || !state.emailSelected.size || state.emailBusy) return;
-  state.emailBusy = true;
-  const activeBtn = openInWikiTab ? $("email-export-wiki-btn") : $("email-export-btn");
-  const originalLabel = activeBtn.textContent;
-  activeBtn.textContent = "저장 중…";
-  updateEmailControls();
-  const dedupKeys = [...state.emailSelected];
-  const startedAt = Date.now();
-  let lastProgress = { processed: 0, total: dedupKeys.length, exported: 0, imagesSaved: 0, subject: "" };
-  showEmailExportProgress({ ...lastProgress, startedAt });
-  try {
-    const rawDays = $("email-days-select").value;
-    const days = rawDays === "all" ? null : Number(rawDays);
-    const limit = Number($("email-limit-select").value || 100);
-    const subfolders = $("email-subfolders-checkbox").checked;
-    const saveImages = $("email-save-images-checkbox").checked;
-    const enableOcr = $("email-ocr-checkbox").checked;
-    const result = await runEmailExportRequest(
-      { folder, days, limit, subfolders, saveImages, enableOcr, dedupKeys },
-      (type, evt) => {
-        if (type === "start") {
-          lastProgress = { ...lastProgress, total: evt.total ?? dedupKeys.length };
-          showEmailExportProgress({ ...lastProgress, startedAt });
-        } else if (type === "progress") {
-          lastProgress = {
-            processed: evt.processed ?? lastProgress.processed,
-            total: evt.total ?? lastProgress.total,
-            exported: evt.exported ?? lastProgress.exported,
-            imagesSaved: evt.imagesSaved ?? lastProgress.imagesSaved,
-            subject: evt.subject || "",
-          };
-          showEmailExportProgress({ ...lastProgress, startedAt });
-        } else if (type === "phase") {
-          showEmailExportProgress({ ...lastProgress, phaseText: evt.message || "마무리 중…", subject: "", startedAt });
-        }
-      },
-    );
-    renderEmailExportResult(result);
-    const exportedPaths = result.exportedPaths || [];
-    const exportedByKey = result.exportedByKey || {};
-    const exportedSet = new Set(exportedPaths);
-    for (const msg of state.emailMessages) {
-      const savedRel = exportedByKey[msg.dedupKey];
-      if (savedRel) {
-        msg.alreadyExported = true;
-        msg.exportedFile = savedRel.split("/").pop();
-      }
-    }
-    state.emailSelected.clear();
-    renderEmailMessageList();
-    await Promise.allSettled([refreshFiles(), refreshRawBoard()]);
-    showToast(`이메일 ${result.exported || 0}통 저장 완료 (이미지 ${result.imagesSaved || 0}장)`);
-    if (openInWikiTab && exportedSet.size && !$("tab-ingest").disabled) {
-      state.selectedRaw = new Set(exportedSet);
-      previewSelection = true;
-      switchTab("ingest");
-      document.querySelector('.filter-btn[data-filter="attention"]')?.click();
-      updateSelection(true);
-    }
-  } catch (err) {
-    showToast("이메일 저장 실패 · " + err.message, "error");
-  } finally {
-    state.emailBusy = false;
-    activeBtn.textContent = originalLabel;
-    $("email-export-progress-wrap").hidden = true;
-    updateEmailControls();
-  }
+function loadOutlookFolders() {
+  return outlookController?.loadOutlookFolders();
 }
 
 let fileListRequest = 0;
@@ -2846,304 +1083,12 @@ const binaryRawFile = /\.(pdf|docx|pptx|doc|rtf|hwp|hwpx|hml|hwpml|xls|xlsx|png|
 const supportedRawFile = name => textRawFile.test(name) || binaryRawFile.test(name);
 const batchBudget = 10_000_000;
 
-function encodeBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  const parts = [];
-  // Multiples of three keep padding in the final piece and bound the argument list.
-  const step = 24 * 1024;
-  for (let i = 0; i < bytes.length; i += step) {
-    parts.push(btoa(String.fromCharCode(...bytes.subarray(i, i + step))));
-  }
-  return parts.join("");
-}
-let intakeBusy = false;
-
-function setIntakeBusy(busy) {
-  intakeBusy = busy;
-  for (const id of ["upload-raw-btn", "upload-folder-btn", "import-folder-btn"]) {
-    $(id).disabled = busy || state.mode !== "wiki";
-  }
-  if (!busy) $("intake-progress").hidden = true;
-}
-
-function showIntakeProgress(label, done, total) {
-  $("intake-progress").hidden = false;
-  $("intake-progress-label").textContent = label;
-  const bar = $("intake-progress-bar");
-  if (total) {
-    bar.max = total;
-    bar.value = done;
-  } else {
-    bar.removeAttribute("value");
-  }
-}
-
-function pickedFiles(files) {
-  return Array.from(files, file => ({ file, relativePath: file.webkitRelativePath || file.name }));
-}
-
-async function droppedFiles(transfer, failures) {
-  // Capture protected drag data before the first asynchronous directory read.
-  const fallback = pickedFiles(transfer.files);
-  const items = Array.from(transfer.items || []).filter(item => item.kind === "file");
-  const entries = items.map(item => item.webkitGetAsEntry?.());
-  if (!entries.some(Boolean)) return fallback;
-  const looseFiles = items.map((item, index) => entries[index] ? null : item.getAsFile?.());
-  const files = [];
-
-  async function visit(entry, prefix) {
-    if (entry.name.startsWith(".")) return;
-    const relativePath = prefix + entry.name;
-    try {
-      if (entry.isFile && supportedRawFile(entry.name)) {
-        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
-        files.push({ file, relativePath });
-      } else if (entry.isDirectory) {
-        const reader = entry.createReader();
-        while (true) {
-          const page = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-          if (!page.length) break;
-          for (const child of page) await visit(child, relativePath + "/");
-        }
-      }
-    } catch (err) {
-      failures.push({ name: relativePath, error: err.message || "읽을 수 없습니다." });
-    }
-  }
-
-  for (const [index, entry] of entries.entries()) {
-    if (entry) await visit(entry, "");
-    else if (looseFiles[index]) files.push(...pickedFiles([looseFiles[index]]));
-  }
-  return files;
-}
-
-async function finishIntake(added, skipped, failures, truncated = false) {
-  let summary = `신규 ${added.length}개 추가 · 중복 스킵 ${skipped}개`;
-  if (failures.length) {
-    const first = failures[0];
-    summary += ` · 실패 ${failures.length}개 (${first.name || first.path || "원문"} · ${first.error})`;
-  }
-  if (truncated) summary += " · 500개 한도 도달";
-  try {
-    await Promise.all([refreshFiles(), refreshRawBoard(), refreshCoverageAfterWrite()]);
-    const blocked = new Set(state.rawBoard.sources.filter(s => s.extractionIssues?.length).map(s => s.path));
-    const held = added.filter(item => blocked.has(item.path));
-    if (held.length) summary += ` · 추출 확인 필요 ${held.length}개`;
-    for (const { path } of added) if (!blocked.has(path)) state.selectedRaw.add(path);
-    if (added.length) {
-      if (state.boardFilter === "certified") {
-        state.boardFilter = "all";
-        for (const btn of document.querySelectorAll(".filter-btn")) {
-          btn.classList.toggle("active", btn.dataset.filter === "all");
-        }
-      }
-      previewSelection = true;
-      renderRawSourceChecklist();
-    }
-  } catch (err) {
-    summary += ` · 목록 갱신 실패 (${err.message})`;
-    showToast(summary, "error");
-    return;
-  }
-  showToast(summary, failures.length ? "error" : "info");
-}
-
-async function uploadCollectedFiles(collect) {
-  if (intakeBusy || state.mode !== "wiki") return;
-  setIntakeBusy(true);
-  showIntakeProgress("추가할 원문 확인 중…");
-  const added = [], failures = [];
-  let skipped = 0, processed = 0, legacy = false;
-  try {
-    const files = (await collect(failures)).filter(({ file, relativePath }) =>
-      supportedRawFile(file.name) && !relativePath.split("/").some(part => part.startsWith(".")));
-    if (!files.length && !failures.length) {
-      showToast("추가할 수 있는 원문 파일이 없습니다.");
-      return;
-    }
-
-    const label = files.some(({ file }) => binaryRawFile.test(file.name)) ? "문서 변환 및 업로드 중…" : "배치 업로드 중";
-    const progress = () => showIntakeProgress(
-      `${label} ${processed} / ${files.length} · 중복 스킵 ${skipped}`, processed, files.length);
-    progress();
-    let batch = [];
-    const encoder = new TextEncoder();
-    const envelopeSize = encoder.encode(JSON.stringify({
-      files: [], dedupeByHash: true, expectedRoot: state.workspaceRoot,
-    })).length;
-    let batchSize = envelopeSize;
-
-    async function flush() {
-      if (!batch.length) return;
-      try {
-        if (!legacy) {
-          const res = await apiPost("/api/v2/files/upload-batch", { files: batch, dedupeByHash: true });
-          if (res.status === 404) legacy = true;
-          else {
-            if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-            added.push(...res.body.uploaded);
-            skipped += res.body.skipped.length;
-            failures.push(...res.body.failed);
-          }
-        }
-        if (legacy) {
-          for (const { name, content, contentBase64 } of batch) {
-            try {
-              if (contentBase64 !== undefined) throw new Error("이 서버는 PDF/Office 업로드를 지원하지 않습니다.");
-              let res = await apiPost("/api/v2/files/upload", { name, content });
-              // Older servers can reject the first request on the reused socket
-              // after a missing batch route. Only retry an HTTP parser rejection.
-              if ([400, 414, 431, 501].includes(res.status) && res.contentType?.startsWith("text/html")) {
-                res = await apiPost("/api/v2/files/upload", { name, content });
-              }
-              if (!res.ok || !res.body.path) throw new Error(res.body.error || `HTTP ${res.status}`);
-              added.push(res.body);
-            } catch (err) {
-              failures.push({ name, error: err.message });
-            }
-          }
-        }
-      } catch (err) {
-        for (const file of batch) failures.push({ name: file.relativePath, error: err.message });
-      }
-      processed += batch.length;
-      batch = [];
-      batchSize = envelopeSize;
-      progress();
-    }
-
-    for (const { file, relativePath } of files) {
-      try {
-        const binary = binaryRawFile.test(file.name);
-        const limit = binary ? 25_000_000 : 2_000_000;
-        if (file.size > limit) throw new Error(`${limit / 1_000_000} MB를 초과합니다.`);
-        const item = { name: file.name, relativePath };
-        let size;
-        if (binary) {
-          size = encoder.encode(JSON.stringify({ ...item, contentBase64: "" })).length + 4 * Math.ceil(file.size / 3);
-          if (batchSize + size + 1 > batchBudget) await flush();
-          item.contentBase64 = encodeBase64(await file.arrayBuffer());
-        } else {
-          item.content = await file.text();
-          size = encoder.encode(JSON.stringify(item)).length;
-        }
-        if (batch.length >= 30 || batchSize + size + 1 > batchBudget) await flush();
-        batchSize += size + (batch.length ? 1 : 0);
-        batch.push(item);
-        // The API accepts whole files. An oversized document travels alone.
-        if (batchSize >= batchBudget) await flush();
-      } catch (err) {
-        failures.push({ name: relativePath, error: err.message });
-        processed++;
-        progress();
-      }
-    }
-    await flush();
-    await finishIntake(added, skipped, failures);
-  } catch (err) {
-    reportError(err);
-  } finally {
-    setIntakeBusy(false);
-  }
-}
-
-function setImportPending(pending) {
-  for (const id of ["import-folder-fields", "import-folder-submit", "import-folder-close", "import-folder-cancel"]) {
-    $(id).disabled = pending;
-  }
-}
-
-async function pickImportFolder() {
-  setImportPending(true);
-  const status = $("import-folder-status");
-  const input = $("import-folder-path");
-  status.textContent = "폴더 선택 창을 여는 중…";
-  try {
-    const res = await apiPost("/api/v2/folders/pick", {}, false);
-    if (res.status === 501) {
-      status.textContent = "폴더 선택 창을 사용할 수 없습니다. 경로를 직접 입력하세요.";
-    } else {
-      if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-      if (!res.body.cancelled) input.value = res.body.path;
-      status.textContent = "";
-    }
-  } catch (err) {
-    status.textContent = err.message;
-  } finally {
-    setImportPending(false);
-    input.focus();
-  }
-}
-
-async function importLocalFolder(event) {
-  event.preventDefault();
-  const input = $("import-folder-path");
-  const status = $("import-folder-status");
-  const folderPath = input.value.trim();
-  if (!folderPath) {
-    status.textContent = "로컬 폴더 경로를 입력하세요.";
-    input.focus();
-    return;
-  }
-  if (intakeBusy || state.mode !== "wiki" || $("import-folder-submit").disabled) return;
-  setIntakeBusy(true);
-  setImportPending(true);
-  status.textContent = "원문을 가져오는 중…";
-  try {
-    const res = await apiPost("/api/v2/files/import-folder", {
-      folderPath, recursive: $("import-folder-recursive").checked,
-      dedupeByHash: $("import-folder-dedupe").checked, maxFiles: 500,
-    });
-    if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
-    const { imported, skipped, failed, truncated } = res.body;
-    await finishIntake(imported, skipped.length, failed, truncated);
-    $("import-folder-dialog").close();
-  } catch (err) {
-    status.textContent = err.message;
-  } finally {
-    setImportPending(false);
-    setIntakeBusy(false);
-  }
-}
-
 function buildFromChatSource(path, card) {
   return runIngest(boardOptions([path]), card);
 }
 
 async function promoteActiveConversation(buildWiki = false) {
-  const id = state.activeConversationId;
-  if (!id || state.mode !== "wiki" || promotingChat || state.ingestGraph || state.activeAbort) return;
-  const position = $("chat-messages").querySelectorAll(".msg-user, .msg-assistant").length;
-  promotingChat = true;
-  updatePromoteButtonVisibility();
-  updateSelection(false);
-  try {
-    const res = await apiPost(`/api/v2/conversations/${encodeURIComponent(id)}/promote`, {});
-    const path = res.body.path;
-    if (!res.ok || !path) throw new Error(res.body.error || `원문 저장 실패 (${res.status})`);
-    if (id === state.activeConversationId) switchTab("chat");
-    const card = createMiniCard(path, id, position);
-    if (buildWiki) {
-      await buildFromChatSource(path, card);
-    } else {
-      const build = actionButton("저장한 원문으로 위키 만들기", () => {
-        if (promotingChat || state.ingestGraph) {
-          showToast("진행 중인 작업이 끝난 뒤 실행하세요.");
-          return;
-        }
-        build.remove();
-        buildFromChatSource(path, card);
-      });
-      card.links.append(build);
-      showToast("원문 저장 완료 · " + path);
-      await Promise.all([refreshFiles(), refreshRawBoard(), refreshCoverageAfterWrite()]);
-    }
-  } finally {
-    promotingChat = false;
-    updatePromoteButtonVisibility();
-    updateSelection(false);
-  }
+  return intakeController?.promoteActiveConversation(buildWiki);
 }
 
 async function copyDiagnostics() {
@@ -4204,7 +2149,135 @@ function clampPanelWidth(side, width, totalWidth, otherWidth = 0, resizerCount =
 
 /* ---------- Event Listeners ---------- */
 
+readerController = createReaderController({
+  $,
+  state,
+  markdown,
+  element,
+  actionButton,
+  apiGet,
+  apiPost,
+  showToast,
+  knownPathSet,
+  enhanceCodeBlocks,
+  renderGraphPanel,
+  reducedMotion,
+  openDocumentProxy: (...args) => openDocument(...args),
+});
+
+outlookController = createOutlookController({
+  $,
+  state,
+  element,
+  actionButton,
+  clearElement,
+  apiGet,
+  apiPost,
+  readEvents,
+  showToast,
+  openDocument,
+  refreshFiles,
+  refreshRawBoard,
+  switchTab,
+  onSelectExportedForIngest: exportedSet => {
+    state.selectedRaw = new Set(exportedSet);
+    previewSelection = true;
+    document.querySelector('.filter-btn[data-filter="attention"]')?.click();
+    updateSelection(true);
+  },
+});
+
+intakeController = createIntakeController({
+  $,
+  state,
+  apiPost,
+  actionButton,
+  showToast,
+  reportError,
+  supportedRawFile,
+  binaryRawFile,
+  batchBudget,
+  refreshFiles,
+  refreshRawBoard,
+  refreshCoverageAfterWrite,
+  renderRawSourceChecklist,
+  onPreviewSelection: () => { previewSelection = true; },
+  getPromotingChat: () => promotingChat,
+  setPromotingChat: value => { promotingChat = value; },
+  updatePromoteButtonVisibility,
+  updateSelection,
+  switchTab,
+  createMiniCard,
+  buildFromChatSource,
+});
+
+chatController = createChatController({
+  $,
+  state,
+  element,
+  actionButton,
+  copyButton,
+  clearElement,
+  apiGet,
+  apiPost,
+  readEvents,
+  showToast,
+  reportError,
+  openDocument,
+  citationRow,
+  answerMarkdown,
+  formatAnswerForCopy,
+  appendUsageBar,
+  renderGraphPanel,
+  renderReceiptsInspector,
+  updatePromoteButtonVisibility,
+  refreshConversations,
+  switchTab,
+  destroyMiniLooms,
+  restoreMiniCards,
+  chatLoomCards,
+  nearChatBottom,
+  reducedMotion,
+});
+
+ingestController = createIngestController({
+  $,
+  state,
+  element,
+  actionButton,
+  clearElement,
+  apiGet,
+  apiPost,
+  readEvents,
+  showToast,
+  reportError,
+  openDocument,
+  switchTab,
+  setIngestStage,
+  ingestLabel,
+  setStatusBadge,
+  boardOptions,
+  updateSelection,
+  updatePromoteButtonVisibility,
+  renderGraphPanel,
+  refreshGraph,
+  refreshFiles,
+  refreshRawBoard,
+  refreshRuns,
+  refreshRetrievalStatus,
+  runWikiLint,
+  createKnowledgeLoom,
+  ingestLoom,
+  pipelineDeck,
+  visibleMiniLooms,
+  chatLoomCards,
+  setPreviewSelection: value => { previewSelection = value; },
+  getPromotingChat: () => promotingChat,
+  runIngestProxy: (...args) => runIngest(...args),
+});
+
 const panelToggleSetters = {};
+let panelResizers = null;
 for (const [id, className, inverted] of [
   ["toggle-left-panel-btn", "left-collapsed", true],
   ["toggle-right-panel-btn", "right-collapsed", true],
@@ -4226,178 +2299,22 @@ for (const [id, className, inverted] of [
   try { setPanel(localStorage.getItem(prefName) === "true"); } catch { setPanel(false); }
   button.addEventListener("click", () => {
     const active = !shell.classList.contains(className);
-    if (className === "wide-panels") resetCustomPanelWidths({ persist: true });
+    if (className === "wide-panels") panelResizers?.resetCustomPanelWidths({ persist: true });
     panelToggleSetters[className](active, true);
     if (className === "right-collapsed" || className === "wide-panels") {
-      requestAnimationFrame(() => refreshGraphAfterResize());
+      requestAnimationFrame(() => panelResizers?.refreshGraphAfterResize());
     }
   });
 }
 
-const customPanelWidths = { left: null, right: null };
-const panelHandles = { left: $("resize-left-handle"), right: $("resize-right-handle") };
-const panelNodes = { left: $("library"), right: $("inspector") };
-
-let customWidthRuleIndex = -1;
-
-function layoutStyleSheet() {
-  for (const sheet of document.styleSheets || []) {
-    try {
-      if (sheet.href && new URL(sheet.href, location.href).pathname.endsWith("/styles.css")) {
-        void sheet.cssRules;
-        return sheet;
-      }
-    } catch { /* Ignore unreadable stylesheets. */ }
-  }
-  return null;
-}
-
-function syncCustomPanelWidthRule() {
-  const sheet = layoutStyleSheet();
-  if (!sheet) return;
-  if (customWidthRuleIndex >= 0 && customWidthRuleIndex < sheet.cssRules.length) {
-    sheet.deleteRule(customWidthRuleIndex);
-    customWidthRuleIndex = -1;
-  }
-  const declarations = [];
-  if (customPanelWidths.left !== null) declarations.push(`--left-custom-width:${customPanelWidths.left}px`);
-  if (customPanelWidths.right !== null) declarations.push(`--right-custom-width:${customPanelWidths.right}px`);
-  if (declarations.length) {
-    customWidthRuleIndex = sheet.insertRule(`#studio-shell{${declarations.join(";")}}`, sheet.cssRules.length);
-  }
-}
-
-function refreshGraphAfterResize() {
-  if ($("inspector-graph-view")?.classList.contains("active") && (state.knowledgeGraph.nodes.length || state.ingestGraph)) {
-    renderGraphPanel();
-  }
-}
-
-function activePanelWidth(side) {
-  const shell = $("studio-shell");
-  if (shell.classList.contains(`${side}-collapsed`)) return 0;
-  if (customPanelWidths[side] !== null) return customPanelWidths[side];
-  return panelNodes[side]?.getBoundingClientRect().width || PANEL_RESIZE_BOUNDS[side].min;
-}
-
-function activeResizerCount() {
-  const shell = $("studio-shell");
-  return (shell.classList.contains("left-collapsed") ? 0 : 1) + (shell.classList.contains("right-collapsed") ? 0 : 1);
-}
-
-function applyCustomPanelWidth(side, width, { persist = false } = {}) {
-  const shell = $("studio-shell");
-  const spec = PANEL_RESIZE_BOUNDS[side];
-  const handle = panelHandles[side];
-  const prefName = LAYOUT_STORAGE_PREFIX + spec.suffix;
-  if (width === null || width === undefined) {
-    customPanelWidths[side] = null;
-    syncCustomPanelWidthRule();
-    handle?.removeAttribute("aria-valuenow");
-    if (persist) {
-      try { localStorage.removeItem(prefName); } catch { /* Ignore storage errors. */ }
-    }
-    return null;
-  }
-  const other = side === "left" ? "right" : "left";
-  const clamped = clampPanelWidth(side, width, shell.clientWidth || window.innerWidth, activePanelWidth(other), activeResizerCount());
-  if (clamped === null) return null;
-  customPanelWidths[side] = clamped;
-  syncCustomPanelWidthRule();
-  handle?.setAttribute("aria-valuenow", String(clamped));
-  if (persist) {
-    try { localStorage.setItem(prefName, String(clamped)); } catch { /* Ignore storage errors. */ }
-  }
-  return clamped;
-}
-
-function resetCustomPanelWidths({ persist = false } = {}) {
-  applyCustomPanelWidth("left", null, { persist });
-  applyCustomPanelWidth("right", null, { persist });
-}
-
-for (const side of ["left", "right"]) {
-  const spec = PANEL_RESIZE_BOUNDS[side];
-  let saved = null;
-  try { saved = localStorage.getItem(LAYOUT_STORAGE_PREFIX + spec.suffix); } catch { saved = null; }
-  if (saved !== null && saved !== "") {
-    applyCustomPanelWidth(side, Number(saved), { persist: false });
-  }
-  const handle = panelHandles[side];
-  if (!handle) continue;
-
-  handle.addEventListener("pointerdown", event => {
-    const shell = $("studio-shell");
-    if (event.button !== 0 || !matchMedia("(min-width: 901px)").matches || shell.classList.contains(`${side}-collapsed`)) return;
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = panelNodes[side].getBoundingClientRect().width;
-    let moved = false;
-    shell.classList.add("is-resizing");
-    handle.classList.add("dragging");
-    try { handle.setPointerCapture?.(event.pointerId); } catch { /* Fallback to window listeners. */ }
-
-    function onMove(moveEvent) {
-      const delta = side === "left" ? moveEvent.clientX - startX : startX - moveEvent.clientX;
-      if (Math.abs(delta) > 1 && shell.classList.contains("wide-panels")) {
-        panelToggleSetters["wide-panels"]?.(false, true);
-      }
-      moved = true;
-      applyCustomPanelWidth(side, startWidth + delta, { persist: false });
-    }
-
-    function onFinish(endEvent) {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onFinish);
-      window.removeEventListener("pointercancel", onFinish);
-      shell.classList.remove("is-resizing");
-      handle.classList.remove("dragging");
-      try { handle.releasePointerCapture?.(endEvent.pointerId); } catch { /* Ignore capture release errors. */ }
-      if (moved && customPanelWidths[side] !== null) {
-        applyCustomPanelWidth(side, customPanelWidths[side], { persist: true });
-        if (side === "right") refreshGraphAfterResize();
-      }
-    }
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onFinish);
-    window.addEventListener("pointercancel", onFinish);
-  });
-
-  handle.addEventListener("dblclick", () => {
-    applyCustomPanelWidth(side, null, { persist: true });
-    if (side === "right") requestAnimationFrame(() => refreshGraphAfterResize());
-  });
-
-  handle.addEventListener("keydown", event => {
-    const shell = $("studio-shell");
-    if (!matchMedia("(min-width: 901px)").matches || shell.classList.contains(`${side}-collapsed`)) return;
-    if (event.key === "Home" || event.key === "Enter") {
-      event.preventDefault();
-      applyCustomPanelWidth(side, null, { persist: true });
-      if (side === "right") requestAnimationFrame(() => refreshGraphAfterResize());
-      return;
-    }
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    event.preventDefault();
-    const step = event.shiftKey ? 48 : 16;
-    const grow = (side === "left" && event.key === "ArrowRight") || (side === "right" && event.key === "ArrowLeft");
-    if (shell.classList.contains("wide-panels")) panelToggleSetters["wide-panels"]?.(false, true);
-    const current = panelNodes[side].getBoundingClientRect().width;
-    applyCustomPanelWidth(side, current + (grow ? step : -step), { persist: true });
-    if (side === "right") refreshGraphAfterResize();
-  });
-}
-
-let resizeClampFrame = 0;
-window.addEventListener("resize", () => {
-  if (resizeClampFrame) return;
-  resizeClampFrame = requestAnimationFrame(() => {
-    resizeClampFrame = 0;
-    if (!matchMedia("(min-width: 901px)").matches) return;
-    if (customPanelWidths.left !== null) applyCustomPanelWidth("left", customPanelWidths.left, { persist: false });
-    if (customPanelWidths.right !== null) applyCustomPanelWidth("right", customPanelWidths.right, { persist: false });
-  });
+panelResizers = setupPanelResizers({
+  $,
+  state,
+  layoutStoragePrefix: LAYOUT_STORAGE_PREFIX,
+  panelResizeBounds: PANEL_RESIZE_BOUNDS,
+  clampPanelWidth,
+  panelToggleSetters,
+  renderGraphPanel,
 });
 
 for (const button of $("lint-filter-bar").children) {
@@ -4415,23 +2332,7 @@ $("tab-ingest").addEventListener("click", () => {
 $("tab-email").addEventListener("click", () => {
   if (!$("tab-email").disabled) switchTab("email");
 });
-$("email-refresh-folders-btn").addEventListener("click", () => void loadOutlookFolders());
-$("email-folder-select").addEventListener("change", updateEmailControls);
-$("email-query-form").addEventListener("submit", event => void loadOutlookMessages(event));
-$("email-select-new-btn").addEventListener("click", () => {
-  state.emailSelected = new Set(state.emailMessages.filter(m => !m.alreadyExported).map(m => m.dedupKey));
-  renderEmailMessageList();
-});
-$("email-select-all-btn").addEventListener("click", () => {
-  state.emailSelected = new Set(state.emailMessages.map(m => m.dedupKey));
-  renderEmailMessageList();
-});
-$("email-clear-selection-btn").addEventListener("click", () => {
-  state.emailSelected.clear();
-  renderEmailMessageList();
-});
-$("email-export-btn").addEventListener("click", () => void exportSelectedEmails(false));
-$("email-export-wiki-btn").addEventListener("click", () => void exportSelectedEmails(true));
+outlookController.bindEvents();
 $("file-filter").addEventListener("input", () => {
   ++fileListRequest;
   clearTimeout(fileFilterTimer);
@@ -4446,32 +2347,17 @@ $("files-next").addEventListener("click", () => refreshFiles(state.filePage.next
 $("refresh-files-btn").addEventListener("click", () => refreshFiles().catch(reportError));
 $("refresh-runs-btn").addEventListener("click", () => refreshRuns().catch(reportError));
 
-function newConversation() {
-  destroyMiniLooms();
-  ++chatRequest;
-  state.activeAbort?.abort();
-  state.isStreaming = false;
-  state.activeScanPaths.clear();
-  state.activeConversationId = null;
-  updatePromoteButtonVisibility();
-  renderConversationList();
-  switchTab("chat");
-  renderChatOpening();
-  $("stream-status").classList.add("hidden");
-  $("chat-input").focus();
-  renderReceiptsInspector([]);
-}
 $("new-chat-btn").addEventListener("click", newConversation);
 $("delete-dialog").addEventListener("close", () => {
-  if ($("delete-dialog").returnValue === "delete") deleteConversation(deleteTarget);
+  if ($("delete-dialog").returnValue === "delete") deleteConversation();
 });
 $("upload-raw-btn").addEventListener("click", () => $("raw-file-upload").click());
 $("upload-folder-btn").addEventListener("click", () => $("raw-folder-upload").click());
 for (const id of ["raw-file-upload", "raw-folder-upload"]) {
   $(id).addEventListener("change", ({ target }) => {
-    const files = pickedFiles(target.files);
+    const files = intakeController.pickedFiles(target.files);
     target.value = "";
-    if (files.length) void uploadCollectedFiles(() => files);
+    if (files.length) void intakeController.uploadCollectedFiles(() => files);
   });
 }
 
@@ -4486,15 +2372,16 @@ for (const type of ["dragenter", "dragover", "dragleave", "drop"]) {
       dragDepth = 0;
       dropzone.classList.remove("is-dragover");
       if (transfer.files.length || transfer.items?.length) {
-        void uploadCollectedFiles(failures => droppedFiles(transfer, failures));
+        void intakeController.uploadCollectedFiles(failures => intakeController.droppedFiles(transfer, failures));
       }
     } else if (type === "dragleave") {
       dragDepth = Math.max(0, dragDepth - 1);
       if (!dragDepth) dropzone.classList.remove("is-dragover");
     } else if (transfer.types.includes("Files")) {
-      transfer.dropEffect = intakeBusy ? "none" : "copy";
+      const busy = intakeController.isBusy();
+      transfer.dropEffect = busy ? "none" : "copy";
       if (type === "dragenter") dragDepth++;
-      dropzone.classList.toggle("is-dragover", !intakeBusy);
+      dropzone.classList.toggle("is-dragover", !busy);
     }
   });
 }
@@ -4507,8 +2394,8 @@ $("import-folder-btn").addEventListener("click", () => {
 for (const id of ["import-folder-close", "import-folder-cancel"]) {
   $(id).addEventListener("click", () => $("import-folder-dialog").close());
 }
-$("pick-import-folder-btn").addEventListener("click", pickImportFolder);
-$("import-folder-form").addEventListener("submit", importLocalFolder);
+$("pick-import-folder-btn").addEventListener("click", () => void intakeController.pickImportFolder());
+$("import-folder-form").addEventListener("submit", event => void intakeController.importLocalFolder(event));
 $("import-folder-dialog").addEventListener("cancel", event => {
   if ($("import-folder-submit").disabled) event.preventDefault();
 });
@@ -4757,7 +2644,8 @@ $("doc-raw-btn").addEventListener("click", () => setReaderMode("raw"));
 $("doc-original-btn").addEventListener("click", () => setReaderMode("original"));
 $("doc-excerpt-pdf").addEventListener("click", () => setReaderMode("original"));
 $("doc-open-native-btn").addEventListener("click", () => {
-  if (originalFile?.path) openNative(originalFile.path).catch(reportError);
+  const file = readerController?.getOriginalFile();
+  if (file?.path) openNative(file.path).catch(reportError);
 });
 $("document-dialog").addEventListener("close", () => {
   if ($("document-dialog").open) return;
@@ -4776,7 +2664,7 @@ new MutationObserver(() => {
   syncTruss();
 }).observe($("studio-intro"), { attributes: true, attributeFilter: ["hidden", "inert"] });
 document.addEventListener("visibilitychange", syncTruss);
-window.addEventListener("pagehide", () => { disposeTruss?.(); disposeTruss = null; });
+window.addEventListener("pagehide", () => chatController?.disposeTruss());
 window.addEventListener("pageshow", syncTruss);
 reducedMotion.addEventListener("change", syncTruss);
 renderChatOpening();
