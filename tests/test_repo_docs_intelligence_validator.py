@@ -1023,6 +1023,12 @@ source_of_truth: true
 
         self.assertEqual(report.errors, [])
 
+    def test_reference_link_with_angle_delimiters_preserves_spaces(self) -> None:
+        self.assertEqual(
+            self.validator.scan_local_markdown_links('[guide]: <./my guide.md> "Guide"'),
+            ["./my guide.md"],
+        )
+
     def test_wiki_link_scan_checks_nested_lists_and_nested_labels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1172,6 +1178,36 @@ source_of_truth: true
         self.assertEqual(returncode, 1)
         codes = {issue["code"] for issue in payload["errors"]}
         self.assertIn("finalize.impact_summary_changed_files_missing", codes)
+
+    def test_finalize_receipt_write_failure_returns_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.copy_complete_fixture(root)
+            changed_files = root / "changed-files.txt"
+            changed_files.write_text("wiki/_meta/log.md\n", encoding="utf-8")
+            impact_path = root / "docs" / "IMPACT_SUMMARY.md"
+            impact_path.write_text(
+                impact_path.read_text(encoding="utf-8").replace(
+                    "- Created the unified memory profile fixture.",
+                    "- Updated `wiki/_meta/log.md`.",
+                ),
+                encoding="utf-8",
+            )
+            receipt = root / "state" / "receipt.json"
+            receipt.mkdir(parents=True)
+
+            returncode, payload = self.run_validator_command(
+                root, "--changed-files", str(changed_files),
+                "--receipt", str(receipt), "--finalize",
+            )
+
+            self.assertEqual(returncode, 1)
+            self.assertEqual(payload["finalize"]["status"], "failed")
+            self.assertEqual(
+                [issue["code"] for issue in payload["errors"]],
+                ["finalize.receipt_write_failed"],
+            )
+            self.assertEqual(list(receipt.parent.iterdir()), [receipt])
 
     def test_impact_summary_path_coverage_is_exact_and_rejects_placeholders(
         self,
@@ -1604,6 +1640,65 @@ source_of_truth: true
                 [issue["code"] for issue in report.warnings], ["drift.docs_sync_missing"]
             )
 
+    def test_changed_test_files_do_not_trigger_entrypoint_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "repo-map").mkdir(parents=True)
+            changed = root / "changed-files.txt"
+            for test_path in ("tests/test_repo_docs_cli.py", "test/main.py", "scripts/test_imports.py"):
+                with self.subTest(path=test_path):
+                    changed.write_text(f"{test_path}\n", encoding="utf-8")
+                    report = self.validator.ValidationReport(root)
+                    self.validator.validate_changed_files(root, changed, report)
+                    codes = {issue["code"] for issue in report.warnings}
+                    self.assertNotIn("drift.current_state_missing", codes)
+                    self.assertNotIn("drift.repo_map_entrypoints_missing", codes)
+
+    def test_finalize_reports_invalid_changes_and_fingerprints_only_repo_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            outside = root.parent / "outside.txt"
+            outside.write_text("outside fixture\n", encoding="utf-8")
+            (root / "inside.txt").write_text("inside fixture\n", encoding="utf-8")
+            changed = root / "changed-files.txt"
+            changed.write_text(
+                f"inside.txt\n../outside.txt\n{outside.as_posix()}\nC:outside.txt\n",
+                encoding="utf-8",
+            )
+
+            returncode, payload = self.run_validator_command(
+                root, "--changed-files", str(changed), "--finalize",
+            )
+
+            self.assertEqual(returncode, 1)
+            self.assertIn("drift.changed_files_invalid", {issue["code"] for issue in payload["errors"]})
+            self.assertEqual(payload["finalize"]["changed_file_count"], 1)
+            self.assertEqual(
+                payload["finalize"]["state_fingerprint"],
+                self.validator.state_fingerprint(root, ["inside.txt"]),
+            )
+
+    def test_fingerprint_ignores_paths_under_outside_symlink_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            outside = root.parent / "outside"
+            outside.mkdir()
+            (outside / "fixture.txt").write_text("outside fixture\n", encoding="utf-8")
+            try:
+                (root / "external").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("symlink privilege unavailable on Windows")
+                raise
+
+            expected = self.validator.state_fingerprint(root, [])
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("external file was read")):
+                self.assertEqual(
+                    self.validator.state_fingerprint(root, ["external/fixture.txt"]), expected,
+                )
+
     def test_legacy_dependency_scan_prunes_build_and_hidden_directories(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / ".fixture"
@@ -1834,6 +1929,35 @@ source_of_truth: true
 
         self.assertEqual(status, "ok")
         self.assertEqual(observed, {"inside.txt"})
+
+    def test_git_coverage_excludes_default_list_alias_only_under_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            default_list = root / self.validator.DEFAULT_CHANGED_LIST
+            default_list.parent.mkdir(parents=True)
+            temporary_list = root.parent / "changed-list.txt"
+            temporary_list.write_text("guide.md\n", encoding="utf-8")
+            for target, expected in (
+                ("state/local-list.txt", []),
+                ("extra.md", ["finalize.changed_files_incomplete"]),
+            ):
+                with self.subTest(target=target):
+                    default_list.unlink(missing_ok=True)
+                    (root / target).touch()
+                    try:
+                        default_list.symlink_to(root / target)
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 1314:
+                            self.skipTest("symlink privilege unavailable on Windows")
+                        raise
+                    report = self.validator.ValidationReport(root)
+                    observed = {"guide.md", target, self.validator.DEFAULT_CHANGED_LIST}
+                    with patch.object(self.validator, "collect_git_changed_files", return_value=(observed, "ok")):
+                        self.validator.validate_git_changed_file_coverage(
+                            root, ["guide.md"], temporary_list,
+                            root / self.validator.DEFAULT_FINALIZE_RECEIPT, report,
+                        )
+                    self.assertEqual([issue["code"] for issue in report.errors], expected)
 
 
 if __name__ == "__main__":

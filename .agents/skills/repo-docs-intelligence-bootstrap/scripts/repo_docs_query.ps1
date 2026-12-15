@@ -72,16 +72,20 @@ if ($null -eq $sqliteCommand) {
 }
 
 $utf8 = [Text.UTF8Encoding]::new($false)
+$initPath = if ([IO.Path]::DirectorySeparatorChar -eq '\') { "NUL" } else { "/dev/null" }
 
 function Invoke-ReadOnlySqlite([string]$SqlScript) {
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $sqliteCommand.Source
     if ($startInfo.PSObject.Properties["ArgumentList"]) {
+        $startInfo.ArgumentList.Add("-batch")
+        $startInfo.ArgumentList.Add("-init")
+        $startInfo.ArgumentList.Add($initPath)
         $startInfo.ArgumentList.Add("-readonly")
         $startInfo.ArgumentList.Add($databasePath)
     } else {
         # A Windows file path cannot contain double quotes or end in a separator.
-        $startInfo.Arguments = '-readonly "{0}"' -f $databasePath
+        $startInfo.Arguments = '-batch -init {0} -readonly "{1}"' -f $initPath, $databasePath
     }
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -126,7 +130,7 @@ function Invoke-ReadOnlySqlite([string]$SqlScript) {
     }
 }
 
-$schema = Invoke-ReadOnlySqlite "SELECT value FROM index_metadata WHERE key = 'schema_version';`n"
+$schema = Invoke-ReadOnlySqlite ".headers off`n.mode list`nSELECT value FROM index_metadata WHERE key = 'schema_version';`n"
 if ($schema.ExitCode -ne 0) {
     throw "repo docs query error: derived index is malformed; run rebuild"
 }
@@ -159,6 +163,14 @@ if ($queryResult.ExitCode -ne 0) {
     exit 2
 }
 $output = $queryResult.Output.TrimEnd()
+try {
+    $payload = ConvertFrom-Json -InputObject $output
+} catch {
+    throw "repo docs query error: native SQLite returned invalid JSON"
+}
+if ($payload -isnot [PSCustomObject]) {
+    throw "repo docs query error: native SQLite returned invalid JSON"
+}
 if ([Console]::IsOutputRedirected -and [Console]::OutputEncoding.CodePage -ne $utf8.CodePage) {
     # Preserve Unicode JSON values when a legacy host encodes redirected output.
     $output = [regex]::Replace($output, '[^\x00-\x7F]', {
@@ -167,7 +179,7 @@ if ([Console]::IsOutputRedirected -and [Console]::OutputEncoding.CodePage -ne $u
     })
 }
 Write-Output $output
-$payload = $output | ConvertFrom-Json
 if ($null -ne $payload.error) {
     exit 2
 }
+exit 0

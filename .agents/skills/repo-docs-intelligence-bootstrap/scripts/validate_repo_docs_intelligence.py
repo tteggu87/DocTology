@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from collections import Counter
 from collections.abc import Callable
@@ -88,6 +89,7 @@ NEGATING_HINTS = (
 )
 FINALIZE_RECEIPT_VERSION: Final = 1
 DEFAULT_FINALIZE_RECEIPT: Final = "state/repo_docs_finalize.json"
+DEFAULT_CHANGED_LIST: Final = "state/repo-docs-changed.txt"
 HARNESS_SUMMARY_PATH: Final = "state/repo_docs_harness_last.json"
 PLACEHOLDER_PREFIXES: Final = ("list ", "record ", "describe ", "replace ")
 PLACEHOLDER_VALUES: Final = {"todo", "tbd", "n/a", "na", "placeholder", "replace me"}
@@ -475,14 +477,11 @@ def markdown_inline_destinations(text: str) -> list[str]:
 
 
 def markdown_reference_destinations(text: str) -> list[str]:
-    destinations: list[str] = []
     pattern = re.compile(
-        r"^[ \t]{0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(?:<([^>\n]+)>|([^\s]+))",
+        r"^[ \t]{0,3}\[(?!\^)[^\]\n]+\]:[ \t]*(<[^>\n]+>|[^\s]+)",
         re.MULTILINE,
     )
-    for match in pattern.finditer(text):
-        destinations.append(match.group(1) or match.group(2))
-    return destinations
+    return pattern.findall(text)
 
 
 def scan_local_markdown_links(text: str) -> list[str]:
@@ -2049,6 +2048,47 @@ def validate_wiki_memory(repo_root: Path, report: ValidationReport) -> None:
             )
 
 
+def is_test_path(path: str) -> bool:
+    parts = Path(path).parts
+    stem = Path(path).stem
+    return (
+        bool({"test", "tests", "__tests__"}.intersection(parts[:-1]))
+        or stem.startswith("test_")
+        or stem.endswith(("_test", ".test", ".spec"))
+    )
+
+
+def is_entrypoint_path(path: str) -> bool:
+    return not is_test_path(path) and (
+        path.startswith(("scripts/", "bin/"))
+        or Path(path).name in {
+            "cli.py", "main.py", "serve.py", "server.py", "app.py",
+            "pyproject.toml", "package.json", "Cargo.toml",
+        }
+    )
+
+
+def repo_change_path(repo_root: Path, value: str) -> Path | None:
+    """Resolve parents within the repo while preserving a final symlink entry."""
+    path = Path(value)
+    if (
+        value.startswith("/") or re.match(r"^[A-Za-z]:", value) or "\0" in value
+        or ".." in path.parts or path.as_posix() != value or "/./" in f"/{value}/"
+    ):
+        return None
+    try:
+        parent = (repo_root / path.parent).resolve()
+        if not parent.is_relative_to(repo_root):
+            return None
+        candidate = parent / path.name
+        if candidate.is_symlink():
+            return candidate
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return None
+    return resolved if resolved.is_relative_to(repo_root) else None
+
+
 def validate_changed_files(
     repo_root: Path,
     changed_files_path: Path | None,
@@ -2089,14 +2129,8 @@ def validate_changed_files(
         )
         return []
 
-    def is_normalized_repo_path(value: str) -> bool:
-        if Path(value).is_absolute() or re.match(r"^[A-Za-z]:/", value):
-            return False
-        if ".." in Path(value).parts or value.startswith("./") or "//" in value:
-            return False
-        return Path(value).as_posix() == value and "/./" not in f"/{value}/"
-
-    invalid = sorted({path for path in changed if not is_normalized_repo_path(path)})
+    resolved_root = repo_root.resolve()
+    invalid = sorted({path for path in changed if repo_change_path(resolved_root, path) is None})
     if invalid:
         report.add_error(
             "drift.changed_files_invalid",
@@ -2114,7 +2148,7 @@ def validate_changed_files(
             + ".",
             changed_files_path,
         )
-    changed = sorted(set(changed))
+    changed = sorted(set(changed).difference(invalid))
 
     canonical_repo_memory_changed = any(
         path.startswith(("docs/", "intelligence/")) or path == "AGENTS.md"
@@ -2132,11 +2166,7 @@ def validate_changed_files(
             repo_root,
         )
 
-    entrypoint_names = ("cli.py", "main.py", "serve.py", "server.py", "app.py")
-    entrypoint_changed = any(
-        path.endswith(entrypoint_names) or path.startswith(("scripts/", "bin/"))
-        for path in changed
-    )
+    entrypoint_changed = any(is_entrypoint_path(path) for path in changed)
     if entrypoint_changed and "docs/CURRENT_STATE.md" not in changed:
         report.add_warning(
             "drift.current_state_missing",
@@ -2282,8 +2312,11 @@ def validate_finalize_contract(
 
 def state_fingerprint(repo_root: Path, changed: list[str]) -> str:
     files: list[dict[str, str]] = []
+    resolved_root = repo_root.resolve()
     for relative in changed:
-        path = repo_root / relative
+        path = repo_change_path(resolved_root, relative)
+        if path is None:
+            continue
         if path.is_symlink():
             digest = (
                 "symlink:"
@@ -2306,7 +2339,7 @@ def state_fingerprint(repo_root: Path, changed: list[str]) -> str:
                     check=False,
                 )
                 status = subprocess.run(
-                    ["git", "-C", str(path), "status", "--porcelain=v2", "-z"],
+                    ["git", "--no-optional-locks", "-C", str(path), "status", "--porcelain=v2", "-z"],
                     capture_output=True,
                     check=False,
                 )
@@ -2369,6 +2402,7 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
         tracked = subprocess.run(
             [
                 "git",
+                "--no-optional-locks",
                 "-C",
                 str(repo_root),
                 "diff",
@@ -2386,6 +2420,7 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
             tracked = subprocess.run(
                 [
                     "git",
+                    "--no-optional-locks",
                     "-C",
                     str(repo_root),
                     "diff",
@@ -2402,6 +2437,7 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
         untracked = subprocess.run(
             [
                 "git",
+                "--no-optional-locks",
                 "-C",
                 str(repo_root),
                 "ls-files",
@@ -2444,12 +2480,19 @@ def validate_git_changed_file_coverage(
                 repo_root,
             )
         return
-    exclusions = {HARNESS_SUMMARY_PATH}
+    exclusions = {HARNESS_SUMMARY_PATH, DEFAULT_CHANGED_LIST}
+    resolved_root = repo_root.resolve()
+    try:
+        default_list = (resolved_root / DEFAULT_CHANGED_LIST).resolve()
+        if resolved_root / "state" in default_list.parents:
+            exclusions.add(default_list.relative_to(resolved_root).as_posix())
+    except (OSError, RuntimeError):
+        pass
     for path in (changed_files_path, receipt_path):
         if path is None:
             continue
         try:
-            exclusions.add(path.resolve().relative_to(repo_root.resolve()).as_posix())
+            exclusions.add(path.resolve().relative_to(resolved_root).as_posix())
         except ValueError:
             pass
     observed -= exclusions
@@ -2474,6 +2517,17 @@ def validate_git_changed_file_coverage(
         )
 
 
+def atomic_replace(src: Path, dst: Path) -> None:
+    if os.name == "nt":
+        for delay in (0.02, 0.04, 0.08, 0.16):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                time.sleep(delay)
+    os.replace(src, dst)
+
+
 def write_finalize_receipt(
     receipt_path: Path, changed: list[str], fingerprint: str
 ) -> None:
@@ -2485,17 +2539,17 @@ def write_finalize_receipt(
         "changed_files": changed,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
+    handle = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=receipt_path.parent,
         prefix=f".{receipt_path.name}.", delete=False,
-    ) as handle:
-        temporary = Path(handle.name)
-        try:
+    )
+    temporary = Path(handle.name)
+    try:
+        with handle:
             handle.write(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
-            handle.close()
-            temporary.replace(receipt_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_replace(temporary, receipt_path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def verify_finalize_receipt(
@@ -2666,8 +2720,17 @@ def main(argv: list[str] | None = None) -> int:
                         "failed" if report.errors else "verified"
                     )
                 else:
-                    write_finalize_receipt(receipt_path, changed, fingerprint)
-                    report.finalize["status"] = "written"
+                    try:
+                        write_finalize_receipt(receipt_path, changed, fingerprint)
+                    except OSError as exc:
+                        report.add_error(
+                            "finalize.receipt_write_failed",
+                            f"Finalize receipt could not be written: {exc}",
+                            receipt_path,
+                        )
+                        report.finalize["status"] = "failed"
+                    else:
+                        report.finalize["status"] = "written"
 
     if args.format == "json":
         print(report.as_json())

@@ -21,6 +21,8 @@ outside `wiki/`, performs one optional retrieval refresh, and certifies the same
 unchanged corpus snapshot.
 
 Install all three with `python3 scripts/manage_skills.py install`. Copying only a `SKILL.md` is unsupported because bootstrap and Repo Docs depend on sibling scripts, assets, references, or eval fixtures.
+Use `install --dry-run` to check synchronization. If replacement and rollback
+both fail, the installer reports where it kept the previous copy.
 
 ## Generated vault search
 
@@ -134,10 +136,12 @@ python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . drift
 ```
 
 For a full gate, run `gate --finalize` and then `gate --verify-finalized` after
-the last edit. The CLI can derive the exact changed-file list from Git. To
+the last edit. Receipt verification skips the harness and derives any implicit
+changed-file list in temporary storage outside the repository. To
 integrate project checks, adapt the [harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
-to `intelligence/policies/harness.yaml`. Bootstrap leaves this choice to each
-project. See the [command table and exit codes](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+to `intelligence/policies/harness.yaml`. Paths must resolve within the repository.
+Checks inherit the current shell environment and have process-tree timeouts and
+redacted output. See the [command table and harness schema](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
 
 The compact [Repo Docs AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
 sets the reading budget and authority order in one root router. Fill its
@@ -145,7 +149,8 @@ verification harness with the target project's test, lint, and benchmark command
 Fast path uses focused checks and read-only validation for isolated edits and
 discovery. Full gate covers changes to structure, entrypoints, or contracts and
 milestone closeout. Update the impact summary and wiki log, then run `--finalize`
-and `--verify-finalized` after the last edit with the same exact `--changed-files` list.
+and `--verify-finalized` after the last edit. If passing `--changed-files`, use
+the same exact list for both commands.
 The [14 evaluations](../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
 include Fast path restraint and canonical-first correction of stale configuration defaults.
 
@@ -172,10 +177,12 @@ unavailable, or stale. Tree leaves never become a second coverage ledger.
 Repo Docs ships a portable Python CLI, POSIX and PowerShell native SQLite
 readers, and shared search and traversal SQL. The `repo_docs_query.ps1` reader
 passes parameters to `sqlite3.exe` over UTF-8 stdin, preserving Korean text and
-quotes on Windows PowerShell 5.1. Both `search` and `search-batch`
+quotes on Windows PowerShell 5.1. It bypasses the user's SQLite startup file and
+checks the command exit code and JSON before emitting results. Both `search` and `search-batch`
 in `repo_docs_retrieval.py` support `--mode literal|terms`. The default `terms`
 mode uses token search. The `literal` mode matches the native SQLite readers'
 trigram and token fallback behavior. Use `status` for a quick freshness check,
 reopen canonical Markdown for search and traversal candidates, and use `doctor`
-for exact content and integrity checks. Use `rebuild --no-trigram` to retain
+for exact content and integrity checks. Rebuild skips Markdown symlinks outside
+the repository. Use `rebuild --no-trigram` to retain
 compact token FTS for storage-sensitive corpora.

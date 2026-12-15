@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -164,6 +165,13 @@ class RepoDocsCliTests(unittest.TestCase):
         impossible = self.envelope(self.run_cli("orient", "--max-chars", "1", code=2), "orient", "[R]")
         self.assertEqual(impossible["error"]["code"], "max_chars_too_small")
 
+    def test_common_flags_do_not_displace_missing_command_option_values(self) -> None:
+        missing = self.envelope(
+            self.run_cli("orient", "--task", "--repo-root", ".", "docs", code=2), "orient", "[R]",
+        )
+        self.assertIn("argument --task: expected one argument", missing["error"]["message"])
+        self.envelope(self.run_cli("orient", "--task=--repo-root", root_first=False), "orient", "[R]")
+
     def test_windows_next_actions_use_cmd_commands(self) -> None:
         agents = self.write("한글 작업/AGENTS.md", "# Agent instructions\n")
         orient_args = argparse.Namespace(log_entries=0, task=None, search_limit=0, paths=None)
@@ -273,6 +281,16 @@ class RepoDocsCliTests(unittest.TestCase):
                 self.assertTrue(self.envelope(limited, "orient", "[R]")["diagnostics"]["truncated"])
         self.assertEqual(self.snapshot(), before)
 
+    def test_orient_excludes_superseded_and_rejected_adrs(self) -> None:
+        for index, status in enumerate(("accepted", "Superseded", "REJECTED", "proposed"), 1):
+            decision = f"ADR-{index:04}"
+            self.write(
+                f"docs/adr/{decision}.md",
+                f"---\ndecision_id: {decision}\ndecision_status: {status}\n---\n# Decision\n",
+            )
+        data = self.envelope(self.run_cli("orient"), "orient", "[R]")["data"]
+        self.assertEqual([row["decision_id"] for row in data["active_adrs"]], ["ADR-0001", "ADR-0004"])
+
     def test_impact_classifies_git_and_normalizes_changed_list(self) -> None:
         self.write("src/feature.py", "VALUE = 1\n")
         self.write("src/second.py", "VALUE = 1\n")
@@ -363,11 +381,31 @@ class RepoDocsCliTests(unittest.TestCase):
             handle.write("- [extra](../../extra)\n- `bin/`\n")
         current = self.root / "docs/CURRENT_STATE.md"
         with current.open("a", encoding="utf-8") as handle:
-            handle.write("\nLive transitional support uses `legacy_live.py`.\n")
+            handle.write(registrations + "\nLive transitional support uses `legacy_live.py`.\n")
         cleared = self.envelope(self.run_cli("drift", "--include-tests"), "drift", "[R]")["data"]
         for category in ("undocumented_entrypoints", "unresolved_entrypoints", "ghost_references",
                          "unmapped_directories", "unrecorded_live_legacy"):
             self.assertEqual(cleared[category], [], category)
+
+    def test_drift_requires_each_entrypoint_surface_and_checks_reference_definitions(self) -> None:
+        self.write("pyproject.toml", '[project.scripts]\npy-tool = "src.feature:run"\n')
+        self.write("src/feature.py", "def run():\n    return 0\n")
+        self.write("docs/with spaces.md", "# Existing destination\n")
+        self.write(
+            "docs/CURRENT_STATE.md",
+            "# Current state\n\n- `py-tool` = `src.feature:run`\n\n"
+            "[broken]: ./missing.md\n[valid]: <./with spaces.md>\n\n"
+            "- > ```md\n  > [nested]: ./ignore-me.md\n  > ```\n",
+        )
+        mapping = self.write("docs/repo-map/ENTRYPOINTS.md", "# Entrypoints\n")
+        data = self.envelope(self.run_cli("drift", code=3), "drift", "[R]")["data"]
+        entry, = data["undocumented_entrypoints"]
+        self.assertEqual(entry["name"], "py-tool")
+        self.assertEqual(entry["missing_from"], ["docs/repo-map/ENTRYPOINTS.md"])
+        self.assertEqual(data["ghost_references"], [{"source": "docs/CURRENT_STATE.md", "target": "./missing.md"}])
+        mapping.unlink()
+        missing = self.envelope(self.run_cli("drift", code=3), "drift", "[R]")["data"]
+        self.assertEqual(missing["undocumented_entrypoints"][0]["missing_from"], entry["missing_from"])
 
     def configure_harness(self) -> Path:
         self.write(
@@ -474,10 +512,96 @@ class RepoDocsCliTests(unittest.TestCase):
         blocked = self.envelope(self.run_cli("gate", "--skip-harness", code=4), "gate", "[L]")
         self.assertTrue(any(row["source"] == "validator" for row in blocked["data"]["blockers"]))
 
+    def test_gate_rejects_invalid_harness_sections_and_duplicate_keys(self) -> None:
+        shutil.copytree(FIXTURE, self.root, dirs_exist_ok=True)
+        for contents, message in (
+            ("fast_check: []\n", "Unknown harness sections"),
+            ("fast_checks: null\n", "must not be null"),
+            ("full_checks: null\n", "must not be null"),
+            ("metadata: null\n", "must not be null"),
+            ("fast_checks: []\nfast_checks: []\n", "duplicate mapping key"),
+            ('{"fast_checks": [], "fast_checks": []}\n', "duplicate mapping key"),
+            ('metadata: {"owner": "a", "owner": "b"}\n', "duplicate mapping key"),
+        ):
+            with self.subTest(contents=contents):
+                self.write("intelligence/policies/harness.yaml", contents)
+                blocked = self.envelope(self.run_cli("gate", "--gear", "fast", code=4), "gate", "[L]")["data"]
+                self.assertEqual(blocked["harness"]["checks"], [])
+                issue, = blocked["blockers"]
+                self.assertEqual(issue["code"], "harness.config_invalid")
+                self.assertIn(message, issue["message"])
+        self.assertFalse((self.root / "state/repo_docs_harness_last.json").exists())
+
+    def test_gate_rejects_harness_paths_outside_repository(self) -> None:
+        shutil.copytree(FIXTURE, self.root, dirs_exist_ok=True)
+        external = self.root.parent / "outside-harness.yaml"
+        external.write_text("fast_checks: []\n", encoding="utf-8")
+        for location in (str(external), "../outside-harness.yaml"):
+            with self.subTest(location=location):
+                blocked = self.envelope(self.run_cli("gate", "--harness", location, code=4), "gate", "[L]")["data"]
+                self.assertEqual(blocked["blockers"][0]["code"], "harness.config_invalid")
+                self.assertEqual(blocked["harness"]["checks"], [])
+
+        policy = self.root / "intelligence/policies/harness.yaml"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            policy.symlink_to(external)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        blocked = self.envelope(self.run_cli("gate", "--finalize", code=4), "gate", "[L]")["data"]
+        self.assertEqual(blocked["blockers"][0]["code"], "harness.config_invalid")
+        self.assertEqual(blocked["harness"]["checks"], [])
+
+    def test_harness_timeout_stops_child_and_redacts_camel_case_and_lists(self) -> None:
+        shutil.copytree(FIXTURE, self.root, dirs_exist_ok=True)
+        self.write(
+            "checks/child.py",
+            "import os, signal, time\nfrom pathlib import Path\n"
+            "if os.name != 'nt':\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "Path('child-started').touch()\ntime.sleep(2)\nPath('child-finished').touch()\n",
+        )
+        self.write(
+            "checks/parent.py",
+            "import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-S', 'child.py'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "print('accessToken=fixtureAccess apiKey=fixtureApi tokens: [fixtureYamlList]', flush=True)\n"
+            "print('{\"tokens\": [\"fixtureJsonList\", \"fixtureSecond\"]}', file=sys.stderr, flush=True)\n"
+            "child.wait()\n",
+        )
+        args = [sys.executable, "-S", "parent.py"]
+        command = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+        self.write(
+            "intelligence/policies/harness.yaml",
+            f"fast_checks:\n  - name: Wait for child\n    cmd: {json.dumps(command)}\n"
+            "    cwd: checks\n    timeout_seconds: 1\n",
+        )
+        result = self.run_cli("gate", "--gear", "fast", code=4)
+        data = self.envelope(result, "gate", "[L]")["data"]
+        row, = data["harness"]["checks"]
+        self.assertEqual((row["status"], row["code"]), ("timed_out", "harness.timeout"))
+        self.assertTrue((self.root / "checks/child-started").exists())
+        time.sleep(1.5)
+        self.assertFalse((self.root / "checks/child-finished").exists())
+        self.assertIn("accessToken=[REDACTED]", row["stdout_tail"])
+        self.assertIn("apiKey=[REDACTED]", row["stdout_tail"])
+        self.assertIn("tokens: [REDACTED]", row["stdout_tail"])
+        self.assertIn('"tokens": [REDACTED]', row["stderr_tail"])
+        summary = (self.root / "state/repo_docs_harness_last.json").read_text(encoding="utf-8")
+        for secret in ("fixtureAccess", "fixtureApi", "fixtureYamlList", "fixtureJsonList", "fixtureSecond"):
+            self.assertNotIn(secret, result.stdout)
+            self.assertNotIn(secret, summary)
+        keys = ("accessToken", "refreshToken", "apiKey", "privateKey", "clientSecret", "sessionKey")
+        self.assertEqual(repo_docs.scrub_secrets(dict.fromkeys(keys, "fixture")), dict.fromkeys(keys, "[REDACTED]"))
+
     def test_gate_finalize_preserves_receipt_schema_and_detects_staleness(self) -> None:
         shutil.copytree(FIXTURE, self.root, dirs_exist_ok=True)
-        self.write(".gitignore", "state/\n")
+        self.write(".gitignore", "state/harness-ran\n")
         self.configure_harness()
+        with (self.root / "checks/run.py").open("a", encoding="utf-8") as handle:
+            handle.write("Path('../state/harness-ran').touch()\n")
+        state = self.root / "state"
+        state.mkdir(exist_ok=True)
         self.commit_fixture()
         impact = self.root / "docs/IMPACT_SUMMARY.md"
         impact.write_text(
@@ -498,8 +622,11 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertEqual(finalized["validator"]["finalize"]["status"], "written")
         self.assertEqual(finalized["validator"]["summary"]["warnings"], 0)
         expected = ["docs/IMPACT_SUMMARY.md", "wiki/_meta/log.md"]
-        state = self.root / "state"
-        self.assertEqual((state / "repo-docs-changed.txt").read_text(encoding="utf-8").splitlines(), expected)
+        changed_list = state / "repo-docs-changed.txt"
+        self.assertEqual(changed_list.read_text(encoding="utf-8").splitlines(), expected)
+        marker = state / "harness-ran"
+        self.assertTrue(marker.is_file())
+        marker.unlink()
         receipt_path = state / "repo_docs_finalize.json"
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assertEqual(set(receipt), {"version", "status", "finalized_at", "state_fingerprint", "changed_files"})
@@ -507,17 +634,36 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertEqual(receipt["changed_files"], expected)
         with receipt_path.open("a", encoding="utf-8") as handle:
             handle.write("\n")
-        before = self.snapshot()
+        changed_list.unlink()
 
-        verified = self.envelope(
-            self.run_cli("gate", "--verify-finalized"), "gate", "[L]",
-        )["data"]
-        self.assertEqual(verified["validator"]["finalize"]["status"], "verified")
-        self.assertEqual(before, self.snapshot())
+        for list_contents in (None, "deliberately different\n"):
+            with self.subTest(list_contents=list_contents):
+                if list_contents is not None:
+                    changed_list.write_text(list_contents, encoding="utf-8")
+                before = self.snapshot()
+                index = self.root / ".git/index"
+                index_mtime = index.stat().st_mtime_ns
+                with mock.patch.dict(os.environ, {"TMPDIR": str(state)}):
+                    verified = self.envelope(self.run_cli("gate", "--verify-finalized"), "gate", "[R]")
+                self.assertTrue(verified["diagnostics"]["ephemeral_changed_list"])
+                self.assertNotIn("changed_list_path", verified["data"])
+                self.assertEqual(verified["data"]["validator"]["finalize"]["status"], "verified")
+                self.assertEqual(verified["data"]["harness"]["status"], "skipped")
+                self.assertEqual(verified["data"]["harness"]["checks"], [])
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(index_mtime, index.stat().st_mtime_ns)
+
+        changed_list.write_text("\n".join(expected) + "\n", encoding="utf-8")
+        explicit = self.envelope(
+            self.run_cli("gate", "--verify-finalized", "--changed-files", "state/repo-docs-changed.txt"),
+            "gate", "[R]",
+        )
+        self.assertEqual(explicit["data"]["changed_list_path"], str(changed_list))
+        self.assertNotIn("ephemeral_changed_list", explicit["diagnostics"])
 
         log.write_text(log_content + "\n- Changed after finalization.\n", encoding="utf-8")
         stale = self.envelope(
-            self.run_cli("gate", "--verify-finalized", code=5), "gate", "[L]",
+            self.run_cli("gate", "--verify-finalized", code=5), "gate", "[R]",
         )
         self.assertTrue(any(
             row["code"] == "finalize.receipt_stale" for row in stale["data"]["blockers"]

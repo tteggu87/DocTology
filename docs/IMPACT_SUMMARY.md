@@ -9,6 +9,31 @@ superseded_by: N/A
 
 ## Changed
 
+Repo Docs hardening makes receipt verification read-only, aligns structural
+drift checks, tightens harness and retrieval boundaries, and protects the
+previous skill copy during failed installation. The affected code, regression
+tests, and documentation are listed below.
+
+- `.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_yaml.py`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py`
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/SKILLS_INTEGRATION.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `scripts/manage_skills.py`
+- `tests/test_distribution.py`
+- `tests/test_repo_docs_cli.py`
+- `tests/test_repo_docs_intelligence_validator.py`
+- `tests/test_repo_docs_retrieval.py`
+- `wiki/_meta/log.md`
+
+## Previous Studio v2 Vision OCR
+
 [Studio v2 Vision OCR](plans/2026-12-15-studio-v2-vision-llm-ocr.md) adds dedicated or inherited model credentials and shared rate limits for matching connections. Intake and Outlook use the selected provider. Wiki transcriptions can be reused from the local cache. Extraction checks include the active engine.
 
 - `docs/CURRENT_STATE.md`
@@ -87,14 +112,14 @@ Option C adds the [standard-library Repo Docs Agent CLI](../.agents/skills/repo-
 
 ## Checked Not Changed
 
-The [portal](README.md) routes to the [current state](CURRENT_STATE.md) and the [repository map](repo-map/README.md). The [distribution manager](../scripts/manage_skills.py) installs the three complete skill trees. The [retrieval implementation](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py) owns SQLite indexing and queries. The [wiki reading index](../wiki/_meta/index.md) links to canonical docs.
+The [portal](README.md) and [wiki reading index](../wiki/_meta/index.md) still route to the current docs. The [skill](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md) and [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md) retain their 255- and 68-line layouts. The [shared search SQL](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_search.sql) and [traversal SQL](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_traverse.sql) remain the native query contracts.
 
 ## Remaining Drift
 
 The repository-wide Ruff check reports 112 pre-existing violations in seven legacy dashboard test files. Studio and Outlook lint checks pass.
 
-Flat ADRs and other documented legacy locations remain supported. Derived retrieval candidates still require a canonical Markdown read. Drift detection covers registered entrypoints, local Markdown links in current-state and repo-map docs, module coverage, and recorded live legacy dependencies. The harness template is available for project adoption.
+Flat ADRs and other documented legacy locations remain supported. Derived retrieval candidates still require a canonical Markdown read. See the [workflow guide](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md) for optional harness adoption.
 
 ## Validator Summary
 
-Verification covers the distribution inventory, the Repo Docs and distribution tests, the full unit suite, and the read-only dogfood inventory. The live CLI checks exercise orientation, drift detection, and the finalization and receipt-verification pair. The exact Git change list is supplied to the validator, which requires zero errors and warnings for finalization and verifies the receipt against the final file contents.
+The full gate seals the exact Git change list with zero validator errors or warnings. Read-only verification checks the same list and fingerprint against the final file contents. Coverage includes the distribution inventory, focused Repo Docs tests, the full unit suite, and the read-only dogfood inventory.

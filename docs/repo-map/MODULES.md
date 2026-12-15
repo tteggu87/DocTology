@@ -62,11 +62,14 @@ superseded_by: N/A
   [`repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
   owns Agent CLI output (including CP949-safe text, Windows `cmd.exe` next actions, and
   lock-retried atomic writes), orientation, impact classification, drift findings and
-  gate orchestration. [PowerShell SQLite retrieval](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
-  binds UTF-8 hex parameters over stdin, and the [harness template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
-  supplies project check examples. The [validator](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
-  owns validation and receipt verification. The [YAML fallback](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_yaml.py)
-  supports the CLI without site packages.
+  gate orchestration. The [PowerShell SQLite reader](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
+  binds UTF-8 hex parameters over stdin with batch output isolated from user SQLite settings.
+  [Python retrieval](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py)
+  owns repository-bounded Markdown indexing and read-only SQLite access. The
+  [validator](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
+  owns the shared entrypoint-path classifier and receipt publication and verification.
+  The [standard-library YAML parser](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_yaml.py)
+  reads the [optional project harness](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml) in all environments.
   [`bootstrap_repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
   creates missing scaffold files and installs optional retrieval helpers while preserving existing files.
   Its [AGENTS template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)

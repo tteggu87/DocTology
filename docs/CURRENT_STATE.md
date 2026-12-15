@@ -90,16 +90,26 @@ provides a standard-library entrypoint with the `repo-docs-cli/v1` JSON envelope
 Use `orient` for context, `impact` for the recommended workflow, `drift` for
 live findings, and `gate --finalize` followed by `gate --verify-finalized` for
 full-gate closeout. `--help-json` describes commands without opening a repository.
+Receipt verification is read-only `[R]`. It skips the project harness and uses
+a temporary file outside the repository when deriving the Git change list.
+Drift checks each entrypoint documentation surface and validates inline and
+reference-style links. Orientation omits superseded and rejected ADRs.
 On Windows, text output uses CP949-safe separators, next-action commands match `cmd.exe`,
 atomic writes retry transient file-lock permission errors across `repo_docs.py`,
-`repo_docs_retrieval.py`, and `manage_skills.py`, `bootstrap_repo_docs.py` normalizes
-shell wrappers to LF, and `repo_docs_query.ps1` binds UTF-8 hex values over SQLite stdin
+the validator, `repo_docs_retrieval.py`, and `manage_skills.py`.
+`bootstrap_repo_docs.py` normalizes shell wrappers to LF, and `repo_docs_query.ps1`
+binds UTF-8 hex values over SQLite stdin in batch mode with fixed output settings
 (covered by the `windows-repo-docs` CP949/UTF-8 matrix job in [CI](../.github/workflows/ci.yml)).
 Projects can copy the [optional harness](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
 to `intelligence/policies/harness.yaml` to run their tests, lint, and benchmark
-thresholds before validation. Local harness results go to
+thresholds before validation. The standard-library parser rejects duplicate keys,
+unknown sections, and explicit null sections. Policy files and check working
+directories must resolve within the repository. Shell commands inherit the active
+environment, timed-out checks terminate their process tree, and reported output
+is redacted. Local harness results go to
 `state/repo_docs_harness_last.json`. The validator owns the existing
-`state/repo_docs_finalize.json` receipt.
+`state/repo_docs_finalize.json` receipt and hashes repository-contained changes.
+Skill installation retains the previous copy if both publication and rollback fail.
 
 The Repo Docs [bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
 creates missing scaffold files, detects legacy records, and runs read-only
@@ -126,8 +136,10 @@ separates stat-based `status`, exact `doctor`, and unchecked discovery. Python
 `search` and one-connection `search-batch` return one best heading chunk per
 document for each query. `search --mode literal` and `search-batch --mode literal`
 match the trigram and token fallback behavior of the optional native SQLite
-wrappers for POSIX and PowerShell. Rebuild checks Markdown before atomically
-publishing the index. It uses contentless trigram indexing by default and
+wrappers for POSIX and PowerShell. Rebuild checks Markdown boundaries before
+atomically publishing the index. Traversal accepts Windows path separators, and
+the portable read-only SQLite connection supports UNC URIs. Rebuild uses
+contentless trigram indexing by default and
 keeps compact token FTS with `--no-trigram` or on builds without the tokenizer.
 
 Generated LLM Wiki retrieval now uses the same operational split without copying

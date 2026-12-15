@@ -136,14 +136,19 @@ def digest(value: bytes) -> str:
 
 
 def markdown_paths(repo_root: Path) -> list[Path]:
-    paths: list[Path] = []
-    agents = repo_root / "AGENTS.md"
-    if agents.is_file():
-        paths.append(agents)
+    repo_root_resolved = repo_root.resolve()
+    paths = [repo_root / "AGENTS.md"]
     for directory in (repo_root / "docs", repo_root / "wiki"):
-        if directory.is_dir():
-            paths.extend(path for path in directory.rglob("*.md") if path.is_file())
-    return sorted(set(paths), key=lambda path: path.relative_to(repo_root).as_posix())
+        if directory.is_dir() and directory.resolve().is_relative_to(repo_root_resolved):
+            paths.extend(directory.rglob("*.md"))
+    return sorted(
+        (
+            path
+            for path in paths
+            if path.is_file() and path.resolve().is_relative_to(repo_root_resolved)
+        ),
+        key=lambda path: path.relative_to(repo_root).as_posix(),
+    )
 
 
 def title_for(path: Path, text: str) -> str:
@@ -527,6 +532,13 @@ def rebuild(
     }
 
 
+def sqlite_read_only_uri(uri: str) -> str:
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        # Put the UNC server name in the path, not in the SQLite URI authority.
+        uri = "file:////" + uri[7:]
+    return f"{uri}?mode=ro"
+
+
 def open_read_only(db_path: Path) -> sqlite3.Connection:
     if not db_path.is_file():
         raise RetrievalError(
@@ -536,7 +548,9 @@ def open_read_only(db_path: Path) -> sqlite3.Connection:
         header = handle.read(len(SQLITE_HEADER))
     if header != SQLITE_HEADER:
         raise RetrievalError("derived retrieval index is malformed")
-    connection = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    connection = sqlite3.connect(
+        sqlite_read_only_uri(db_path.resolve().as_uri()), uri=True
+    )
     connection.row_factory = sqlite3.Row
     return connection
 
@@ -836,11 +850,12 @@ def search_batch(
 def traverse(
     repo_root: Path, db_path: Path, start: str, hops: int, limit: int
 ) -> dict[str, object]:
+    normalized_start = start.replace("\\", "/")
     connection = require_ready(repo_root, db_path)
     try:
         matched = connection.execute(
             "SELECT path, title FROM documents WHERE path = ? OR lower(title) = lower(?) ORDER BY path LIMIT 2",
-            (start, start),
+            (normalized_start, start),
         ).fetchall()
         if len(matched) != 1:
             raise RetrievalError("start document is missing or ambiguous")

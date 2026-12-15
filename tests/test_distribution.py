@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,6 +117,43 @@ class DistributionTests(unittest.TestCase):
         result = self.run_manager("install", "--target", str(source))
         self.assertEqual(result.returncode, 1)
         self.assertIn("must not be the canonical source tree", result.stdout)
+
+    def test_failed_install_and_restore_preserve_the_backup(self) -> None:
+        spec = importlib.util.spec_from_file_location("manage_skills", MANAGER)
+        assert spec is not None and spec.loader is not None
+        manager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(manager)
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary).resolve() / "skills"
+            name = manager.SKILLS[0]
+            destination = target / name
+            destination.mkdir(parents=True)
+            (destination / "SKILL.md").write_text("existing installation", encoding="utf-8")
+            prior_backup = target / f".{name}.previous-{os.getpid()}"
+            prior_backup.mkdir()
+            (prior_backup / "SKILL.md").write_text("prior backup", encoding="utf-8")
+
+            original_replace = manager.atomic_replace
+
+            def fail_publish_and_restore(source: Path, dest: Path) -> None:
+                if dest == destination:
+                    raise PermissionError("simulated sharing violation")
+                original_replace(source, dest)
+
+            output = io.StringIO()
+            with (
+                redirect_stdout(output),
+                patch.object(manager, "atomic_replace", side_effect=fail_publish_and_restore) as replace,
+            ):
+                with self.assertRaises(OSError) as failure:
+                    manager.install(target, dry_run=False)
+
+            self.assertEqual(replace.call_count, 3)
+            self.assertNotIn("SYNCED ", output.getvalue())
+            backup, = set(target.iterdir()) - {prior_backup}
+            self.assertEqual((backup / "SKILL.md").read_text(encoding="utf-8"), "existing installation")
+            self.assertEqual((prior_backup / "SKILL.md").read_text(encoding="utf-8"), "prior backup")
+            self.assertIn(str(backup), str(failure.exception))
 
     def test_atomic_replace_retries_windows_locks(self) -> None:
         spec = importlib.util.spec_from_file_location("manage_skills", MANAGER)

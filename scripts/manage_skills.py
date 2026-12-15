@@ -82,25 +82,40 @@ def install(target: Path, dry_run: bool) -> int:
         if same_tree(source, destination):
             print(f"CURRENT {name}")
             continue
-        print(f"{'WOULD_SYNC' if dry_run else 'SYNCED'} {name} -> {destination}")
         if dry_run:
+            print(f"WOULD_SYNC {name} -> {destination}")
             continue
         target.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=target) as temporary:
             staged = Path(temporary) / name
             shutil.copytree(source, staged, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
-            backup = Path(temporary) / f"{name}.previous"
-            if destination.exists() or destination.is_symlink():
+            backup = None
+            if os.path.lexists(destination):
+                backup_name = f".{name}.previous-{os.getpid()}"
+                backup = target / backup_name
+                suffix = 1
+                while os.path.lexists(backup):
+                    backup = target / f"{backup_name}-{suffix}"
+                    suffix += 1
                 atomic_replace(destination, backup)
             try:
                 atomic_replace(staged, destination)
-            except Exception:
-                if (backup.exists() or backup.is_symlink()) and not (
-                    destination.exists() or destination.is_symlink()
-                ):
+            except Exception as publish_error:
+                if backup is None:
+                    raise
+                if os.path.lexists(destination):
+                    raise OSError(
+                        f"Could not install {destination}. Previous installation preserved at {backup}."
+                    ) from publish_error
+                try:
                     atomic_replace(backup, destination)
+                except Exception as restore_error:
+                    raise OSError(
+                        f"Could not restore {destination}. Previous installation preserved at {backup}."
+                    ) from restore_error
                 raise
-            if backup.exists() or backup.is_symlink():
+            print(f"SYNCED {name} -> {destination}")
+            if backup is not None:
                 if backup.is_dir() and not backup.is_symlink():
                     shutil.rmtree(backup)
                 else:

@@ -23,6 +23,7 @@ last edit and successful finalization, run `gate --verify-finalized`.
 | `impact --write-changed-list [path]` | `[L]` | Save the normalized list under `state/`, defaulting to `state/repo-docs-changed.txt`. |
 | `drift --include-tests` | `[R]` | Check registration coverage and resolution, local Markdown links, module coverage, and recorded legacy. `--include-tests` is optional. |
 | `gate --gear auto\|fast\|full` | `[L]` | Run the selected checks and bundled validator. Use `--skip-harness` for validator-only runs. |
+| `gate --verify-finalized` | `[R]` | Verify the receipt and exact change set without running the harness or writing repository state. |
 | `bootstrap --profile minimal\|full` | `[M]` or `[R]` with `--dry-run` | Delegate scaffold creation or preview to `bootstrap_repo_docs.py`. |
 | `search <query> --mode terms\|literal` | `[R]` | Discover candidate Markdown passages from the derived index. |
 | `traverse <start> --hops <n> --limit <n>` | `[R]` | Discover bounded link neighbors from the derived index. |
@@ -52,18 +53,22 @@ Use `--format text` for human-readable output or `--compact` for one-line JSON.
 
 Adapt the [harness template](../assets/intelligence/harness.template.yaml) to
 `intelligence/policies/harness.yaml` or pass `gate --harness <path>`. The file
-describes shell commands for the project's tests, lint, and benchmarks. Fast
-uses `fast_checks`. Full also runs `full_checks` and `benchmarks`. Finalization
-and receipt verification select full gear. Each check can set a timeout, a
-`cwd` inside the repository, and `required: false` for advisory failures.
+must resolve inside the repository. The standard-library parser accepts the
+optional `metadata`, `fast_checks`, `full_checks`, and `benchmarks` sections.
+Duplicate keys, unknown sections, and explicit null sections block the gate.
+Fast uses `fast_checks`. Full also runs `full_checks` and `benchmarks`.
+Finalization and receipt verification select full gear. Each check runs in a
+shell with the active environment and `PATH`. It can set a process-tree timeout,
+a `cwd` inside the repository, and `required: false` for advisory failures.
 Benchmark stdout can be checked as JSON with a dot-separated `expect_json_field`
 and inclusive `min_value` or `max_value` bounds.
 
 For finalization or receipt verification, pass `--changed-files <file>` or let
-the CLI derive the exact change list from Git. The validator owns the existing
-`state/repo_docs_finalize.json` receipt. Executed harness checks are reported
-with redacted output tails, and the latest execution is saved in
-`state/repo_docs_harness_last.json` outside `--verify-finalized` runs.
+the CLI derive the exact change list from Git. With an implicit list,
+finalization saves `state/repo-docs-changed.txt` and receipt verification uses
+a temporary file outside the repository. The validator owns the existing
+`state/repo_docs_finalize.json` receipt. The latest executed harness report,
+including redacted output tails, is saved in `state/repo_docs_harness_last.json`.
 
 ## Workflow
 

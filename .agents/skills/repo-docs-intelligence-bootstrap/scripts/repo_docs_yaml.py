@@ -1,6 +1,6 @@
 """Read the portable YAML subset used by Repo Docs templates.
 
-This fallback accepts block mappings and sequences, flow lists and maps, and
+This parser accepts block mappings and sequences, flow lists and maps, and
 single-line scalars. Unsupported YAML constructs raise a line-numbered error.
 """
 
@@ -76,6 +76,13 @@ def flow_items(value: str) -> list[str]:
     return items
 
 
+def unique_json_mapping(pairs: list[tuple[str, object]]) -> dict:
+    mapping = dict(pairs)
+    if len(mapping) != len(pairs):
+        raise ValueError("duplicate mapping key")
+    return mapping
+
+
 def scalar(value: str) -> object:
     value = value.strip()
     if not value or value.startswith("#"):
@@ -92,7 +99,7 @@ def scalar(value: str) -> object:
                 return value[1:-1].replace("''", "'")
             return json.loads(value)
         try:
-            return json.loads(value)
+            return json.loads(value, object_pairs_hook=unique_json_mapping)
         except json.JSONDecodeError:
             items = flow_items(value[1:-1])
             if value[0] == "[":

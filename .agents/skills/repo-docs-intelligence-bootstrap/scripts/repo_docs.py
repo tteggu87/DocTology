@@ -11,12 +11,14 @@ import os
 import posixpath
 import re
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
+from contextlib import ExitStack, suppress
 from functools import cache
 from pathlib import Path
 
@@ -54,13 +56,16 @@ DEFAULT_DATABASE = "state/repo_docs_index.sqlite"
 REDACTED = "[REDACTED]"
 SECRET_KEY = (
     r"(?:api[_-]?key|access[_-]?key|private[_-]?key|authorization|"
+    r"access[_-]?tokens?|refresh[_-]?tokens?|client[_-]?secrets?|"
     r"cookies?|secrets?|tokens?|password|passwd|bearer|credentials?|"
     r"desktop[_-]?ticket|dpapi[_-]?blob|session[_-]?key)"
 )
 SECRET_KEY_RE = re.compile(rf"(?:^|[_-]){SECRET_KEY}(?:$|[_-])", re.IGNORECASE)
+SECRET_LIST_VALUE = r"""\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\]"'])*(?:\]|\Z)"""
 SECRET_ASSIGNMENT = re.compile(
     rf"""(?<![\w-])(["']?(?:[\w-]*[_-])?{SECRET_KEY}["']?\s*[:=]\s*)"""
-    r"""("(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|(?:(?:bearer|basic)\s+)?[^\s,;\x22\x27\[\]{}]+)""",
+    rf"""({SECRET_LIST_VALUE}|"(?:\\.|[^"\\\r\n])*(?:"|$)|'(?:\\.|[^'\\\r\n])*(?:'|$)|"""
+    r"""(?:(?:bearer|basic)\s+)?[^\s,;\x22\x27\[\]{}]+)""",
     re.IGNORECASE | re.MULTILINE,
 )
 SECRET_TOKEN = re.compile(
@@ -241,6 +246,7 @@ def build_parser(common):
 def safety_override(command):
     return {
         "impact": "[L] with --write-changed-list.",
+        "gate": "[R] with --verify-finalized.",
         "bootstrap": "[R] with --dry-run.",
         "index": "[L] for rebuild.",
     }.get(command, "")
@@ -249,6 +255,8 @@ def safety_override(command):
 def command_safety(args):
     if args.command == "impact" and args.write_changed_list is not None:
         return "[L]"
+    if args.command == "gate" and args.verify_finalized:
+        return "[R]"
     if args.command == "bootstrap" and args.dry_run:
         return "[R]"
     if args.command == "index" and args.action == "rebuild":
@@ -317,7 +325,7 @@ def load_sibling(stem):
     return module
 
 
-def run_script(root, basename, argv):
+def run_script(root, basename, argv, ephemeral_path=None):
     python = [sys.executable, "-B"]
     if sys.flags.no_site:
         python.append("-S")
@@ -326,17 +334,25 @@ def run_script(root, basename, argv):
         cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
     )
+    stdout, stderr = completed.stdout, completed.stderr
     diagnostics = {"delegate_exit_code": completed.returncode}
-    if completed.stderr:
-        diagnostics["stderr_tail"] = scrub_secrets(completed.stderr)[-1000:]
+    if ephemeral_path is not None:
+        diagnostics["ephemeral_changed_list"] = True
+        for alias in {str(ephemeral_path), ephemeral_path.as_posix()}:
+            stdout = stdout.replace(alias, CHANGED_LIST)
+            for ensure_ascii in (True, False):
+                stdout = stdout.replace(json.dumps(alias, ensure_ascii=ensure_ascii)[1:-1], CHANGED_LIST)
+            stderr = stderr.replace(alias, CHANGED_LIST)
+    if stderr:
+        diagnostics["stderr_tail"] = scrub_secrets(stderr)[-1000:]
     try:
-        data = json.loads(completed.stdout)
+        data = json.loads(stdout)
         if isinstance(data, dict):
             return completed.returncode, data, diagnostics
     except ValueError:
         pass
-    if completed.stdout:
-        diagnostics["stdout_tail"] = scrub_secrets(completed.stdout)[-1000:]
+    if stdout:
+        diagnostics["stdout_tail"] = scrub_secrets(stdout)[-1000:]
     diagnostics["delegate_json_missing"] = True
     return completed.returncode or 1, {}, diagnostics
 
@@ -404,29 +420,17 @@ def changed_files(root, source=None):
     return [path for path in normalized_changes(root, paths) if not path.startswith("state/")]
 
 
-def is_entrypoint_path(path):
-    return path.startswith(("scripts/", "bin/")) or Path(path).name in {
-        "pyproject.toml", "package.json", "Cargo.toml", "cli.py", "main.py", "serve.py", "server.py", "app.py",
-    }
-
-
-def is_test_path(path):
-    parts = Path(path).parts
-    stem = Path(path).stem
-    return (bool({"test", "tests", "__tests__"}.intersection(parts[:-1]))
-            or stem.startswith("test_") or stem.endswith(("_test", ".test", ".spec")))
-
-
 def impact_data(root, changed):
     validator = load_sibling("validate_repo_docs_intelligence")
     canonical = [path for path in changed if path == "AGENTS.md" or path.startswith(("docs/", "intelligence/"))]
-    entrypoints = [path for path in changed if is_entrypoint_path(path)]
+    entrypoints = [path for path in changed if validator.is_entrypoint_path(path)]
     sources = [
         path for path in changed if path.endswith(validator.CODE_SOURCE_EXTENSIONS)
-        and not path.startswith(("docs/", "intelligence/", "wiki/")) and not is_test_path(path)
+        and not path.startswith(("docs/", "intelligence/", "wiki/")) and not validator.is_test_path(path)
     ]
     contracts = [
-        path for path in changed if Path(path).suffix.lower() in {".sql", ".yaml", ".yml"} and not is_test_path(path)
+        path for path in changed if Path(path).suffix.lower() in {".sql", ".yaml", ".yml"}
+        and not validator.is_test_path(path)
     ]
     reasons = []
     surfaces = set()
@@ -653,7 +657,7 @@ def orient_retrieval(root, task, limit, diagnostics):
     return result
 
 
-def target_context(root, paths, entries):
+def target_context(root, paths, entries, validator):
     registered = {entry["path"] for entry in entries if entry["resolved"]}
     targets = []
     for raw_path in paths:
@@ -663,11 +667,11 @@ def target_context(root, paths, entries):
         relative = lexical.relative_to(root).as_posix() if lexical.is_relative_to(root) else raw_path
         parts = Path(relative).parts
         first_part = parts[0] if parts else ""
-        if is_test_path(relative) or first_part in TEST_DIRECTORIES:
+        if validator.is_test_path(relative) or first_part in TEST_DIRECTORIES:
             category = "test"
         elif first_part in {"docs", "wiki", "intelligence"}:
             category = first_part
-        elif relative in registered or is_entrypoint_path(relative):
+        elif relative in registered or validator.is_entrypoint_path(relative):
             category = "entrypoint"
         elif Path(relative).suffix.lower() == ".md":
             category = "docs"
@@ -689,6 +693,10 @@ def orient(root, args):
         if (path := in_repo(root, root / relative)) is not None and path.is_file()
     ]
     entries = registered_entrypoints(root, validator)
+    adrs = lifecycle_records(
+        root, validator, ("docs/adr/*.md", "docs/ADR*.md"),
+        ("decision_id", "decision_status", "implementation_status", "title"),
+    )
     data = {
         "reading_order": reading_order,
         "entrypoints": entries,
@@ -696,10 +704,9 @@ def orient(root, args):
             path.relative_to(root).as_posix()
             for path in validator.collect_live_legacy_dependencies(root)
         ],
-        "active_adrs": lifecycle_records(
-            root, validator, ("docs/adr/*.md", "docs/ADR*.md"),
-            ("decision_id", "decision_status", "implementation_status", "title"),
-        ),
+        "active_adrs": [
+            adr for adr in adrs if adr.get("decision_status", "").lower() not in {"superseded", "rejected"}
+        ],
         "active_plans": lifecycle_records(
             root, validator, ("docs/plans/*.md", "docs/*PLAN*.md"),
             ("plan_id", "status", "title", "next_action"), active_only=True,
@@ -707,7 +714,7 @@ def orient(root, args):
         "recent_log_entries": recent_log(root, validator, args.log_entries),
         "intelligence_summary": intelligence_inventory(root, validator, diagnostics),
         "retrieval": orient_retrieval(root, args.task, args.search_limit, diagnostics),
-        "target_paths_context": target_context(root, args.paths or (), entries),
+        "target_paths_context": target_context(root, args.paths or (), entries, validator),
     }
     next_actions = []
     for path in reading_order:
@@ -788,17 +795,16 @@ def trim_orient(envelope, max_chars, compact=False):
             )
 
 
-def markdown_link_targets(text, validator):
-    # Remove fences inside Markdown list and quote containers before the
-    # validator's ordinary fenced, indented, and inline code handling.
+def strip_container_fences(text):
+    # Recognize fences inside Markdown list and quote containers as well.
     lines = []
     fence = ""
     fence_quotes = 0
     for line in text.splitlines():
-        prefix = re.match(r"^(?:[ \t]*>[ \t]?)*", line)[0]
+        prefix = re.match(r"^(?:[ \t]*(?:>[ \t]?|(?:[-+*]|\d+[.)])[ \t]+))*", line)[0]
         quotes = prefix.count(">")
         content = line[len(prefix):]
-        mark = re.match(r"^\s*(?:(?:[-+*]|\d+[.)])\s+)?(`{3,}|~{3,})(.*)$", content)
+        mark = re.match(r"^\s*(`{3,}|~{3,})(.*)$", content)
         if fence and quotes < fence_quotes and line.strip():
             fence = ""
         if fence:
@@ -810,10 +816,15 @@ def markdown_link_targets(text, validator):
             lines.append("")
         else:
             lines.append(line)
-    visible = validator.strip_markdown_code("\n".join(lines))
+    return "\n".join(lines)
+
+
+def markdown_link_targets(text, validator):
+    visible = validator.strip_markdown_code(strip_container_fences(text))
     visible = re.sub(r"(`+)(?:(?!\1).)*\1", "", visible)
     visible = re.sub(r"(?<!\\)((?:\\\\)*)\\\[", r"\1", visible)
     destinations = validator.markdown_inline_destinations(visible)
+    destinations.extend(validator.markdown_reference_destinations(visible))
     targets = set()
     for destination in destinations:
         target = destination.strip()
@@ -851,7 +862,7 @@ def module_has_source(root, directory, validator, include_tests):
             if (
                 path.suffix.lower() in validator.CODE_SOURCE_EXTENSIONS
                 and not file.startswith(".")
-                and (include_tests or not is_test_path(path.relative_to(root).as_posix()))
+                and (include_tests or not validator.is_test_path(path.relative_to(root).as_posix()))
                 and (resolved := in_repo(root, path)) is not None
                 and resolved.is_file()
             ):
@@ -866,12 +877,12 @@ def entrypoint_drifts(entries, surfaces, validator):
         targets = [target]
         if entry["ecosystem"] != "python":
             targets.append(target.removeprefix("./") if target.startswith("./") else f"./{target}")
-        if surfaces and not any(
-            validator.entrypoint_is_documented(content, entry["name"], spelling)
-            for content in surfaces.values()
-            for spelling in targets
-        ):
-            undocumented.append({**entry, "missing_from": list(surfaces)})
+        missing_from = [
+            path for path, content in surfaces.items()
+            if not any(validator.entrypoint_is_documented(content, entry["name"], spelling) for spelling in targets)
+        ]
+        if missing_from:
+            undocumented.append({**entry, "missing_from": missing_from})
     return undocumented
 
 
@@ -890,7 +901,7 @@ def drift(root, args):
     entries = registered_entrypoints(root, validator)
     undocumented = entrypoint_drifts(
         entries,
-        {path: docs[path] for path in (current_path, entrypoint_map) if path in docs},
+        {path: strip_container_fences(docs.get(path, "")) for path in (current_path, entrypoint_map)},
         validator,
     )
     ghost_references = []
@@ -961,26 +972,23 @@ def finite_number(value):
 def harness_checks(path, gear):
     raw = path.read_text(encoding="utf-8-sig")
     try:
-        import yaml
-    except ImportError:
-        yaml = None
-    try:
-        data = load_sibling("repo_docs_yaml").parse_simple_yaml(raw) if yaml is None else yaml.safe_load(raw)
-    except Exception as exc:
-        if yaml is None or isinstance(exc, yaml.YAMLError):
-            raise ValueError(f"Invalid harness YAML: {exc}") from exc
-        raise
+        data = load_sibling("repo_docs_yaml").parse_simple_yaml(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid harness YAML: {exc}") from exc
     if data is None:
         data = {}
     if not isinstance(data, dict):
         raise ValueError("Harness root must be a mapping.")
+    unknown = data.keys() - {"metadata", *HARNESS_SECTIONS}
+    if unknown:
+        raise ValueError(f"Unknown harness sections: {', '.join(sorted(unknown))}.")
+    for section, value in data.items():
+        if value is None:
+            raise ValueError(f"Harness section {section} must not be null.")
 
     checks = []
-    sections = HARNESS_SECTIONS if gear == "full" else HARNESS_SECTIONS[:1]
-    for section in sections:
-        entries = data.get(section)
-        if entries is None:
-            continue
+    for section in HARNESS_SECTIONS:
+        entries = data.get(section, [])
         if not isinstance(entries, list):
             raise ValueError(f"{section} must be a list of mappings.")
         for index, entry in enumerate(entries, 1):
@@ -1007,7 +1015,8 @@ def harness_checks(path, gear):
                     raise ValueError(f"{where} metric bounds must be finite numbers.")
                 if len(bounds) == 2 and check["min_value"] > check["max_value"]:
                     raise ValueError(f"{where}.min_value must not exceed max_value.")
-            checks.append((section, check))
+            if gear == "full" or section == "fast_checks":
+                checks.append((section, check))
     return checks
 
 
@@ -1037,6 +1046,26 @@ def benchmark_metric(stdout, check):
     return metric, None
 
 
+def stop_harness_process(proc):
+    if os.name == "nt":
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, check=False, timeout=5,
+            )
+        with suppress(ProcessLookupError):
+            proc.kill()
+        return proc.communicate(timeout=5)
+
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    time.sleep(0.5)
+    # The shell can exit before a child in the same group has stopped.
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    return proc.communicate()
+
+
 def run_harness_check(root, section, check):
     result = {
         "name": check["name"], "section": section, "required": check["required"],
@@ -1052,30 +1081,43 @@ def run_harness_check(root, section, check):
         return result
 
     try:
-        completed = subprocess.run(
-            check["cmd"], shell=True, cwd=cwd, timeout=check["timeout_seconds"],
-            capture_output=True, encoding="utf-8", errors="replace",
+        proc = subprocess.Popen(
+            check["cmd"], shell=True, cwd=cwd, start_new_session=os.name != "nt",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
             env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         )
-    except subprocess.TimeoutExpired as exc:
-        result.update(
-            status="timed_out", executed=True, code="harness.timeout",
-            message=f"Check timed out after {check['timeout_seconds']} seconds.",
-            stdout_tail=output_tail(exc.stdout), stderr_tail=output_tail(exc.stderr),
-        )
-        return result
     except (OSError, OverflowError, ValueError) as exc:
         result.update(code="harness.execution_failed", message=f"Could not run check: {exc}")
         return result
 
+    try:
+        stdout, stderr = proc.communicate(timeout=check["timeout_seconds"])
+    except subprocess.TimeoutExpired as initial_timeout:
+        try:
+            stdout, stderr = stop_harness_process(proc)
+        except subprocess.TimeoutExpired as cleanup_timeout:
+            stdout = cleanup_timeout.stdout or initial_timeout.stdout
+            stderr = cleanup_timeout.stderr or initial_timeout.stderr
+        result.update(
+            status="timed_out", executed=True, code="harness.timeout",
+            message=f"Check timed out after {check['timeout_seconds']} seconds.",
+            stdout_tail=output_tail(stdout), stderr_tail=output_tail(stderr),
+        )
+        return result
+    except (OSError, OverflowError, ValueError) as exc:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            stop_harness_process(proc)
+        result.update(executed=True, code="harness.execution_failed", message=f"Could not run check: {exc}")
+        return result
+
     result.update(
-        executed=True, returncode=completed.returncode,
-        stdout_tail=output_tail(completed.stdout), stderr_tail=output_tail(completed.stderr),
+        executed=True, returncode=proc.returncode,
+        stdout_tail=output_tail(stdout), stderr_tail=output_tail(stderr),
     )
-    if completed.returncode != 0:
-        result.update(code="harness.nonzero_exit", message=f"Check exited with {completed.returncode}.")
+    if proc.returncode != 0:
+        result.update(code="harness.nonzero_exit", message=f"Check exited with {proc.returncode}.")
     elif check.get("expect_json_field"):
-        result["metric"], error = benchmark_metric(completed.stdout, check)
+        result["metric"], error = benchmark_metric(stdout, check)
         if error:
             result.update(code="harness.metric_failed", message=error)
     if "code" not in result:
@@ -1088,11 +1130,14 @@ def run_harness(root, args, gear):
     report = {"path": str(path), "status": "skipped", "checks": []}
     if args.skip_harness:
         return report, []
-    if args.harness is None and not path.exists() and not path.is_symlink():
-        report["status"] = "missing"
-        return report, []
     try:
-        checks = harness_checks(path, gear)
+        resolved = in_repo(root, path)
+        if resolved is None:
+            raise ValueError("Harness policy must resolve inside the repository.")
+        if args.harness is None and not resolved.exists() and not path.is_symlink():
+            report["status"] = "missing"
+            return report, []
+        checks = harness_checks(resolved, gear)
     except (OSError, ValueError) as exc:
         report["status"] = "failed"
         return report, [{"source": "harness", "code": "harness.config_invalid", "message": str(exc)}]
@@ -1110,19 +1155,72 @@ def run_harness(root, args, gear):
     return report, blockers
 
 
+def verification_temp_directory(root):
+    # tempfile's default selection can fall back to the current directory.
+    candidates = [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name == "nt":
+        candidates.extend((
+            Path.home() / "AppData/Local/Temp",
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Temp",
+        ))
+    else:
+        candidates.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+    for candidate in filter(None, candidates):
+        with suppress(OSError, RuntimeError, ValueError):
+            directory = Path(candidate).resolve()
+            if not directory.is_relative_to(root):
+                return tempfile.TemporaryDirectory(dir=directory)
+    raise OSError("No usable system temporary directory outside the repository.")
+
+
+def validate_gate(root, args, receipt, changed_list, blockers, ephemeral_content=None):
+    argv = ["--format", "json"]
+    if receipt:
+        argv.extend(("--receipt", str(receipt)))
+    if args.verify_finalized:
+        argv.append("--verify-finalized")
+    elif args.finalize and not blockers:
+        argv.append("--finalize")
+
+    with ExitStack() as resources:
+        ephemeral_path = None
+        if ephemeral_content is not None:
+            try:
+                directory = resources.enter_context(verification_temp_directory(root))
+                temporary_list = Path(directory) / Path(CHANGED_LIST).name
+                temporary_list.write_text(ephemeral_content, encoding="utf-8", newline="\n")
+                changed_list = ephemeral_path = temporary_list
+            except OSError as exc:
+                blockers.append({
+                    "source": "git", "code": "gate.changed_list_write_failed", "message": exc.strerror or str(exc),
+                })
+        if changed_list is not None:
+            argv.extend(("--changed-files", str(changed_list)))
+        return run_script(root, "validate_repo_docs_intelligence.py", argv, ephemeral_path)
+
+
 def gate(root, args):
     final_gate = args.finalize or args.verify_finalized
     receipt = state_path(root, args.receipt or DEFAULT_RECEIPT) if final_gate else args.receipt
     changed_list = (root / args.changed_files).resolve() if args.changed_files else None
+    policy_path = root / (args.harness or DEFAULT_HARNESS)
+    generated_list = final_gate and changed_list is None
+    default_list = None
 
     if final_gate:
-        if changed_list is None:
-            changed_list = state_path(root, CHANGED_LIST)
-        if receipt == changed_list or receipt == (root / HARNESS_SUMMARY_PATH).resolve():
+        if generated_list and args.finalize:
+            changed_list = default_list = state_path(root, CHANGED_LIST)
+        elif generated_list:
+            with suppress(CliError, OSError, RuntimeError):
+                default_list = state_path(root, CHANGED_LIST)
+        artifacts = {changed_list, in_repo(root, root / HARNESS_SUMMARY_PATH)}
+        if generated_list:
+            artifacts.update((root / CHANGED_LIST, default_list))
+        if receipt in artifacts:
             raise CliError("gate.path_conflict", "Receipt and other gate artifacts must use distinct paths.", "usage_error")
-        if not args.skip_harness:
-            policy = (root / (args.harness or DEFAULT_HARNESS)).resolve()
-            if receipt == policy or (not args.changed_files and changed_list == policy):
+        if args.finalize and not args.skip_harness:
+            policy = in_repo(root, policy_path)
+            if policy is not None and (receipt == policy or (generated_list and changed_list == policy)):
                 raise CliError("gate.path_conflict", "Harness policy and gate outputs must use distinct paths.", "usage_error")
 
     gear = args.gear
@@ -1132,11 +1230,15 @@ def gate(root, args):
         recommended = impact_data(root, changed_files(root, args.changed_files))["recommended_gear"]
         gear = {"fast_path": "fast", "full_gate": "full"}[recommended]
 
-    harness, blockers = run_harness(root, args, gear)
-    if not args.verify_finalized and any(check["executed"] for check in harness["checks"]):
+    if args.verify_finalized:
+        harness = {"path": str(policy_path), "status": "skipped", "checks": []}
+        blockers = []
+    else:
+        harness, blockers = run_harness(root, args, gear)
+    if any(check["executed"] for check in harness["checks"]):
         try:
             summary = state_path(root, HARNESS_SUMMARY_PATH)
-            if changed_list == summary or Path(harness["path"]).resolve() == summary:
+            if summary in (changed_list, receipt, in_repo(root, policy_path)):
                 raise CliError("gate.path_conflict", "Harness summary must use a distinct path.")
             atomic_write(summary, json.dumps(scrub_secrets({"gear": gear, **harness}), ensure_ascii=True, indent=2) + "\n")
         except (CliError, OSError) as exc:
@@ -1144,7 +1246,8 @@ def gate(root, args):
         else:
             harness["summary_path"] = str(summary)
 
-    if final_gate and not args.changed_files:
+    ephemeral_content = None
+    if generated_list:
         observed, git_status = load_sibling("validate_repo_docs_intelligence").collect_git_changed_files(root)
         if observed is None:
             blockers.append({
@@ -1153,27 +1256,27 @@ def gate(root, args):
             })
             changed_list = None
         else:
-            exclusions = {HARNESS_SUMMARY_PATH}
-            exclusions.update(path.relative_to(root).as_posix() for path in (changed_list, receipt))
+            exclusions = {HARNESS_SUMMARY_PATH, CHANGED_LIST, receipt.relative_to(root).as_posix()}
+            if default_list is not None:
+                exclusions.add(default_list.relative_to(root).as_posix())
             paths = normalized_changes(root, observed - exclusions)
             content = "".join(path + "\n" for path in paths)
-            try:
-                if not changed_list.is_file() or changed_list.read_text(encoding="utf-8") != content:
-                    atomic_write(changed_list, content)
-            except (OSError, UnicodeError) as exc:
-                blockers.append({"source": "git", "code": "gate.changed_list_write_failed", "message": str(exc)})
-                changed_list = None
+            if args.verify_finalized:
+                ephemeral_content = content
+            else:
+                try:
+                    changed_list = state_path(root, CHANGED_LIST)
+                    if changed_list != default_list:
+                        raise CliError("gate.path_conflict", "Changed list path was redirected during the gate.")
+                    if not changed_list.is_file() or changed_list.read_text(encoding="utf-8") != content:
+                        if state_path(root, CHANGED_LIST) != changed_list:
+                            raise CliError("gate.path_conflict", "Changed list path was redirected during the gate.")
+                        atomic_write(changed_list, content)
+                except (CliError, OSError, RuntimeError, UnicodeError) as exc:
+                    blockers.append({"source": "git", "code": "gate.changed_list_write_failed", "message": str(exc)})
+                    changed_list = None
 
-    argv = ["--format", "json"]
-    if receipt:
-        argv.extend(("--receipt", str(receipt)))
-    if changed_list is not None:
-        argv.extend(("--changed-files", str(changed_list)))
-    if args.verify_finalized:
-        argv.append("--verify-finalized")
-    elif args.finalize and not blockers:
-        argv.append("--finalize")
-    validator_code, validator, diagnostics = run_script(root, "validate_repo_docs_intelligence.py", argv)
+    validator_code, validator, diagnostics = validate_gate(root, args, receipt, changed_list, blockers, ephemeral_content)
     if validator_code:
         errors = validator.get("errors") or [{
             "code": "gate.validator_failed",
@@ -1192,7 +1295,11 @@ def gate(root, args):
     if blockers:
         mode = " --verify-finalized" if args.verify_finalized else " --finalize" if args.finalize else ""
         return "gate_blocked", data, diagnostics, [
-            action(f"repo_docs.py gate --gear {gear}{mode}", "Resolve the listed blockers and rerun the gate.", "[L]")
+            action(
+                f"repo_docs.py gate --gear {gear}{mode}",
+                "Resolve the listed blockers and rerun the gate.",
+                command_safety(args),
+            )
         ]
     return "ok", data, diagnostics, []
 
@@ -1257,20 +1364,34 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     common = common_parser()
     parser, sub = build_parser(common)
+    # Parse the common prefix only. The selected command owns its untouched tail.
+    common.add_argument("command_args", nargs=argparse.REMAINDER)
     settings = argparse.Namespace(repo_root=".", format="json", compact=False, help_json=False)
     command = "repo_docs"
     safety = "[R]"
     root = Path.cwd()
     try:
-        settings, remaining = common.parse_known_args(argv, namespace=settings)
-        command = remaining[0] if remaining and remaining[0] in sub else "repo_docs"
-        if settings.help_json:
-            emit_json(help_payload(command, sub.get(command, parser)), settings.compact)
-            return EXIT_CODES["ok"]
-        safety = COMMANDS.get(command, ("[R]", ""))[0]
+        settings, unknown = common.parse_known_args(argv, namespace=settings)
         root = Path(settings.repo_root).resolve()
-        args = parser.parse_args(remaining)
-        command = args.command
+        remaining = settings.command_args
+        if not remaining and not unknown and settings.help_json:
+            emit_json(help_payload(None, parser), settings.compact)
+            return EXIT_CODES["ok"]
+        if unknown or not remaining or remaining[0] not in sub:
+            parser.parse_args(argv)  # Render root --help or its normal argument error.
+        command, *tail = remaining
+        safety = COMMANDS[command][0]
+        try:
+            sub[command].parse_args(tail, namespace=settings)
+        except CliError:
+            if not settings.help_json:
+                raise
+        if settings.help_json:
+            emit_json(help_payload(command, sub[command]), settings.compact)
+            return EXIT_CODES["ok"]
+        args = settings
+        args.command = command
+        root = Path(args.repo_root).resolve()
         safety = command_safety(args)
         if not root.is_dir():
             raise CliError("repo_root_missing", "Repository root must be an existing directory.", "usage_error")

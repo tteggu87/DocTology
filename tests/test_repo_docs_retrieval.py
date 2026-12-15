@@ -112,6 +112,39 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             metadata["truth_source"], "AGENTS.md, docs/**/*.md, wiki/**/*.md"
         )
 
+    def test_rebuild_excludes_markdown_symlinks_outside_repository(self) -> None:
+        outside = self.root.parent / "external.md"
+        outside.write_text(
+            "# External document\n\nOutside fixture contents.\n", encoding="utf-8"
+        )
+        agents = self.root / "AGENTS.md"
+        agents.unlink()
+        try:
+            agents.symlink_to(outside)
+            (self.root / "docs" / "external.md").symlink_to(outside)
+            (self.root / "wiki" / "analyses" / "external.md").symlink_to(outside)
+            (self.root / "docs" / "internal.md").symlink_to(
+                self.root / "docs" / "README.md"
+            )
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"symlink creation is unavailable: {exc}")
+
+        self.payload("rebuild")
+
+        database = self.root / "state" / "repo_docs_index.sqlite"
+        with closing(sqlite3.connect(database)) as connection:
+            paths = {row[0] for row in connection.execute("SELECT path FROM documents")}
+        self.assertEqual(
+            paths,
+            {
+                "docs/ARCHITECTURE.md",
+                "docs/internal.md",
+                "docs/README.md",
+                "wiki/analyses/retrieval.md",
+            },
+        )
+        self.assertEqual(self.payload("search", "Outside fixture")["results"], [])
+
     def test_search_uses_fts_and_never_indexes_source_code_bodies(self) -> None:
         source = self.root / "src" / "runtime.py"
         source.parent.mkdir()
@@ -198,6 +231,16 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "readonly database"):
                 connection.execute("DELETE FROM documents")
 
+    def test_sqlite_read_only_uri_preserves_unc_path_without_authority(self) -> None:
+        self.assertEqual(
+            retrieval.sqlite_read_only_uri("file://server/share/repo%20docs.sqlite"),
+            "file:////server/share/repo%20docs.sqlite?mode=ro",
+        )
+        self.assertEqual(
+            retrieval.sqlite_read_only_uri("file:///C:/repo%20docs.sqlite"),
+            "file:///C:/repo%20docs.sqlite?mode=ro",
+        )
+
     def test_windows_atomic_replace_retries_temporary_access_denial(self) -> None:
         temporary = self.root / "index.tmp"
         database = self.root / "index.sqlite"
@@ -266,6 +309,14 @@ class RepoDocsRetrievalTests(unittest.TestCase):
             "wiki/analyses/retrieval.md", {row["path"] for row in two_hops["results"]}
         )
         self.assertIn("between 1 and 2", invalid.stderr)
+
+    def test_traverse_normalizes_windows_path_separators(self) -> None:
+        self.payload("rebuild")
+
+        result = self.payload("traverse", r"docs\README.md")
+
+        self.assertEqual(result["start"], "docs/README.md")
+        self.assertEqual(result, self.payload("traverse", "docs/README.md"))
 
     def test_status_and_doctor_detect_stale_markdown_and_tampered_fts(self) -> None:
         self.run_cli("rebuild")
@@ -618,6 +669,22 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         self.assertIn("$process.StandardInput.BaseStream.Write(", powershell)
         self.assertIn('.read `"$sqlPathForSqlite`"', powershell)
 
+    def test_powershell_ignores_sqlite_init_and_checks_json_before_output(self) -> None:
+        powershell = POWERSHELL_QUERY.read_text(encoding="utf-8")
+
+        self.assertIn('"NUL"', powershell)
+        self.assertIn('"/dev/null"', powershell)
+        self.assertIn('ArgumentList.Add("-init")', powershell)
+        self.assertIn('ArgumentList.Add("-batch")', powershell)
+        self.assertIn('-batch -init {0} -readonly', powershell)
+        self.assertIn(
+            ".headers off`n.mode list`nSELECT value FROM index_metadata", powershell
+        )
+        self.assertLess(
+            powershell.index('ConvertFrom-Json -InputObject $output'),
+            powershell.index('Write-Output $output'),
+        )
+
     @unittest.skipUnless(
         os.name == "nt", "Windows PowerShell and sqlite3.exe are required"
     )
@@ -692,6 +759,16 @@ class RepoDocsRetrievalTests(unittest.TestCase):
         failed = invoke("search", query)
         self.assertEqual(failed.returncode, 2, failed.stdout + failed.stderr)
         self.assertIn("repo docs query error: native SQLite query failed", failed.stderr)
+
+        (native_dir / SEARCH_SQL.name).write_text(
+            "SELECT 'plain text';\n", encoding="utf-8"
+        )
+        invalid_json = invoke("search", query)
+        self.assertEqual(
+            invalid_json.returncode, 2, invalid_json.stdout + invalid_json.stderr
+        )
+        self.assertEqual(invalid_json.stdout, "")
+        self.assertIn("native SQLite returned invalid JSON", invalid_json.stderr)
 
         database.write_bytes(b"not sqlite")
         malformed = invoke("search", query)
