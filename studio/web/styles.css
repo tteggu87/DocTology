@@ -1087,13 +1087,18 @@ body {
 .key-details input { margin: 0; accent-color: var(--ink); }
 .model-discovery { justify-content: flex-start; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--rule); }
 .model-defaults { display: grid; grid-template-columns: minmax(0, 2fr) minmax(7.5em, 1fr); gap: 12px; }
-#llm-custom-model { margin-top: 6px; }
+#llm-custom-model, #llm-ocr-model-input { margin-top: 6px; }
+.ocr-settings { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--wire); }
+.ocr-settings h3 { margin: 0; font-size: 1rem; }
+.ocr-settings .ocr-note { margin-top: 8px; line-height: 1.55; }
+.ocr-settings .model-discovery { margin-top: 12px; padding: 0; border: 0; }
+#email-ocr-status { display: block; color: var(--muted); overflow-wrap: anywhere; }
 #llm-model-capabilities:not(:empty) { margin-top: 10px; padding-left: 9px; border-left: 2px solid var(--wire); font-variant-numeric: tabular-nums; }
 .llm-settings footer { padding-top: 14px; border-top: 1px solid var(--rule); }
 #llm-save-btn { background: var(--ink); border-color: var(--ink); color: var(--white); }
 #llm-save-btn:hover { background: var(--slate); }
 .llm-settings button:disabled { cursor: wait; opacity: .65; }
-#llm-models-status[data-tone="error"], #llm-save-status { color: var(--rust); }
+#llm-models-status[data-tone="error"], #llm-ocr-models-status[data-tone="error"], #llm-save-status { color: var(--rust); }
 #llm-save-status:not(:empty) { margin-top: 10px; }
 #onnx-settings-dialog {
   width: min(94vw, 640px); max-height: 92dvh; padding: 0;

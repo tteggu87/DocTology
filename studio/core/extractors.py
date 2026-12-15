@@ -1,7 +1,10 @@
 """Deterministic, UTF-8 Markdown companions for the Studio raw document inbox."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 import csv
 import hashlib
 from html.parser import HTMLParser
@@ -21,10 +24,10 @@ from studio.core import kordoc, local_ocr
 
 TEXT_SOURCE_EXTS = frozenset({".md", ".markdown", ".txt", ".json", ".yaml", ".yml"})
 CONVERTIBLE_SOURCE_EXTS = frozenset({
-    ".pdf", ".docx", ".pptx", ".doc", ".rtf", ".csv", ".html", ".htm", *kordoc.AVAILABLE_EXTS,
+    ".gif", ".bmp", ".pdf", ".docx", ".pptx", ".doc", ".rtf", ".csv", ".html", ".htm", *kordoc.AVAILABLE_EXTS,
 })
 ALL_INTAKE_EXTS = TEXT_SOURCE_EXTS | CONVERTIBLE_SOURCE_EXTS
-_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 _INFORMATIONAL = frozenset({"PAGE_BOUNDARY_APPROXIMATE", "OCR_APPLIED"})
 _META_FIELDS = {
     "original_source", "source_format", "original_sha256", "page_count", "slide_count",
@@ -99,12 +102,33 @@ def _pdf_mode() -> str:
     return {"1": "fallback", "force": "force"}.get(os.getenv("STUDIO_KORDOC_PDF", ""), "builtin")
 
 
-def extraction_identity(ext: str) -> str:
+@dataclass(frozen=True, slots=True)
+class OCRProvider:
+    identity: str
+    ocr_image: Callable[[Path], tuple[str, list[str]]]
+    ocr_pdf_pages: Callable[[Path, list[str]], tuple[list[str], list[str]]]
+
+
+# Graph gates, citation checks and index refreshes can run below several layers
+# of library calls. Scope their live lookup to one request, never process-wide.
+_request_ocr_id: ContextVar[Callable[[], str] | None] = ContextVar("request_ocr_id", default=None)
+
+
+@contextmanager
+def use_ocr_identity(resolve: Callable[[], str]):
+    token = _request_ocr_id.set(resolve)
+    try:
+        yield
+    finally:
+        _request_ocr_id.reset(token)
+
+
+def extraction_identity(ext: str, *, ocr_id: str | None = None) -> str:
     """Stable conversion identity. Changes invalidate only the affected formats."""
     ext = "." + ext.lower().lstrip(".")
     components = ["studio-2", ext[1:]]
     if ext in _IMAGE_EXTS or (ext == ".pdf" and _pdf_mode() != "force"):
-        components.append(local_ocr.ocr_identity())
+        components.append(ocr_id if ocr_id is not None else local_ocr.ocr_identity())
     if ext == ".pdf":
         components.append(_pdf_mode())
         if _pdf_mode() != "force":
@@ -138,7 +162,8 @@ def legacy_pdf_preview(meta: dict[str, Any]) -> bool:
     )
 
 
-def extraction_issues(root: Path, relative: str, *, allow_legacy_preview: bool = False) -> list[str]:
+def extraction_issues(root: Path, relative: str, *, allow_legacy_preview: bool = False,
+                      ocr_id: str | None = None) -> list[str]:
     """Reopen both members of a Studio pair. Never follow a path from frontmatter."""
     suffix = ".extracted.md"
     if not relative.lower().endswith(suffix):
@@ -176,7 +201,9 @@ def extraction_issues(root: Path, relative: str, *, allow_legacy_preview: bool =
         issues.append("COMPANION_CHANGED")
     if allow_legacy_preview and legacy_pdf_preview(meta) and not issues:
         return ["LEGACY_PREVIEW"]
-    if meta.get("extraction_version") != extraction_identity(ext):
+    if ocr_id is None and (ext in _IMAGE_EXTS or ext == ".pdf") and (resolve := _request_ocr_id.get()):
+        ocr_id = resolve()
+    if meta.get("extraction_version") != extraction_identity(ext, ocr_id=ocr_id):
         issues.append("STALE_EXTRACTION")
     if meta.get("extraction_status") != "complete" and not issues:
         issues.append("PARTIAL_PARSE")
@@ -451,7 +478,7 @@ def _html(path: Path, warnings: list[str]) -> str:
     return "\n\n".join(lines)
 
 
-def _pdf_body(path: Path) -> dict[str, Any]:
+def _pdf_body(path: Path, ocr_provider: OCRProvider | None = None) -> dict[str, Any]:
     if _pdf_mode() == "force":
         return kordoc.extract_kordoc(path, ".pdf")
     engine = _distribution("pypdf", "PyMuPDF")
@@ -467,7 +494,7 @@ def _pdf_body(path: Path) -> dict[str, Any]:
     warnings: list[str] = []
     missing = [n for n, page in enumerate(pages, 1) if not page.strip()]
     if missing:
-        pages, warnings = local_ocr.ocr_pdf_pages(path, pages)
+        pages, warnings = (ocr_provider or local_ocr).ocr_pdf_pages(path, pages)
         if any(pages[n - 1].strip() for n in missing):
             warnings.append("OCR_APPLIED")
         if any(not p.strip() for p in pages):
@@ -527,7 +554,8 @@ def _render_companion(
             "extractionWarnings": codes, "bodySha256": body_sha, "extractionEngine": engine}
 
 
-def extract_to_markdown(file_path: Path, original_rel_path: str) -> dict[str, Any]:
+def extract_to_markdown(file_path: Path, original_rel_path: str, *,
+                        ocr_provider: OCRProvider | None = None) -> dict[str, Any]:
     ext = Path(original_rel_path).suffix.lower()
     if ext not in CONVERTIBLE_SOURCE_EXTS:
         raise ValueError("Unsupported extension")
@@ -535,19 +563,20 @@ def extract_to_markdown(file_path: Path, original_rel_path: str) -> dict[str, An
         raise ValueError("Document exceeds 25,000,000 bytes")
     with file_path.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    version = extraction_identity(ext)
+    ocr_id = ocr_provider.identity if ocr_provider else None
+    version = extraction_identity(ext, ocr_id=ocr_id)
     count = None
     engine, mode = "studio", "unknown"
     warnings: list[str] = []
     ocr_pages: list[int] = []
     try:
         if ext in _IMAGE_EXTS:
-            body, warnings = local_ocr.ocr_image(file_path)
-            engine = local_ocr.ocr_identity()
+            body, warnings = (ocr_provider or local_ocr).ocr_image(file_path)
+            engine = ocr_id or local_ocr.ocr_identity()
             if body.strip():
                 warnings.append("OCR_APPLIED")
         elif ext == ".pdf" or ext in kordoc.AVAILABLE_EXTS:
-            result = _pdf_body(file_path) if ext == ".pdf" else kordoc.extract_kordoc(file_path, ext)
+            result = _pdf_body(file_path, ocr_provider) if ext == ".pdf" else kordoc.extract_kordoc(file_path, ext)
             body, count, mode = result["body"], result["pageCount"], result["pageMode"]
             engine, warnings = result["engine"], list(result["warnings"])
             ocr_pages = result.get("ocrPages", [])

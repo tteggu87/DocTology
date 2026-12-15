@@ -7,7 +7,7 @@ superseded_by: N/A
 
 # Entrypoints
 
-- [Classic Outlook import](../../studio/core/outlook_mail.py) is available both inside Studio v2's **이메일** tab (`/api/v2/outlook/{status,folders,messages,export}`) and via the [CLI wrapper](../../scripts/outlook_to_markdown.py) (`folders`, `export --folder <path> --out <workspace>/raw/outlook`). The [Windows instructions](../../studio/README.md) describe date filters, image handling and retry behavior.
+- [Classic Outlook import](../../studio/core/outlook_mail.py) is available both inside Studio v2's **이메일** tab (`/api/v2/outlook/{status,folders,messages,export,export/stream}`) and via the [CLI wrapper](../../scripts/outlook_to_markdown.py) (`folders`, `export --folder <path> --out <workspace>/raw/outlook`). The [Windows instructions](../../studio/README.md) describe date filters, image handling and retry behavior.
 
 - [Studio-v2.bat](../../Studio-v2.bat) starts the [source launcher](../../scripts/run_studio.py) on a free port. The [browser](../../studio/web/app.js) starts with `GET /api/v2/session` and supports older servers through health and graph discovery. [Windows startup verification](../../.github/workflows/studio-windows-startup.yml) drives the actual BAT and Edge.
 
@@ -21,7 +21,7 @@ superseded_by: N/A
 
 - [Index setup](../../scripts/prepare_studio_index.py) initializes missing search schema and local retrieval state. Use `--passages` to opt into overlapping overflow windows, `--no-passages` to turn them off. The scale evaluator accepts `--token-coverage`. The Studio endpoint `GET /api/v2/retrieval/status` exposes per-source `vectorCoverage` and the active profile. Reindexing covers both wiki and raw Markdown. [Policy selection](../../scripts/tune_studio_search.py) accepts `--demo` or disjoint `--train` and `--holdout` files. `--apply` is available only for the latter.
 
-- [Studio v2 document processing](../../studio/README.md) uses an optional [pinned parser](../../studio/package.json) installed with `npm ci --prefix studio --ignore-scripts`. Set `STUDIO_OCR=1` for local OCR or `STUDIO_RERANK=1` for local passage reranking.
+- [Studio v2 document processing](../../studio/README.md) uses an optional [pinned parser](../../studio/package.json) installed with `npm ci --prefix studio --ignore-scripts`. The [launcher](../../studio/__main__.py) restores optional OCR settings. Use [API settings](../../studio/README.md#이미지-ocr-설정) or `POST /api/v2/llm/config` to select Vision LLM or Tesseract. `POST /api/v2/llm/models` accepts `target="ocr"` for a temporary connection check. `GET /api/v2/health` reports the active extraction identity. The legacy local OCR switch `STUDIO_OCR=1` and local reranker switch `STUDIO_RERANK=1` remain available.
 - [Studio evaluation](../../scripts/bench_studio_v2.py) accepts `--root`, `--queries` and `--require-onnx`. The older [ranking benchmark](../../scripts/bench_wiki_query.py) uses injected semantic scores.
 
 - [Studio v2](../../studio/README.md) runs with `python3 scripts/run_studio.py --root <workspace> --open` after installing [its dependencies](../../requirements-studio.txt). [macOS](../../Studio-v2.command) and [Windows](../../Studio-v2.bat) prefer the repository's local virtual environment. The original Wiki Studio launchers remain separate.

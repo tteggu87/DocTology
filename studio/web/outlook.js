@@ -35,7 +35,19 @@ export function createOutlookController({
   switchTab,
   onSelectExportedForIngest,
 }) {
+  function renderOcrStatus() {
+    const engine = state.health?.extraction?.ocr;
+    const config = state.llmConfig || state.health?.llm;
+    const vision = config?.ocrMode === "llm";
+    const local = config?.ocrMode === "tesseract" || engine?.startsWith("local-") || engine === "unavailable";
+    $("email-ocr-status").textContent = vision && config.ocrConfigured
+      ? "멀티모달 LLM · " + config.ocrEffectiveModel
+      : !vision && local ? "로컬 Tesseract" + (engine === "unavailable" ? " · 설치 확인 필요" : "")
+      : "미설정 · API 설정에서 지정";
+  }
+
   function updateEmailControls() {
+    renderOcrStatus();
     const busy = state.emailBusy;
     const available = Boolean(state.emailStatus?.canExport);
     const hasFolders = state.emailFolders.length > 0;
@@ -405,6 +417,7 @@ export function createOutlookController({
 
   return {
     loadOutlookFolders,
+    renderOcrStatus,
     bindEvents,
   };
 }

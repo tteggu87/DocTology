@@ -127,14 +127,24 @@ npm ci --prefix studio --ignore-scripts --no-audit --no-fund
 
 - `kordoc` 4.25.83으로 HWP, HWPX, HML, HWPML, XLS, XLSX를 변환합니다. 별도 설치본은 `STUDIO_KORDOC_DIR`에 패키지 폴더의 절대 경로를 지정합니다. `off`는 연동을 끕니다. 별도 Node 프로세스에 파일 바이트만 전달하며 문서별 제한 시간은 45초입니다. V8의 old space 제한은 384MiB이고 프로세스 전체 메모리 한도와는 다릅니다.
 - PDF는 기본 추출기를 사용합니다. `STUDIO_KORDOC_PDF=1`은 기본 추출기가 예외를 낸 경우에만 kordoc을 시도합니다. `STUDIO_KORDOC_PDF=force`는 처음부터 kordoc을 사용하고 별도의 자동 OCR은 수행하지 않습니다.
-- 스캔 PDF와 PNG·JPG·WebP는 Tesseract, 언어 데이터, Pillow가 필요합니다. PDF를 이미지로 그릴 때는 Poppler의 `pdftoppm`도 필요합니다. OCR은 기본적으로 꺼져 있습니다. 시스템의 언어 데이터나 `studio/.tessdata/`에 `kor.traineddata`와 `eng.traineddata`를 준비하세요. 경로를 직접 지정한 `TESSDATA_PREFIX`가 우선합니다.
+
+### 이미지 OCR 설정
+
+**API 설정 → 이미지 OCR 설정**에서 인식 방식을 선택합니다. 기본값은 **사용 안 함**입니다. 기존 환경 변수 `STUDIO_OCR=1`이 있으면 이 상태에서도 로컬 Tesseract를 사용합니다.
+
+- **멀티모달 LLM**을 선택하면 가져온 이미지와 텍스트가 없는 PDF 쪽을 선택한 서버로 전송합니다. 사내 문서를 처리하기 전에 전송 가능한 주소인지 확인하세요. OCR 엔드포인트와 모델 ID를 비워 두면 각각 기본 주소와 기본 모델을 사용합니다. **OCR 모델 불러오기**로 목록에서 고르거나 ID를 직접 입력하세요. 목록에 있는 모델이 이미지 입력을 지원하는지는 별도로 확인해야 합니다.
+- 기본 주소와 같으면 전용 키를 비웠을 때 기본 키를 사용합니다. 다른 주소에서는 전용 키를 입력하거나 **이 OCR 주소로 기본 API 키 전송**을 직접 선택해야 키가 전송됩니다. 주소를 변경하면 이전 주소의 전용 키와 재사용 동의는 적용되지 않습니다. 주소와 키가 같으면 기본 모델과 RPM·TPM 한도를 공유합니다.
+- Vision OCR은 PNG·JPEG·WebP·GIF·BMP를 최대 25,000,000바이트, 2,400만 화소까지 받습니다. Pillow가 있으면 첫 프레임을 긴 변 최대 1,600px로 줄여 전송합니다. Pillow가 없으면 4,000,000바이트 이하 PNG·JPEG·WebP만 원본 그대로 보냅니다. PDF는 Poppler의 `pdftoppm` 또는 `pypdfium2`와 Pillow가 필요합니다.
+- 위키에서는 `state/ocr_cache/<엔진 ID>/<이미지 SHA-256>.json`에 전사한 텍스트를 저장합니다. 민감한 내용이 포함될 수 있습니다. 캐시를 삭제하면 다음 추출 때 다시 요청합니다. 읽기 전용 프로젝트에서는 캐시를 쓰지 않습니다. 엔드포인트나 모델을 바꾼 뒤에는 영향을 받는 원본을 다시 가져오세요.
+- **이메일** 탭에서 **이미지 텍스트 OCR 추출**을 선택하면 저장하는 이미지에도 적용합니다. OCR이 꺼져 있으면 기존 로컬 Pillow·pytesseract 경로를 시도합니다. 독립 실행 CLI의 `--ocr`도 로컬 전용입니다.
+- **로컬 Tesseract**는 환경 변수 없이 선택할 수 있습니다. PNG·JPEG·WebP를 처리하려면 Tesseract, 언어 데이터, Pillow를 설치하세요. PDF에는 `pdftoppm`도 필요합니다. 시스템의 언어 데이터나 `studio/.tessdata/`에 `kor.traineddata`와 `eng.traineddata`를 준비하세요. 직접 지정한 `TESSDATA_PREFIX`가 우선합니다.
 
 ```sh
 .venv/bin/python -m pip install Pillow
 STUDIO_OCR=1 STUDIO_OCR_LANG=kor+eng .venv/bin/python scripts/run_studio.py --root /path/to/wiki --open
 ```
 
-OCR은 로컬에서 수행합니다. 텍스트가 비어 있는 PDF 쪽만 문서당 최대 12쪽까지 처리합니다. 한 문서당 45초와 개별 명령당 12초의 제한을 적용합니다. 시간 초과, 낮은 신뢰도, 누락된 쪽, 잘린 표 등은 작업 보드에서 반영을 보류합니다. 숫자와 단위는 원본을 대조하세요. 문자 인식이 성공해도 표 레이아웃까지 복원되지는 않습니다.
+두 방식 모두 PDF에서 텍스트가 비어 있는 쪽만 문서당 최대 12쪽까지 처리합니다. 로컬 Tesseract에는 한 문서당 45초와 개별 명령당 12초의 제한을 적용합니다. 시간 초과, 낮은 신뢰도, 누락된 쪽, 잘린 표 등은 작업 보드에서 반영을 보류합니다. 숫자와 단위는 원본을 대조하세요. 문자 인식이 성공해도 표 레이아웃까지 복원되지는 않습니다.
 
 ### 추출본 검토와 재처리
 

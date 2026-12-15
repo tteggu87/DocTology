@@ -194,13 +194,13 @@
               <div>
                 <p id="raw-drop-label">파일 또는 폴더를 여기에 끌어다 놓으세요.</p>
                 <p class="drop-formats">MD · TXT · PDF · PPTX · DOCX · CSV · HTML · DOC · RTF · JSON · YAML</p>
-                <p id="optional-formats" class="drop-formats">HWP · HWPX · HML · HWPML · XLS · XLSX (kordoc) · PNG · JPG · WebP (OCR)</p>
+                <p id="optional-formats" class="drop-formats">HWP · HWPX · HML · HWPML · XLS · XLSX (kordoc) · PNG · JPG · WebP · GIF · BMP (OCR)</p>
                 <div class="dropzone-actions">
                   <button id="upload-raw-btn" class="btn-sm" type="button">원문 파일 추가</button>
                   <button id="upload-folder-btn" class="btn-sm" type="button">폴더 올리기</button>
                   <button id="import-folder-btn" class="btn-sm" type="button" aria-haspopup="dialog" aria-controls="import-folder-dialog">로컬 폴더 가져오기</button>
                 </div>
-                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml,.pdf,.docx,.pptx,.doc,.rtf,.csv,.html,.htm,.hwp,.hwpx,.hml,.hwpml,.xls,.xlsx,.png,.jpg,.jpeg,.webp" multiple class="hidden">
+                <input id="raw-file-upload" type="file" accept=".md,.markdown,.txt,.json,.yaml,.yml,.pdf,.docx,.pptx,.doc,.rtf,.csv,.html,.htm,.hwp,.hwpx,.hml,.hwpml,.xls,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.bmp" multiple class="hidden">
                 <input id="raw-folder-upload" type="file" webkitdirectory multiple class="hidden">
               </div>
               <div id="intake-progress" class="intake-progress" hidden>
@@ -353,9 +353,9 @@
                 <input id="email-save-images-checkbox" type="checkbox" checked />
                 이미지 assets/ 저장 및 본문 연결
               </label>
-              <label class="checkbox-label" title="저장된 이미지에서 로컬 OCR 텍스트를 추출해 위키 검색·합성에 포함합니다.">
+              <label class="checkbox-label" title="멀티모달 LLM을 선택하면 저장한 메일 이미지를 해당 엔드포인트로 보냅니다. 미설정 시 로컬 Tesseract를 시도합니다.">
                 <input id="email-ocr-checkbox" type="checkbox" />
-                이미지 텍스트 OCR 추출
+                <span>이미지 텍스트 OCR 추출 <span id="email-ocr-status" role="status">설정 확인 중…</span></span>
               </label>
             </div>
             <div id="email-export-progress-wrap" class="email-export-progress" hidden>
@@ -585,6 +585,34 @@
           </div>
         </div>
         <p id="llm-model-capabilities"></p>
+        <section class="ocr-settings" aria-labelledby="llm-ocr-title">
+          <h3 id="llm-ocr-title">이미지 OCR 설정</h3>
+          <label for="llm-ocr-mode">인식 방식</label>
+          <select id="llm-ocr-mode">
+            <option value="off">사용 안 함</option>
+            <option value="llm">멀티모달 LLM (권장)</option>
+            <option value="tesseract">로컬 Tesseract</option>
+          </select>
+          <fieldset id="llm-ocr-llm-fields" hidden disabled>
+            <p class="ocr-note">가져온 이미지와 텍스트가 없는 PDF 쪽을 OCR 서버로 보냅니다. 메일 이미지는 내보낼 때 OCR을 선택한 경우에만 전송합니다.</p>
+            <label for="llm-ocr-base-url">OCR 엔드포인트</label>
+            <input id="llm-ocr-base-url" type="url" autocomplete="off" spellcheck="false" placeholder="비우면 기본 API 엔드포인트 사용" />
+            <label for="llm-ocr-api-key">OCR 전용 API 키</label>
+            <input id="llm-ocr-api-key" type="password" autocomplete="off" aria-describedby="llm-ocr-key-status" />
+            <div class="key-details">
+              <p id="llm-ocr-key-status" role="status"></p>
+              <label><input id="llm-ocr-clear-key" type="checkbox" /> 전용 키 지우기</label>
+              <label id="llm-ocr-reuse-label" hidden><input id="llm-ocr-reuse-key" type="checkbox" /> 이 OCR 주소로 기본 API 키 전송</label>
+            </div>
+            <div class="model-discovery">
+              <button id="llm-ocr-fetch-models-btn" type="button">OCR 모델 불러오기</button>
+              <p id="llm-ocr-models-status" role="status"></p>
+            </div>
+            <label for="llm-ocr-model-select">이미지를 지원하는 OCR 모델</label>
+            <select id="llm-ocr-model-select"><option value="">직접 입력</option></select>
+            <input id="llm-ocr-model-input" type="text" aria-label="OCR 모델 ID 직접 입력" placeholder="비우면 기본 모델 사용" autocomplete="off" spellcheck="false" />
+          </fieldset>
+        </section>
       </fieldset>
       <p id="llm-storage-note"></p>
       <p id="llm-save-status" role="status"></p>

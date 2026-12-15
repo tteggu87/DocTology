@@ -40,7 +40,7 @@ class LLMCancelledError(RuntimeError):
 @dataclass(frozen=True, slots=True)
 class LLMMessage:
     role: str
-    content: str
+    content: str | list[dict[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,9 +269,18 @@ def _parse_retry_after(headers: Any) -> float | None:
 
 
 def _estimate_prompt_tokens(request: LLMRequest) -> int:
-    chars = sum(len(m.content) for m in request.messages)
+    chars = images = 0
+    for message in request.messages:
+        if isinstance(message.content, str):
+            chars += len(message.content)
+            continue
+        for part in message.content:
+            if part.get("type") == "image_url":
+                images += 1
+            elif part.get("type") == "text":
+                chars += len(part.get("text", ""))
     # Conservative prompt estimate (~2 chars/token for Korean/English mixed text).
-    return max(32, int(chars / 2.0))
+    return max(32, chars // 2 + 1024 * images)
 
 
 def _estimate_request_tokens(request: LLMRequest) -> int:
@@ -583,6 +592,21 @@ def save_llm_config(workspace_root: Path, config: dict[str, str]) -> Path:
     return workspace_root / "state" / _CONFIG_NAME
 
 
+def _public_url(url: str, health: bool) -> str:
+    parsed = urlparse(url)
+    path = parsed.path
+    if health and path not in {"", "/v1", "/api/v1", "/v1/chat/completions"}:
+        path = ""  # Custom endpoint paths may contain credentials.
+    return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], path=path,
+                           query="", fragment="", params="").geturl()
+
+
+def _key_preview(key: str) -> str:
+    if len(key) > 8:
+        return ("sk-" if key.startswith("sk-") else "") + "••••" + key[-4:]
+    return "••••" if key else ""
+
+
 class OpenAICompatibleClient:
     """Stdlib HTTP client for OpenAI-compatible endpoints (OpenAI, Ollama, LM Studio, OpenRouter)."""
 
@@ -594,6 +618,11 @@ class OpenAICompatibleClient:
         default_model: str = "",
         default_reasoning_effort: str = "",
         reasoning_format: str = "auto",
+        ocr_mode: str = "off",
+        ocr_base_url: str = "",
+        ocr_api_key: str = "",
+        ocr_model: str = "",
+        ocr_reuse_main_key: bool = False,
         timeout: float = 60.0,
         max_rpm: float | None = None,
         max_tpm: int | None = None,
@@ -602,6 +631,11 @@ class OpenAICompatibleClient:
     ) -> None:
         self._lock = threading.Lock()
         self._api_key = ""
+        self._ocr_api_key = ""
+        self.ocr_mode = "off"
+        self.ocr_model = ""
+        self.ocr_base_url = ""
+        self.ocr_reuse_main_key = False
         self._explicit_max_rpm = max_rpm
         self._explicit_max_tpm = max_tpm
         self._config_generation = 0
@@ -610,18 +644,33 @@ class OpenAICompatibleClient:
         self.max_retries_429 = max(0, int(max_retries_429))
         self.max_retries_transient = max(0, int(max_retries_transient))
         self.configure(base_url=base_url, api_key=api_key, reasoning_format=reasoning_format,
-                       default_model=default_model, default_reasoning_effort=default_reasoning_effort)
+                       default_model=default_model, default_reasoning_effort=default_reasoning_effort,
+                       ocr_mode=ocr_mode, ocr_base_url=ocr_base_url, ocr_api_key=ocr_api_key,
+                       ocr_model=ocr_model, ocr_reuse_main_key=ocr_reuse_main_key)
         self.timeout = float(timeout)
 
     def configure(self, *, base_url: str | None = None, api_key: str | None = None,
                   clear_api_key: bool = False, default_model: str | None = None,
-                  default_reasoning_effort: str | None = None, reasoning_format: str | None = None) -> None:
+                  default_reasoning_effort: str | None = None, reasoning_format: str | None = None,
+                  ocr_mode: str | None = None, ocr_base_url: str | None = None, ocr_api_key: str | None = None,
+                  ocr_model: str | None = None, ocr_reuse_main_key: bool | None = None) -> None:
         if reasoning_format is not None:
             reasoning_format = validate_format(reasoning_format)
-        if api_key and (not api_key.isascii() or any(not c.isprintable() for c in api_key)):
-            raise ValueError("Invalid API key")
+        for key in (api_key, ocr_api_key):
+            if key is not None and (not isinstance(key, str) or not key.isascii() or not key.isprintable()):
+                raise ValueError("Invalid API key")
+        if ocr_mode is not None and ocr_mode not in ("off", "llm", "tesseract"):
+            raise ValueError("Invalid OCR mode")
+        if ocr_reuse_main_key is not None and type(ocr_reuse_main_key) is not bool:
+            raise ValueError("ocrReuseMainKey must be a boolean")
+        if any(value is not None and not isinstance(value, str) for value in (ocr_base_url, ocr_model)):
+            raise ValueError("OCR endpoint and model must be strings")
+        if ocr_base_url is not None:
+            ocr_base_url = validate_base_url(ocr_base_url) if ocr_base_url.strip() else ""
         retired_limiter: _RateLimiter | None = None
+        retired_ocr: OpenAICompatibleClient | None = None
         with self._lock:
+            old_endpoint = self.ocr_base_url or getattr(self, "base_url", "")
             url_changed = False
             auth_changed = False
             if base_url is not None:
@@ -643,38 +692,101 @@ class OpenAICompatibleClient:
                 self.reasoning_format = reasoning_format
             if default_reasoning_effort is not None:
                 self.default_reasoning_effort = default_reasoning_effort.strip().lower()
+            if ocr_mode is not None:
+                self.ocr_mode = ocr_mode
+            if ocr_model is not None:
+                self.ocr_model = ocr_model.strip()
+            if ocr_base_url is not None:
+                self.ocr_base_url = ocr_base_url
+            if old_endpoint != (self.ocr_base_url or self.base_url):
+                self._ocr_api_key = ""
+                self.ocr_reuse_main_key = False
+            if ocr_api_key is not None:
+                self._ocr_api_key = ocr_api_key
+            if ocr_reuse_main_key is not None:
+                self.ocr_reuse_main_key = ocr_reuse_main_key
+            retired_ocr = getattr(self, "_ocr_client", None)
+            self._ocr_client: OpenAICompatibleClient | None = None
             if url_changed or auth_changed:
                 self._config_generation += 1
                 retired_limiter = self._limiter
                 self._limiter = _RateLimiter(max_rpm=self._explicit_max_rpm, max_tpm=self._explicit_max_tpm)
         if retired_limiter is not None:
             retired_limiter.wake_waiters()
+        if retired_ocr is not None:
+            with retired_ocr._lock:
+                retired_ocr._config_generation += 1
+                ocr_limiter = retired_ocr._limiter
+            ocr_limiter.wake_waiters()
 
     def private_config(self) -> dict[str, str]:
         """Coherent settings for provider requests and the private config file."""
         with self._lock:
             return {"baseUrl": self.base_url, "apiKey": self._api_key,
                     "defaultModel": self.default_model, "defaultReasoningEffort": self.default_reasoning_effort,
+                    **({"ocrMode": self.ocr_mode} if self.ocr_mode != "off" else {}),
+                    **({"ocrBaseUrl": self.ocr_base_url} if self.ocr_base_url else {}),
+                    **({"ocrApiKey": self._ocr_api_key} if self._ocr_api_key else {}),
+                    **({"ocrModel": self.ocr_model} if self.ocr_model else {}),
+                    **({"ocrReuseMainKey": "1"} if self.ocr_reuse_main_key else {}),
                     **({"reasoningFormat": self.reasoning_format} if self.reasoning_format != "auto" else {})}
+
+    def resolve_ocr_client(self) -> OpenAICompatibleClient:
+        """Share quota for the same credentials, even when the OCR model differs."""
+        with self._lock:
+            url = self.ocr_base_url or self.base_url
+            key = self._ocr_api_key
+            if not key and (url == self.base_url or self.ocr_reuse_main_key):
+                key = self._api_key
+            if (url, key) == (self.base_url, self._api_key):
+                return self
+            if self._ocr_client is None:
+                self._ocr_client = OpenAICompatibleClient(
+                    url, api_key=key, default_model=self.ocr_model or self.default_model,
+                    timeout=self.timeout, max_rpm=self._explicit_max_rpm, max_tpm=self._explicit_max_tpm,
+                    max_retries_429=self.max_retries_429, max_retries_transient=self.max_retries_transient,
+                )
+            return self._ocr_client
+
+    def redact_catalog(self, models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Catalog names and reasoning levels are untrusted provider output."""
+        with self._lock:
+            secrets = sorted((self._api_key, self._ocr_api_key), key=len, reverse=True)
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            if isinstance(value, str):
+                for key in secrets:
+                    if key:
+                        value = value.replace(key, "[redacted]")
+            return value
+
+        return [{k: clean(v) for k, v in model.items()} for model in models]
 
     def public_config(self, *, health: bool = False) -> dict[str, Any]:
         config = self.private_config()
-        key = config.pop("apiKey")
-        parsed = urlparse(config["baseUrl"])
-        path = parsed.path
-        if health and path not in {"", "/v1", "/api/v1", "/v1/chat/completions"}:
-            path = ""  # Custom endpoint paths may contain credentials.
-        config["baseUrl"] = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], path=path,
-                                             query="", fragment="", params="").geturl()
-        if key:
-            config = {k: v.replace(key, "[redacted]") for k, v in config.items()}
-        preview = ""
-        if key:
-            preview = "••••"
-            if len(key) > 8:
-                preview = ("sk-" if key.startswith("sk-") else "") + preview + key[-4:]
-        return {**config, "provider": "openai_compatible", "apiKeyPreview": preview, "hasApiKey": bool(key),
-                "configured": bool(config["defaultModel"] and (parsed.hostname != "api.openai.com" or key))}
+        key, ocr_key = config.pop("apiKey"), config.pop("ocrApiKey", "")
+        mode = config.get("ocrMode", "off")
+        reuse = config.pop("ocrReuseMainKey", "") == "1"
+        url = config["baseUrl"]
+        ocr_url = config.get("ocrBaseUrl") or url
+        using_main = bool(mode == "llm" and key and not ocr_key and (ocr_url == url or reuse))
+        model = config.get("ocrModel", "") or (config["defaultModel"] if mode == "llm" else "")
+        config.update(baseUrl=_public_url(url, health), ocrBaseUrl=_public_url(config.get("ocrBaseUrl", ""), health),
+                      ocrMode=mode, ocrModel=config.get("ocrModel", ""), ocrEffectiveModel=model,
+                      ocrEffectiveBaseUrl=_public_url(ocr_url, health))
+        for secret in sorted((key, ocr_key), key=len, reverse=True):
+            if secret:
+                config = {k: v.replace(secret, "[redacted]") for k, v in config.items()}
+        return {
+            **config, "provider": "openai_compatible", "apiKeyPreview": _key_preview(key), "hasApiKey": bool(key),
+            "configured": bool(config["defaultModel"] and (urlparse(url).hostname != "api.openai.com" or key)),
+            "ocrReuseMainKey": reuse, "ocrHasApiKey": bool(ocr_key), "ocrApiKeyPreview": _key_preview(ocr_key),
+            "ocrUsingMainKey": using_main,
+            "ocrConfigured": mode == "tesseract" or bool(mode == "llm" and model and (
+                urlparse(ocr_url).hostname != "api.openai.com" or ocr_key or using_main)),
+        }
 
     def _snapshot_request(self, request: LLMRequest, *, stream: bool) -> tuple[Request, _RateLimiter, int]:
         with self._lock:
@@ -705,7 +817,10 @@ class OpenAICompatibleClient:
         fields = reasoning_fields(model, effort, mode)
         if fields:
             payload.update(fields)
-        else:
+        if not fields or (
+            any(isinstance(m.content, list) for m in request.messages)
+            and fields.get("reasoning_effort") in (None, "off", "none")
+        ):
             payload["temperature"] = request.temperature
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = Request(_provider_endpoint(config["baseUrl"], "/chat/completions"), data=data, headers=headers, method="POST")

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 import hashlib
 from itertools import count
 import os
@@ -22,6 +22,7 @@ from studio.core.extractors import (
     ALL_INTAKE_EXTS,
     CONVERTIBLE_SOURCE_EXTS,
     MAX_BINARY_FILE_BYTES,
+    OCRProvider,
     TEXT_SOURCE_EXTS,
     body_digest_matches,
     companion_extracted_relpath,
@@ -29,6 +30,7 @@ from studio.core.extractors import (
     extraction_issues,
     parse_original_source_meta,
 )
+from studio.core.safe_files import open_directory as _open_directory, read_regular_file as _read_intake_file
 
 _IGNORED_DIRS = frozenset({".git", "state", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})
 _ALLOWED_EXTS = TEXT_SOURCE_EXTS
@@ -60,35 +62,6 @@ def _relative_path(value: str) -> Path:
     ):
         raise ValueError("Unsafe relative path")
     return Path(value)
-
-
-@contextmanager
-def _open_directory(root: Path, relative: Path, *, create: bool = False):
-    """Pin each directory component on systems with openat; reject linked directories."""
-    with ExitStack() as stack:
-        directory = root
-        fd = None
-        flags = 0
-        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
-            flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-            fd = os.open(directory, flags)
-            stack.callback(os.close, fd)
-        elif root.resolve(strict=True) != root:
-            raise ValueError("Symlinked directory is forbidden")
-        for part in relative.parts:
-            directory = directory / part
-            name = directory if fd is None else part
-            if create:
-                try:
-                    os.mkdir(name, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            if fd is not None:
-                fd = os.open(name, flags, dir_fd=fd)
-                stack.callback(os.close, fd)
-            elif directory.is_symlink() or directory.resolve() != directory:
-                raise ValueError("Symlinked directory is forbidden")
-        yield fd
 
 
 def _preview_content(root: Path, relative: Path) -> str:
@@ -128,22 +101,6 @@ def _intake_limit(path: Path) -> int:
     return MAX_BINARY_FILE_BYTES if path.suffix.lower() in CONVERTIBLE_SOURCE_EXTS else _MAX_FILE_BYTES
 
 
-def _read_intake_file(path: Path, parent: int | None, limit: int) -> bytes:
-    """Bound the actual read and verify the opened file before copying bytes."""
-    before = os.stat(path, dir_fd=parent, follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
-        raise ValueError(f"Expected a regular file of at most {limit:,} bytes")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags, dir_fd=parent), "rb") as handle:
-        opened = os.fstat(handle.fileno())
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
-            raise ValueError("File changed during intake")
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError(f"File exceeds {limit:,} bytes")
-    return data
-
-
 @contextmanager
 def _staged_bytes(base: Path, parent: int | None, data: bytes):
     temp = base / f".{uuid.uuid4().hex}.tmp"
@@ -159,10 +116,11 @@ def _staged_bytes(base: Path, parent: int | None, data: bytes):
             pass  # An atomic refresh may have moved the staged file into place.
 
 
-def _extraction_details(root: Path, relative: str, meta: dict[str, Any] | None) -> dict[str, Any]:
+def _extraction_details(root: Path, relative: str, meta: dict[str, Any] | None, *,
+                        ocr_id: str | None = None) -> dict[str, Any]:
     """The live original and companion determine whether the displayed extraction is usable."""
     try:
-        issues = extraction_issues(root, relative)
+        issues = extraction_issues(root, relative, ocr_id=ocr_id)
     except (OSError, ValueError):
         issues = ["INVALID_EXTRACTION_META"]
     if not meta and not issues:
@@ -179,9 +137,11 @@ def _extraction_details(root: Path, relative: str, meta: dict[str, Any] | None) 
     }
 
 
-def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) -> dict[str, Any]:
+def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool, *,
+                       ocr_provider: OCRProvider | None = None) -> dict[str, Any]:
     digest = hashlib.sha256(data).hexdigest()
     convertible = relative.suffix.lower() in CONVERTIBLE_SOURCE_EXTS
+    ocr_id = ocr_provider.identity if ocr_provider else None
     extract_fn = _server_attr("extract_to_markdown", extract_to_markdown)
     # Preserve pair identity across concurrent uploads, including a text file named *.extracted.md.
     lock = _INTAKE_LOCKS[hash(root / relative.parent) % len(_INTAKE_LOCKS)]
@@ -241,7 +201,7 @@ def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) ->
                     # An old unverified companion or a user's edits must survive re-import.
                     continue
                 if previous_meta.get("extraction_status") == "complete":
-                    details = _extraction_details(root, result["path"], previous_meta)
+                    details = _extraction_details(root, result["path"], previous_meta, ocr_id=ocr_id)
                     if not details["extractionIssues"]:
                         return {
                             **result,
@@ -254,7 +214,10 @@ def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) ->
             with tempfile.TemporaryDirectory() as staging:
                 snapshot = Path(staging) / name
                 snapshot.write_bytes(data)
-                extraction = extract_fn(snapshot, rel)
+                if ocr_provider is None:
+                    extraction = extract_fn(snapshot, rel)
+                else:
+                    extraction = extract_fn(snapshot, rel, ocr_provider=ocr_provider)
             markdown = extraction["markdown"].encode("utf-8")
             if (
                 previous_meta
@@ -286,10 +249,11 @@ def _store_intake_file(root: Path, relative: Path, data: bytes, dedupe: bool) ->
                         if not existing:
                             os.unlink(dest, dir_fd=parent)
                         raise
-            return {**result, **_extraction_details(root, result["path"], meta)}
+            return {**result, **_extraction_details(root, result["path"], meta, ocr_id=ocr_id)}
 
 
-def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, Any]:
+def _upload_file(root: Path, body: dict[str, Any], dedupe: bool, *,
+                       ocr_provider: OCRProvider | None = None) -> dict[str, Any]:
     name = body.get("name")
     if not isinstance(name, str) or ("relativePath" not in body and re.search(r"[\x00-\x1f\x7f]", name.strip())):
         raise ValueError("Invalid filename")
@@ -321,7 +285,7 @@ def _upload_file(root: Path, body: dict[str, Any], dedupe: bool) -> dict[str, An
         data = content.encode("utf-8")
     if len(data) > limit:
         raise ValueError(f"File exceeds {limit:,} bytes")
-    return _store_intake_file(root, Path("raw/inbox") / relative, data, dedupe)
+    return _store_intake_file(root, Path("raw/inbox") / relative, data, dedupe, ocr_provider=ocr_provider)
 
 
 def _record_intake(report: dict, category: str, entry: dict) -> None:
@@ -347,7 +311,7 @@ def _refresh_after_intake(root: Path, result: dict) -> dict:
     return result
 
 
-def _upload_batch(root: Path, body: dict) -> dict:
+def _upload_batch(root: Path, body: dict, *, ocr_provider: OCRProvider | None = None) -> dict:
     files = body.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= 200 or not all(isinstance(f, dict) for f in files):
         raise ValueError("files must contain between 1 and 200 objects")
@@ -355,7 +319,7 @@ def _upload_batch(root: Path, body: dict) -> dict:
     report = {"uploaded": [], "skipped": [], "failed": []}
     for item in files:
         try:
-            _record_intake(report, "uploaded", _upload_file(root, item, dedupe))
+            _record_intake(report, "uploaded", _upload_file(root, item, dedupe, ocr_provider=ocr_provider))
         except (OSError, ValueError) as exc:
             name = item.get("name")
             report["failed"].append({"name": name if isinstance(name, str) else "", "error": str(exc)})
@@ -384,7 +348,7 @@ def _directory_contains(parent: Path, child: Path) -> bool:
     return False
 
 
-def _import_folder(root: Path, body: dict) -> dict:
+def _import_folder(root: Path, body: dict, *, ocr_provider: OCRProvider | None = None) -> dict:
     folder = body.get("folderPath")
     if not isinstance(folder, str) or not Path(folder).is_absolute():
         raise ValueError("An absolute folderPath is required")
@@ -437,7 +401,8 @@ def _import_folder(root: Path, body: dict) -> dict:
                 target = import_root.joinpath(*(_intake_segment(p) for p in relative.parts))
                 with _open_directory(source, relative.parent) as parent:
                     data = _read_intake_file(path if parent is None else Path(name), parent, _intake_limit(path))
-                _record_intake(report, "imported", _store_intake_file(root, target, data, dedupe))
+                item = _store_intake_file(root, target, data, dedupe, ocr_provider=ocr_provider)
+                _record_intake(report, "imported", item)
             except (OSError, ValueError) as exc:
                 report["failed"].append({"name": relative.as_posix(), "error": str(exc)})
         if truncated:

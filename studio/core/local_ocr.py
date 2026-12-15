@@ -96,8 +96,8 @@ def _settings() -> tuple[str, str, list[tuple[int, int]]]:
     return exe, languages, packs
 
 
-def ocr_identity() -> str:
-    if not ocr_enabled():
+def ocr_identity(*, enabled: bool = False) -> str:
+    if not enabled and not ocr_enabled():
         return "off"
     try:
         exe, languages, packs = _settings()
@@ -133,8 +133,8 @@ def _recognize(image, deadline: float) -> tuple[str, list[str]]:
     return text, warnings
 
 
-def ocr_image(path: Path) -> tuple[str, list[str]]:
-    if not ocr_enabled():
+def ocr_image(path: Path, *, enabled: bool = False) -> tuple[str, list[str]]:
+    if not enabled and not ocr_enabled():
         return "", ["NEEDS_OCR"]
     deadline = time.monotonic() + _MAX_SECONDS
     try:
@@ -152,15 +152,15 @@ def ocr_image(path: Path) -> tuple[str, list[str]]:
         return "", ["OCR_LIMIT"]
 
 
-def ocr_pdf_pages(path: Path, pages: list[str]) -> tuple[list[str], list[str]]:
+def ocr_pdf_pages(path: Path, pages: list[str], *, enabled: bool = False) -> tuple[list[str], list[str]]:
     """Fill only missing layers while preserving the original physical page numbers."""
     result = list(pages)
     if not result:
-        return result, ["OCR_FAILED" if ocr_enabled() else "NEEDS_OCR"]
+        return result, ["OCR_FAILED" if enabled or ocr_enabled() else "NEEDS_OCR"]
     missing = [i for i, page in enumerate(result) if not page.strip()]
     if not missing:
         return result, []
-    if not ocr_enabled():
+    if not enabled and not ocr_enabled():
         return result, ["NEEDS_OCR"]
     renderer = shutil.which("pdftoppm")
     if not renderer:

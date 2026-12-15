@@ -1,6 +1,7 @@
 """Localhost HTTP + SSE transport for DocTology Studio v2."""
 from __future__ import annotations
 
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -51,10 +52,10 @@ from studio.api.routes_settings import (
     handle_settings_get,
     handle_settings_post,
 )
-from studio.core import kordoc, local_ocr
+from studio.core import kordoc, local_ocr, vision_ocr
 from studio.core.checkpoint import create_checkpointer
 from studio.core.extra_index import refresh_extra
-from studio.core.extractors import ALL_INTAKE_EXTS, extract_to_markdown
+from studio.core.extractors import ALL_INTAKE_EXTS, OCRProvider, extract_to_markdown, use_ocr_identity
 from studio.core.llm import LLMClient, OpenAICompatibleClient, discover_models, save_llm_config
 from studio.core.onnx_config import rebuild_onnx_vectors
 from studio.core.outlook_mail import OutlookMailService, outlook_availability
@@ -170,6 +171,29 @@ class StudioServerApp:
             "canExport": self.mode == "wiki" and available,
         }
 
+    def active_ocr_provider(self) -> OCRProvider:
+        with self._llm_lock:
+            mode = self.llm.ocr_mode if isinstance(self.llm, OpenAICompatibleClient) else "off"
+            if mode == "llm":
+                client = self.llm.resolve_ocr_client()
+                model = self.llm.ocr_model or self.llm.default_model
+                if not model:
+                    return OCRProvider(
+                        "unconfigured",
+                        lambda _path: ("", ["NEEDS_OCR"]),
+                        lambda _path, pages: (list(pages), ["NEEDS_OCR"]),
+                    )
+                root = self.workspace_root if self.mode == "wiki" else None
+                return OCRProvider(
+                    vision_ocr.vision_ocr_identity(client.base_url, model),
+                    partial(vision_ocr.vision_ocr_image, client=client, model=model, workspace_root=root),
+                    partial(vision_ocr.vision_ocr_pdf_pages, client=client, model=model, workspace_root=root),
+                )
+        if mode == "tesseract":
+            return OCRProvider(local_ocr.ocr_identity(enabled=True), partial(local_ocr.ocr_image, enabled=True),
+                               partial(local_ocr.ocr_pdf_pages, enabled=True))
+        return OCRProvider(local_ocr.ocr_identity(), local_ocr.ocr_image, local_ocr.ocr_pdf_pages)
+
     def llm_config(self) -> dict[str, Any]:
         with self._llm_lock:
             if isinstance(self.llm, OpenAICompatibleClient):
@@ -179,20 +203,33 @@ class StudioServerApp:
     def _resolve_llm_settings(self, body: dict[str, Any]) -> OpenAICompatibleClient:
         """Build a validated candidate under _llm_lock, without mutating the live client."""
         config = self.llm.private_config() if isinstance(self.llm, OpenAICompatibleClient) else {}
+        previous_endpoint = config.get("ocrBaseUrl") or config.get("baseUrl")
         if any(field in body and body[field] != config.get(field) for field in ("baseUrl", "defaultModel")):
             if config.pop("reasoningFormat", None) or ":" in config.get("defaultReasoningEffort", ""):
                 config.pop("defaultReasoningEffort", None)
-        for field in ("baseUrl", "apiKey", "defaultModel", "defaultReasoningEffort", "reasoningFormat"):
+        for field in ("baseUrl", "apiKey", "defaultModel", "defaultReasoningEffort", "reasoningFormat",
+                      "ocrBaseUrl", "ocrApiKey", "ocrModel", "ocrMode"):
             if field in body:
                 if not isinstance(body[field], str):
                     raise ValueError(f"{field} must be a string")
-                if field != "apiKey" or body[field]:
+                if field not in ("apiKey", "ocrApiKey") or body[field]:
                     config[field] = body[field]
-        for field in ("clearApiKey", "persist"):
+        for field in ("clearApiKey", "clearOcrApiKey", "ocrReuseMainKey", "persist"):
             if field in body and not isinstance(body[field], bool):
                 raise ValueError(f"{field} must be a boolean")
+        endpoint = config.get("ocrBaseUrl", "").strip() or config.get("baseUrl", "").strip()
+        if endpoint.rstrip("/") != previous_endpoint:
+            # A saved OCR key or reuse consent only applies to that destination.
+            config.pop("ocrReuseMainKey", None)
+            if not body.get("ocrApiKey"):
+                config.pop("ocrApiKey", None)
         return OpenAICompatibleClient(
             config.get("baseUrl", ""),
+            ocr_mode=config.get("ocrMode", "off"),
+            ocr_base_url=config.get("ocrBaseUrl", ""),
+            ocr_api_key="" if body.get("clearOcrApiKey") else config.get("ocrApiKey", ""),
+            ocr_model=config.get("ocrModel", ""),
+            ocr_reuse_main_key=body.get("ocrReuseMainKey", config.get("ocrReuseMainKey") == "1"),
             default_model=config.get("defaultModel", ""),
             api_key="" if body.get("clearApiKey") else config.get("apiKey", ""),
             reasoning_format=config.get("reasoningFormat", "auto"),
@@ -213,6 +250,11 @@ class StudioServerApp:
                     base_url=config["baseUrl"],
                     api_key=config["apiKey"],
                     clear_api_key=not config["apiKey"],
+                    ocr_mode=candidate.ocr_mode,
+                    ocr_base_url=candidate.ocr_base_url,
+                    ocr_api_key=config.get("ocrApiKey", ""),
+                    ocr_model=candidate.ocr_model,
+                    ocr_reuse_main_key=candidate.ocr_reuse_main_key,
                     default_model=config["defaultModel"],
                     reasoning_format=config.get("reasoningFormat", "auto"),
                     default_reasoning_effort=config["defaultReasoningEffort"],
@@ -225,9 +267,21 @@ class StudioServerApp:
     def model_catalog(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._llm_lock:
             candidate = self._resolve_llm_settings(body)
-        config = candidate.private_config()
+            main_url = getattr(self.llm, "base_url", "")
+        target = body.get("target", "main")
+        if target not in ("main", "ocr"):
+            raise ValueError("Invalid model catalog target")
+        client = candidate.resolve_ocr_client() if target == "ocr" else candidate
+        config = client.private_config()
+        # A discovery-only draft can change both URLs together. Do not send the
+        # saved main key to that new address without explicit consent.
+        if (target == "ocr" and client.base_url != main_url and not candidate.ocr_reuse_main_key
+                and not body.get("apiKey") and not candidate.private_config().get("ocrApiKey")):
+            config["apiKey"] = ""
         models = discover_models(config["baseUrl"], api_key=config["apiKey"])
-        return {"ok": True, "baseUrl": candidate.public_config()["baseUrl"], "models": models}
+        public = candidate.public_config()
+        return {"ok": True, "baseUrl": public["ocrEffectiveBaseUrl" if target == "ocr" else "baseUrl"],
+                "models": candidate.redact_catalog(models)}
 
     def create_ingest_graph(self, *, stream_units: bool = False) -> WikiIngestGraph:
         # stream_units is retained for callers of the earlier HTTP-specific graph factory.
@@ -275,6 +329,10 @@ def _make_handler(app: StudioServerApp):
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def handle_one_request(self) -> None:
+            with use_ocr_identity(lambda: app.active_ocr_provider().identity):
+                super().handle_one_request()
 
         def log_message(self, *_args: Any) -> None:
             pass
@@ -416,7 +474,7 @@ def _make_handler(app: StudioServerApp):
                         "workspaceRoot": str(app.workspace_root),
                         "tokenRequired": True,
                         "llm": _llm_health(app.llm),
-                        "extraction": {"kordoc": kordoc.engine_identity(), "ocr": local_ocr.ocr_identity()},
+                        "extraction": {"kordoc": kordoc.engine_identity(), "ocr": app.active_ocr_provider().identity},
                         "rerank": app.retrieval.rerank,
                     }
                 )
@@ -532,13 +590,15 @@ def _make_handler(app: StudioServerApp):
                 try:
                     if route.endswith(("/upload-batch", "/import-folder")):
                         batch = route.endswith("/upload-batch")
-                        result = (_upload_batch if batch else _import_folder)(app.workspace_root, body)
+                        result = (_upload_batch if batch else _import_folder)(
+                            app.workspace_root, body, ocr_provider=app.active_ocr_provider(),
+                        )
                         if result["uploaded" if batch else "imported"]:
                             app.invalidate_raw_board_cache()
                             _refresh_after_intake(app.workspace_root, result)
                         return self._send_json(result)
                     dedupe = _bool_option(body, "dedupeByHash", default=False)
-                    result = _upload_file(app.workspace_root, body, dedupe)
+                    result = _upload_file(app.workspace_root, body, dedupe, ocr_provider=app.active_ocr_provider())
                     if not result.get("skipped"):
                         app.invalidate_raw_board_cache()
                         _refresh_after_intake(app.workspace_root, result)

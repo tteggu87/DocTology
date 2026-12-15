@@ -115,6 +115,11 @@ def main(argv: list[str] | None = None) -> int:
         api_key=saved.get("apiKey", os.environ.get("OPENAI_API_KEY", "")),
         default_model=model if args.model is None else args.model,
         reasoning_format=reasoning_format,
+        ocr_mode=saved.get("ocrMode", "off"),
+        ocr_base_url=saved.get("ocrBaseUrl", ""),
+        ocr_model=saved.get("ocrModel", ""),
+        ocr_api_key=saved.get("ocrApiKey", "") if saved.get("ocrBaseUrl") or args.base_url in (None, base_url) else "",
+        ocr_reuse_main_key=saved.get("ocrReuseMainKey") == "1",
         default_reasoning_effort=effort if args.reasoning_effort is None else args.reasoning_effort,
     )
     overridden = any(value is not None for value in (args.base_url, args.model, args.reasoning_effort))

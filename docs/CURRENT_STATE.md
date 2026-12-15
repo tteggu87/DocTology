@@ -9,6 +9,8 @@ superseded_by: N/A
 
 ## Studio v2 experiment
 
+Studio v2 supports [Vision LLM OCR](../studio/core/vision_ocr.py) and explicit local Tesseract in [API settings](../studio/README.md#이미지-ocr-설정). OCR defaults to off with the legacy `STUDIO_OCR=1` opt-in. Image intake, missing PDF text layers and opt-in Outlook exports use the selected engine. A different OCR endpoint receives the main key only with explicit consent. Matching endpoint and key share the main rate limiter. Wiki mode caches transcriptions by engine and image hash. Changing the endpoint or model invalidates affected extraction versions. See the [plan and verification](plans/2026-12-15-studio-v2-vision-llm-ocr.md).
+
 [Studio v2 source planning](../studio/core/units.py) keeps each document up to 64 KiB in one draft unit, including multi-heading email and slide extractions. Larger sources pack adjacent Markdown sections in order. Only oversized sections split internally, with byte pointers to preceding list and table context. [Change previews](../studio/core/impact.py) and selective reuse operate at this coarser granularity. An edit within a packed unit can require redrafting the entire unit.
 
 For a split source, [draft workers](../studio/graphs/ingest_graph.py) receive their position in the original plan and up to 30 heading titles within 1,500 characters. The outline stays in memory. Multiple drafts for one page trigger a semantic merge in source order, with a deterministic fallback if generation fails. Only different sources targeting the same page raise a cross-source conflict. See the [implementation and checks](plans/2026-12-15-studio-v2-coarse-ingest-units.md).

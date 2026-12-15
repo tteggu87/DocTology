@@ -26,8 +26,11 @@ def _requested_reasoning_effort(body: dict[str, Any]) -> str | None:
 def _llm_health(client: LLMClient) -> dict[str, Any]:
     provider, model, base_url, configured = "unconfigured", "", "", False
     effort, has_key = "", False
+    ocr = {}
     if isinstance(client, OpenAICompatibleClient):
         config = client.public_config(health=True)
+        if config["ocrMode"] != "off":
+            ocr = {key: config[key] for key in ("ocrMode", "ocrEffectiveModel", "ocrConfigured")}
         provider, model = "openai-compatible", config["defaultModel"]
         base_url = config["baseUrl"]
         configured = config["configured"]
@@ -35,6 +38,7 @@ def _llm_health(client: LLMClient) -> dict[str, Any]:
     elif isinstance(client, CallableLLMClient):
         provider, model, configured = "callable", client._model, callable(client._handler)
     return {
+        **ocr,
         "provider": provider,
         "defaultModel": model,
         "baseUrl": base_url,

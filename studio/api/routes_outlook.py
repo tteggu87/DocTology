@@ -166,12 +166,15 @@ def handle_outlook_post(handler: Any, app: "StudioServerApp", route: str) -> boo
                     save_images=save_images,
                     dedup_keys=dedup_keys,
                 )
+                provider = app.active_ocr_provider() if enable_ocr else None
+                # None preserves the standalone exporter's local OCR fallback.
                 result = export_messages_to_raw(
                     stream,
                     dest_dir,
                     save_images=save_images,
                     min_image_bytes=min_img,
                     enable_ocr=enable_ocr,
+                    ocr_fn=(lambda path: provider.ocr_image(path)[0]) if provider and provider.identity != "off" else None,
                     on_progress=_emit_progress if stream_mode else None,
                 )
                 fetch_errors = list(svc.fetch_errors)

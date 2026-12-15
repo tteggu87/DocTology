@@ -1131,7 +1131,7 @@ async function refreshRawBoard() {
 }
 
 const textRawFile = /\.(md|markdown|txt|json|ya?ml|csv|html?)$/i;
-const binaryRawFile = /\.(pdf|docx|pptx|doc|rtf|hwp|hwpx|hml|hwpml|xls|xlsx|png|jpe?g|webp)$/i;
+const binaryRawFile = /\.(pdf|docx|pptx|doc|rtf|hwp|hwpx|hml|hwpml|xls|xlsx|png|jpe?g|webp|gif|bmp)$/i;
 const supportedRawFile = name => textRawFile.test(name) || binaryRawFile.test(name);
 const batchBudget = 10_000_000;
 
@@ -1341,6 +1341,7 @@ async function refreshDiagnostics() {
   try {
     const [health, retrieval] = await Promise.allSettled([apiGet("/api/v2/health"), apiGet("/api/v2/retrieval/status")]);
     state.health = health.value;
+    if (state.health) void loadEngineStatus();
     state.retrievalStatus = retrieval.value;
     renderRetrievalStatusBadge(retrieval.value);
     renderDiagnostics();
@@ -1492,6 +1493,7 @@ async function refreshModelCatalog() {
 async function loadLlmSettings() {
   try {
     state.llmConfig = await apiGet("/api/v2/llm/config", 8000);
+    outlookController?.renderOcrStatus();
     if (!composerEdited) {
       $("model-input").value = state.llmConfig.defaultModel || "";
       updateComposerCatalog(state.llmConfig.defaultReasoningEffort || "");
@@ -1558,6 +1560,76 @@ function renderKeyStatus() {
     : "키 없음 (로컬 프록시는 비워둬도 됨)";
 }
 
+function ocrConnection() {
+  return {
+    ocrMode: $("llm-ocr-mode").value,
+    ocrBaseUrl: $("llm-ocr-base-url").value.trim(),
+    ocrApiKey: $("llm-ocr-api-key").value.trim(),
+    clearOcrApiKey: $("llm-ocr-clear-key").checked,
+    ocrReuseMainKey: $("llm-ocr-reuse-key").checked,
+    ocrModel: $("llm-ocr-model-input").value.trim(),
+  };
+}
+
+function renderOcrSettings() {
+  const config = state.llmConfig;
+  const fields = $("llm-ocr-llm-fields");
+  const draft = ocrConnection();
+  fields.hidden = fields.disabled = draft.ocrMode !== "llm";
+  if (fields.hidden) return;
+  const main = $("llm-base-url").value.trim().replace(/\/+$/, "");
+  const url = (draft.ocrBaseUrl || main).replace(/\/+$/, "");
+  const retained = config.ocrHasApiKey && !draft.clearOcrApiKey && url === config.ocrEffectiveBaseUrl;
+  const separate = url !== main && !retained && !draft.ocrApiKey;
+  $("llm-ocr-reuse-label").hidden = !separate;
+  if (!separate) $("llm-ocr-reuse-key").checked = false;
+  $("llm-ocr-api-key").disabled = draft.clearOcrApiKey;
+  const mainKey = !draftConnection().clearApiKey && (config.hasApiKey || $("llm-api-key").value.trim());
+  const keyStatus = draft.ocrApiKey ? "새 전용 키를 사용합니다."
+    : retained ? `전용 키 유지 (${config.ocrApiKeyPreview})`
+    : mainKey && (!separate || draft.ocrReuseMainKey) ? "기본 API 키를 사용합니다."
+    : "API 키 없이 연결합니다.";
+  $("llm-ocr-key-status").textContent = (config.ocrHasApiKey && !retained && !draft.ocrApiKey
+    ? "저장된 전용 키를 지웁니다. " : "") + keyStatus;
+}
+
+function resetOcrCatalog() {
+  settingsDraft.ocrRevision++;
+  $("llm-ocr-fetch-models-btn").disabled = false;
+  $("llm-ocr-models-status").textContent = "";
+  setModelOptions($("llm-ocr-model-select"), [], "");
+  $("llm-ocr-model-input").hidden = false;
+  renderOcrSettings();
+}
+
+async function probeOcrModels() {
+  if (!$("llm-base-url").reportValidity() || !$("llm-ocr-base-url").reportValidity()) return;
+  const draft = settingsDraft;
+  const revision = ++draft.ocrRevision;
+  const button = $("llm-ocr-fetch-models-btn");
+  const status = $("llm-ocr-models-status");
+  button.disabled = true;
+  status.textContent = "OCR 모델 목록을 확인하는 중…";
+  delete status.dataset.tone;
+  try {
+    const result = await apiPost("/api/v2/llm/models", { ...draftConnection(), ...ocrConnection(), target: "ocr" });
+    if (settingsDraft !== draft || revision !== draft.ocrRevision) return;
+    if (!result.ok || !result.body.ok) throw new Error(result.body.error || `HTTP ${result.status}`);
+    const models = result.body.models || [];
+    const input = $("llm-ocr-model-input");
+    const select = $("llm-ocr-model-select");
+    setModelOptions(select, models, input.value.trim());
+    input.hidden = Boolean(select.value);
+    status.textContent = models.length ? `${models.length}개 모델 · 이미지 지원 여부를 확인하세요.` : modelCount(models);
+  } catch (err) {
+    if (settingsDraft !== draft || revision !== draft.ocrRevision) return;
+    status.textContent = "OCR 연결 확인 실패 · " + err.message;
+    status.dataset.tone = "error";
+  } finally {
+    if (settingsDraft === draft && revision === draft.ocrRevision) button.disabled = false;
+  }
+}
+
 function syncPreset() {
   const preset = $("llm-preset-select");
   const url = $("llm-base-url").value.trim().replace(/\/+$/, "");
@@ -1582,11 +1654,17 @@ async function openLlmSettings() {
     ? "API 키를 포함한 설정을 이 위키의 state/studio_llm_config.json에 저장합니다."
     : "읽기 전용 프로젝트입니다. 이 설정은 서버를 종료할 때까지 적용됩니다.";
   $("llm-save-btn").textContent = state.mode === "wiki" ? "저장 및 적용" : "이번 세션에 적용";
-  settingsDraft = { models: state.llmModels, usesSavedCatalog: true, revision: 0 };
+  settingsDraft = { models: state.llmModels, usesSavedCatalog: true, revision: 0, ocrRevision: 0 };
   $("llm-base-url").value = config?.baseUrl || "";
   syncPreset();
   $("llm-clear-key").disabled = !config?.hasApiKey;
   renderKeyStatus();
+  $("llm-ocr-mode").value = config.ocrMode || "off";
+  $("llm-ocr-base-url").value = config.ocrBaseUrl || "";
+  $("llm-ocr-model-input").value = config.ocrModel || "";
+  $("llm-ocr-clear-key").disabled = !config.ocrHasApiKey;
+  $("llm-ocr-reuse-key").checked = Boolean(config.ocrReuseMainKey);
+  resetOcrCatalog();
   $("llm-reasoning-format").value = config?.reasoningFormat || "auto";
   $("llm-custom-model").value = config?.defaultModel || "";
   renderDraftCatalog(catalogStatus, config?.defaultReasoningEffort || "");
@@ -1596,6 +1674,7 @@ async function openLlmSettings() {
 }
 
 function invalidateDraftCatalog() {
+  resetOcrCatalog();
   settingsDraft.revision++;
   settingsDraft.usesSavedCatalog = false;
   settingsDraft.models = [];
@@ -1641,7 +1720,9 @@ async function saveLlmSettings(event) {
     return;
   }
   const draft = settingsDraft;
-  const payload = { ...draftConnection(), defaultModel: $("llm-custom-model").value.trim(),
+  const ocrMode = $("llm-ocr-mode").value;
+  const ocr = ocrMode === "llm" ? ocrConnection() : { ocrMode, clearOcrApiKey: $("llm-ocr-clear-key").checked };
+  const payload = { ...draftConnection(), ...ocr, defaultModel: $("llm-custom-model").value.trim(),
     reasoningFormat: $("llm-reasoning-format").value,
     defaultReasoningEffort: $("llm-default-effort").value, persist: state.mode === "wiki" };
   $("llm-settings-fields").disabled = true;
@@ -1654,6 +1735,8 @@ async function saveLlmSettings(event) {
     if (!result.ok) throw new Error(result.body.error || `HTTP ${result.status}`);
     ++catalogRevision;
     state.llmConfig = result.body;
+    outlookController?.renderOcrStatus();
+    if (state.mode === "wiki") void refreshRawBoard().catch(err => showToast(err.message, "error"));
     state.llmModels = draft.models;
     catalogStatus = modelCount(draft.models);
     $("model-input").value = result.body.defaultModel || "";
@@ -2119,11 +2202,13 @@ async function readStartup() {
 async function loadEngineStatus() {
   const health = state.health || await apiGet("/api/v2/health", 8000);
   state.health = health;
+  outlookController?.renderOcrStatus();
   const engines = health.extraction;
   if (!engines) return;
   const engine = /^kordoc-\d/.test(engines.kordoc) ? "kordoc 연결됨" : "kordoc 필요";
-  const ocr = engines.ocr === "off" ? "OCR 꺼짐" : engines.ocr === "unavailable" ? "OCR 설치 확인 필요" : "로컬 OCR 켜짐";
-  $("optional-formats").textContent = `HWP · HWPX · HML · HWPML · XLS · XLSX (${engine}) · PNG · JPG · WebP (${ocr})`;
+  const ocr = engines.ocr?.startsWith("vision-llm-") ? "멀티모달 LLM OCR"
+    : engines.ocr === "off" ? "OCR 꺼짐" : engines.ocr === "unavailable" ? "OCR 설치 확인 필요" : "로컬 OCR 켜짐";
+  $("optional-formats").textContent = `HWP · HWPX · HML · HWPML · XLS · XLSX (${engine}) · PNG · JPG · WebP · GIF · BMP (${ocr})`;
 }
 
 async function bootstrap() {
@@ -2600,6 +2685,7 @@ $("llm-settings-dialog").addEventListener("close", () => {
   if ($("llm-settings-dialog").open) return;
   settingsDraft = null;
   $("llm-api-key").value = "";
+  $("llm-ocr-api-key").value = "";
 });
 $("llm-preset-select").addEventListener("change", event => {
   if (event.target.value) {
@@ -2613,6 +2699,7 @@ $("llm-preset-select").addEventListener("change", event => {
 $("llm-base-url").addEventListener("input", () => {
   syncPreset();
   $("llm-reuse-key").checked = false;
+  $("llm-ocr-reuse-key").checked = false;
   renderKeyStatus();
   invalidateDraftCatalog();
 });
@@ -2630,6 +2717,24 @@ $("llm-api-key").addEventListener("input", () => {
   invalidateDraftCatalog();
 });
 $("llm-fetch-models-btn").addEventListener("click", probeModels);
+$("llm-ocr-mode").addEventListener("change", resetOcrCatalog);
+$("llm-ocr-base-url").addEventListener("input", () => {
+  $("llm-ocr-reuse-key").checked = false;
+  resetOcrCatalog();
+});
+$("llm-ocr-api-key").addEventListener("input", resetOcrCatalog);
+$("llm-ocr-clear-key").addEventListener("change", () => {
+  if ($("llm-ocr-clear-key").checked) $("llm-ocr-api-key").value = "";
+  resetOcrCatalog();
+});
+$("llm-ocr-reuse-key").addEventListener("change", resetOcrCatalog);
+$("llm-ocr-fetch-models-btn").addEventListener("click", probeOcrModels);
+$("llm-ocr-model-select").addEventListener("change", event => {
+  const input = $("llm-ocr-model-input");
+  input.value = event.target.value;
+  input.hidden = Boolean(input.value);
+  if (!input.hidden) input.focus();
+});
 $("llm-default-model").addEventListener("change", event => {
   const input = $("llm-custom-model");
   input.value = event.target.value;

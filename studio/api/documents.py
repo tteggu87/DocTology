@@ -58,6 +58,7 @@ _RAW_MIME = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".gif": "image/gif",
+    ".bmp": "image/bmp",
     ".pdf": "application/pdf",
     ".doc": "application/msword",
     ".rtf": "application/rtf",
@@ -283,7 +284,7 @@ def _read_document(
     }
     if include_relations:
         result["relations"] = _document_relations(app, receipt.path, inventory)
-    result.update(_extraction_details(root, read_path, meta))
+    result.update(_extraction_details(root, read_path, meta, ocr_id=app.active_ocr_provider().identity if meta else None))
     if original:
         result["originalFile"] = original
     return result
@@ -335,7 +336,7 @@ def _read_raw_meta_and_digest(fpath: Path) -> tuple[dict[str, Any] | None, str]:
 
 
 def _extraction_cache_key(
-    root: Path, relative: str,
+    root: Path, relative: str, *, ocr_id: str | None = None,
 ) -> tuple[tuple[int, int, int, int, int] | None, str] | None:
     """Stat + extractor-version key for a companion pair; None for plain raw files."""
     suffix = ".extracted.md"
@@ -362,7 +363,7 @@ def _extraction_cache_key(
                 orig_stat = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     except OSError:
         orig_stat = None
-    return orig_stat, extraction_identity(ext)
+    return orig_stat, extraction_identity(ext, ocr_id=ocr_id)
 
 
 def _copy_details(details: dict[str, Any]) -> dict[str, Any]:
@@ -388,6 +389,7 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
             "summary": {"total": 0, "certified": 0, "needsAttention": 0, "progressPct": 0},
         }
 
+    ocr_id = app.active_ocr_provider().identity
     outcomes_fn = _server_attr("source_outcomes", source_outcomes)
     read_meta_fn = _server_attr("_read_raw_meta_and_digest", _read_raw_meta_and_digest)
     outcomes = outcomes_fn(app.workspace_root, app.store)
@@ -425,7 +427,7 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 stat_key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                extra_key = _extraction_cache_key(app.workspace_root, rel) if trust_stat_only else None
+                extra_key = _extraction_cache_key(app.workspace_root, rel, ocr_id=ocr_id) if trust_stat_only else None
                 cached = cache_snapshot.get(rel) if trust_stat_only else None
                 if cached is not None and cached[0] == stat_key:
                     _, cached_extra_key, cached_meta, live_sha, cached_details = cached
@@ -433,7 +435,7 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                     if cached_extra_key == extra_key:
                         details = _copy_details(cached_details)
                     else:
-                        details = _extraction_details(app.workspace_root, rel, meta)
+                        details = _extraction_details(app.workspace_root, rel, meta, ocr_id=ocr_id)
                         new_cache_entries[rel] = (
                             stat_key,
                             extra_key,
@@ -443,7 +445,7 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                         )
                 else:
                     meta, live_sha = read_meta_fn(fpath)
-                    details = _extraction_details(app.workspace_root, rel, meta)
+                    details = _extraction_details(app.workspace_root, rel, meta, ocr_id=ocr_id)
                     if trust_stat_only:
                         new_cache_entries[rel] = (
                             stat_key,

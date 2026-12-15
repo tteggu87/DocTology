@@ -9,6 +9,36 @@ superseded_by: N/A
 
 ## Changed
 
+[Studio v2 Vision OCR](plans/2026-12-15-studio-v2-vision-llm-ocr.md) adds dedicated or inherited model credentials and shared rate limits for matching connections. Intake and Outlook use the selected provider. Wiki transcriptions can be reused from the local cache. Extraction checks include the active engine.
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/plans/2026-12-15-studio-v2-vision-llm-ocr.md`
+- `docs/plans/README.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `studio/README.md`
+- `studio/__main__.py`
+- `studio/api/documents.py`
+- `studio/api/intake.py`
+- `studio/api/routes_outlook.py`
+- `studio/api/routes_settings.py`
+- `studio/api/server.py`
+- `studio/core/extractors.py`
+- `studio/core/llm.py`
+- `studio/core/local_ocr.py`
+- `studio/core/safe_files.py`
+- `studio/core/vision_ocr.py`
+- `studio/web/app.js`
+- `studio/web/index.html`
+- `studio/web/outlook.js`
+- `studio/web/styles.css`
+- `tests/test_studio_v2_llm_settings.py`
+- `tests/test_studio_v2_vision_ocr.py`
+- `wiki/_meta/log.md`
+
+## Previous Studio v2 source planning
+
 Studio v2 now plans whole documents up to 64 KiB and uses the same byte limit for change previews. Large documents retain per-source draft positions and bounded outlines. Multiple drafts for one page trigger semantic synthesis. See the [implementation plan and test results](plans/2026-12-15-studio-v2-coarse-ingest-units.md).
 
 - `docs/CURRENT_STATE.md`

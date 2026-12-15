@@ -46,7 +46,7 @@ class Provider(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(content)}}]}).encode())
 
 
-class LLMSettingsTest(unittest.TestCase):
+class StudioHTTPTestCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
@@ -86,6 +86,8 @@ class LLMSettingsTest(unittest.TestCase):
         finally:
             conn.close()
 
+
+class LLMSettingsTest(StudioHTTPTestCase):
     def test_typed_profiles_and_gateway_aliases_use_local_policy(self):
         url = self.provider()
         self.studio(OpenAICompatibleClient(url, default_model="corp-private"))
@@ -151,7 +153,10 @@ class LLMSettingsTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(config, {"source": "saved", "provider": "openai_compatible", "baseUrl": url,
                                   "configured": True, "apiKeyPreview": "sk-••••1234", "hasApiKey": True,
-                                  "defaultModel": "ocx", "defaultReasoningEffort": "high"})
+                                  "defaultModel": "ocx", "defaultReasoningEffort": "high",
+                                  "ocrMode": "off", "ocrBaseUrl": "", "ocrModel": "", "ocrEffectiveBaseUrl": url,
+                                  "ocrEffectiveModel": "", "ocrHasApiKey": False, "ocrApiKeyPreview": "",
+                                  "ocrUsingMainKey": False, "ocrReuseMainKey": False, "ocrConfigured": False})
         self.assertEqual(self.request("llm/config")[1], config)
         client = self.app.llm
         updated = self.request("llm/config", {"defaultModel": "second", "apiKey": ""})[1]
