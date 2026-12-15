@@ -4,6 +4,11 @@ Use this reference when installing the retrieval tools, choosing a retrieval
 command, or locating a template. Run example commands in the target repository.
 The links in the catalog resolve from this reference to files in the skill.
 
+The bundled [Agent CLI](../scripts/repo_docs.py) exposes retrieval and the
+maintenance workflow under `repo-docs-cli/v1`. See the [command and exit-code
+tables](workflow-guide.md#agent-cli) or run `repo_docs.py --help-json` for
+machine-readable help. Use the retrieval script directly for `search-batch`.
+
 ## Retrieval commands
 
 Include the dependency-light retrieval script in the Repo Docs scaffold. Keep
@@ -113,11 +118,13 @@ The root AGENTS template routes Fast Path and Full Gate work. Use the
 - [assets/intelligence/datasets.template.yaml](../assets/intelligence/datasets.template.yaml)
 - [assets/intelligence/handler.template.yaml](../assets/intelligence/handler.template.yaml)
 - [assets/intelligence/policy.template.yaml](../assets/intelligence/policy.template.yaml)
+- [assets/intelligence/harness.template.yaml](../assets/intelligence/harness.template.yaml) provides opt-in checks and benchmark thresholds for `gate`. Copy it to `intelligence/policies/harness.yaml` and adapt it to the project.
 - [assets/intelligence/capabilities.template.yaml](../assets/intelligence/capabilities.template.yaml)
 - [assets/intelligence/schema.template.sql](../assets/intelligence/schema.template.sql)
 
 ## Bundled Scripts
 
+- [scripts/repo_docs.py](../scripts/repo_docs.py) (standard-library Agent CLI for orientation, impact, drift, gates, and sibling dispatch)
 - [scripts/bootstrap_repo_docs.py](../scripts/bootstrap_repo_docs.py) (non-destructive scaffold and retrieval script installer)
 - [scripts/validate_repo_docs_intelligence.py](../scripts/validate_repo_docs_intelligence.py)
 - [scripts/repo_docs_retrieval.py](../scripts/repo_docs_retrieval.py) (derived Markdown retrieval only)

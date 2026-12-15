@@ -1,0 +1,24 @@
+# Optional. Copy to intelligence/policies/harness.yaml and adapt the commands.
+metadata:
+  status: Active
+  purpose: Run repository checks before Repo Docs finalization.
+
+fast_checks:
+  - name: focused tests
+    cmd: "python3 -m unittest discover -s tests -p 'test_cli.py'"
+    timeout_seconds: 60
+    required: true
+
+full_checks:
+  - name: full test suite
+    cmd: "python3 -m unittest discover -s tests"
+    timeout_seconds: 180
+    cwd: .
+
+benchmarks:
+  - name: retrieval quality
+    cmd: "python3 scripts/benchmark.py --format json"
+    timeout_seconds: 120
+    expect_json_field: metrics.ndcg_at_10
+    min_value: 0.75
+    max_value: 1.0

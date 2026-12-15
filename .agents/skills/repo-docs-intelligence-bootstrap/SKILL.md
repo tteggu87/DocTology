@@ -5,10 +5,8 @@ description: Use when a repository needs one lightweight repository memory profi
 
 # Repo Docs + Intelligence Bootstrap
 
-Use this skill to keep an existing repository's code, current documentation,
-machine contracts, and durable working context aligned. A structural change
-should leave the next agent able to locate the live entrypoint, its contract,
-the reason for the change, and the evidence for its current state.
+Keep code, current docs, contracts, and durable context aligned so the next
+agent can locate the live entrypoint, its contract, and supporting evidence.
 
 ## Scope and references
 
@@ -26,8 +24,15 @@ and milestone closeout. Sync affected surfaces and finalize after the last edit.
 - The target repository owns its naming and layout. Bundled files are starting
   points for an initial scaffold or a missing document.
 
-Bootstrap the target with one command. `<SKILL_DIR>` is the directory containing
-this `SKILL.md`.
+`<SKILL_DIR>` is the directory containing this `SKILL.md`. Use the unified
+CLI for orientation, impact classification, drift checks, and the completion gate.
+
+```bash
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help-json
+```
+
+Run `orient` before editing, then `impact`, `drift`, and `gate --finalize` for
+full-gate changes. Bootstrap new profiles with the bundled script.
 
 ```bash
 python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on
@@ -153,11 +158,6 @@ capability names when they already express the intended meaning.
 - Policies describe gates and stopping conditions.
 - Python executes the behavior. A registry loader or thin command can link
   actions to existing functions.
-
-Add a single maintenance entrypoint when operators need a stable order for
-existing scripts. Keep execution in their owning modules. Update the affected
-ADR or plan, implementation, evidence, current docs, derived memory, and
-impact summary as the change progresses.
 
 ### Refresh current docs and orientation
 

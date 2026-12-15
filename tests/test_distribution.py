@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_repo_docs_guidance_stays_within_line_limits(self) -> None:
         skill_root = ROOT / ".agents" / "skills" / "repo-docs-intelligence-bootstrap"
-        for relative, limit in (("assets/AGENTS.template.md", 75), ("SKILL.md", 255)):
+        for relative, limit in (("assets/AGENTS.template.md", 70), ("SKILL.md", 255)):
             with self.subTest(relative=relative):
                 lines = (skill_root / relative).read_text(encoding="utf-8").splitlines()
                 self.assertLessEqual(len(lines), limit)
@@ -68,9 +69,16 @@ class DistributionTests(unittest.TestCase):
                 )
             installed_repo_docs = (target / repo_docs).resolve()
             self.assertTrue((installed_repo_docs / "scripts" / "bootstrap_repo_docs.py").is_file())
+            cli = installed_repo_docs / "scripts" / "repo_docs.py"
+            self.assertTrue(cli.is_file())
+            self.assertTrue(os.access(cli, os.X_OK))
+            self.assertTrue(
+                (installed_repo_docs / "assets" / "intelligence" / "harness.template.yaml").is_file()
+            )
             repo_docs_text = (installed_repo_docs / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn('"<SKILL_DIR>/scripts/bootstrap_repo_docs.py"', repo_docs_text)
             self.assertIn('"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"', repo_docs_text)
+            self.assertIn('"<SKILL_DIR>/scripts/repo_docs.py"', repo_docs_text)
             self.assertNotIn("<repo-docs-intelligence-bootstrap-skill-dir>", repo_docs_text)
             eval_path = installed_repo_docs / "evals" / "evals.json"
             evals = json.loads(eval_path.read_text(encoding="utf-8"))["evals"]

@@ -9,6 +9,62 @@ Paths in the checklists refer to the target repository. Bundled asset and
 script paths start at `<SKILL_DIR>`, the directory containing this skill's
 `SKILL.md`.
 
+## Agent CLI
+
+Run `python3 -S "<SKILL_DIR>/scripts/repo_docs.py"` with `--repo-root <path>`
+(default `.`). Start with `orient`, edit, then run `impact`. Use `drift` to
+check structural docs and `gate --finalize` for full-gate changes. After the
+last edit and successful finalization, run `gate --verify-finalized`.
+
+| Command | Safety | Use |
+| --- | --- | --- |
+| `orient --task <text> --paths <path> ...` | `[R]` | Read canonical routes, live registrations, legacy dependencies, ADRs, plans, log entries, and available search candidates. Set `--max-chars` to bound the packet. |
+| `impact --changed-files <file>` | `[R]` | Classify Git changes or read an explicit newline-delimited list. Compare it with the impact summary. |
+| `impact --write-changed-list [path]` | `[L]` | Save the normalized list under `state/`, defaulting to `state/repo-docs-changed.txt`. |
+| `drift --include-tests` | `[R]` | Check registration coverage and resolution, local Markdown links, module coverage, and recorded legacy. `--include-tests` is optional. |
+| `gate --gear auto\|fast\|full` | `[L]` | Run the selected checks and bundled validator. Use `--skip-harness` for validator-only runs. |
+| `bootstrap --profile minimal\|full` | `[M]` or `[R]` with `--dry-run` | Delegate scaffold creation or preview to `bootstrap_repo_docs.py`. |
+| `search <query> --mode terms\|literal` | `[R]` | Discover candidate Markdown passages from the derived index. |
+| `traverse <start> --hops <n> --limit <n>` | `[R]` | Discover bounded link neighbors from the derived index. |
+| `index status\|doctor\|rebuild` | `[R]` for `status` and `doctor`, `[L]` for `rebuild` | Check quick freshness, verify exact integrity, or rebuild under `state/`. |
+| `dogfood` | `[R]` | Run the read-only compatibility inventory and validator. |
+
+`[R]` is read-only, `[L]` permits local `state/` outputs, and `[M]` permits
+repository file changes. Root `--help-json` and command-specific help such as
+`orient --help-json` return `repo-docs-cli-help/v1` with parameters, recipes,
+safety, exit codes and the envelope schema. Help works before the target exists.
+
+Command results default to the `repo-docs-cli/v1` JSON envelope with `ok`,
+`status`, `exit_code`, `command`, `safety`, `repo_root`, `data`, `diagnostics`,
+and `next_actions`. An unsuccessful result adds `error.code` and `error.message`.
+Use `--format text` for human-readable output or `--compact` for one-line JSON.
+
+| Code | Status |
+| --- | --- |
+| `0` | `ok` |
+| `1` | `error` |
+| `2` | `usage_error` |
+| `3` | `drift_detected` |
+| `4` | `gate_blocked` |
+| `5` | `stale_receipt` |
+
+### Optional project harness
+
+Adapt the [harness template](../assets/intelligence/harness.template.yaml) to
+`intelligence/policies/harness.yaml` or pass `gate --harness <path>`. The file
+describes shell commands for the project's tests, lint, and benchmarks. Fast
+uses `fast_checks`. Full also runs `full_checks` and `benchmarks`. Finalization
+and receipt verification select full gear. Each check can set a timeout, a
+`cwd` inside the repository, and `required: false` for advisory failures.
+Benchmark stdout can be checked as JSON with a dot-separated `expect_json_field`
+and inclusive `min_value` or `max_value` bounds.
+
+For finalization or receipt verification, pass `--changed-files <file>` or let
+the CLI derive the exact change list from Git. The validator owns the existing
+`state/repo_docs_finalize.json` receipt. Executed harness checks are reported
+with redacted output tails, and the latest execution is saved in
+`state/repo_docs_harness_last.json` outside `--verify-finalized` runs.
+
 ## Workflow
 
 ### 1. Detect The Live Change Surface

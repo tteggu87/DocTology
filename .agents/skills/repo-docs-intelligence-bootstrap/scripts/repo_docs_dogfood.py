@@ -225,8 +225,9 @@ def main(argv: list[str] | None = None) -> int:
     before = fingerprint(root, args.include_build_dirs)
     observed = inventory(root)
     surface_issues = validate_inventory(root, observed)
+    python = [sys.executable, "-S"] if sys.flags.no_site else [sys.executable]
     result = subprocess.run(
-        [sys.executable, str(validator), "--repo-root", str(root), "--format", "json"],
+        [*python, str(validator), "--repo-root", str(root), "--format", "json"],
         check=False,
         capture_output=True,
         text=True,

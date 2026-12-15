@@ -9,8 +9,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Final
@@ -86,6 +88,7 @@ NEGATING_HINTS = (
 )
 FINALIZE_RECEIPT_VERSION: Final = 1
 DEFAULT_FINALIZE_RECEIPT: Final = "state/repo_docs_finalize.json"
+HARNESS_SUMMARY_PATH: Final = "state/repo_docs_harness_last.json"
 PLACEHOLDER_PREFIXES: Final = ("list ", "record ", "describe ", "replace ")
 PLACEHOLDER_VALUES: Final = {"todo", "tbd", "n/a", "na", "placeholder", "replace me"}
 DECISION_STATUSES: Final = {
@@ -104,8 +107,11 @@ IMPLEMENTATION_STATUSES: Final = {
 }
 PLAN_STATUSES: Final = {"active", "completed", "superseded", "deferred"}
 class ValidationReport:
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(
+        self, repo_root: Path, yaml_fallback: Callable[[str], object] | None = None
+    ) -> None:
         self.repo_root = repo_root
+        self.yaml_fallback = yaml_fallback
         self.errors: list[dict[str, str]] = []
         self.warnings: list[dict[str, str]] = []
         self.finalize: dict[str, object] | None = None
@@ -530,7 +536,8 @@ def validate_wiki_markdown_links(
 def load_yaml(path: Path, report: ValidationReport) -> object | None:
     if not path.exists():
         return None
-    if yaml is None:
+    load = yaml.safe_load if yaml is not None else report.yaml_fallback
+    if load is None:
         report.add_error(
             "yaml.missing_dependency",
             "PyYAML is required to validate YAML manifests in this repository.",
@@ -538,7 +545,7 @@ def load_yaml(path: Path, report: ValidationReport) -> object | None:
         )
         return None
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return load(path.read_text(encoding="utf-8")) or {}
     except Exception as exc:
         report.add_error("yaml.parse_failed", f"Failed to parse YAML: {exc}", path)
         return None
@@ -2433,7 +2440,7 @@ def validate_git_changed_file_coverage(
                 repo_root,
             )
         return
-    exclusions: set[str] = set()
+    exclusions = {HARNESS_SUMMARY_PATH}
     for path in (changed_files_path, receipt_path):
         if path is None:
             continue
@@ -2474,11 +2481,17 @@ def write_finalize_receipt(
         "changed_files": changed,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    temporary.replace(receipt_path)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=receipt_path.parent,
+        prefix=f".{receipt_path.name}.", delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+            handle.close()
+            temporary.replace(receipt_path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def verify_finalize_receipt(
@@ -2578,7 +2591,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root).resolve()
-    report = ValidationReport(repo_root)
+    yaml_fallback = None
+    if yaml is None:
+        from repo_docs_yaml import parse_simple_yaml
+
+        yaml_fallback = parse_simple_yaml
+    report = ValidationReport(repo_root, yaml_fallback)
 
     if not repo_root.exists():
         report.add_error("repo.missing", "Repository root does not exist.", repo_root)

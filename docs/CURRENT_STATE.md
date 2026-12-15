@@ -79,6 +79,17 @@ The repository has no active ontology operator, root ontology pipeline, workbenc
 
 Verification uses `python3 -m unittest discover -s tests` and the validator bundled in `repo-docs-intelligence-bootstrap`.
 
+The [Repo Docs Agent CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
+provides a standard-library entrypoint with the `repo-docs-cli/v1` JSON envelope.
+Use `orient` for context, `impact` for the recommended workflow, `drift` for
+live findings, and `gate --finalize` followed by `gate --verify-finalized` for
+full-gate closeout. `--help-json` describes commands without opening a repository.
+Projects can copy the [optional harness](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
+to `intelligence/policies/harness.yaml` to run their tests, lint, and benchmark
+thresholds before validation. Local harness results go to
+`state/repo_docs_harness_last.json`. The validator owns the existing
+`state/repo_docs_finalize.json` receipt.
+
 The Repo Docs [bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
 creates missing scaffold files, detects legacy records, and runs read-only
 post-validation. The compact [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)

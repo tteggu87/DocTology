@@ -119,6 +119,25 @@ existing vault's onboarding files may still describe the mode chosen at creation
 
 ## Skill references and repository retrieval
 
+Use the bundled [Repo Docs Agent CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
+from the source tree or installed skill. It runs under `python3 -S` and wraps
+the existing scaffold, validator, retrieval, and dogfood commands in the
+`repo-docs-cli/v1` JSON envelope. `<SKILL_DIR>` is the directory containing
+the Repo Docs `SKILL.md`.
+
+```bash
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --help-json
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . orient --task "review entrypoints"
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . impact
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . drift
+```
+
+For a full gate, run `gate --finalize` and then `gate --verify-finalized` after
+the last edit. The CLI can derive the exact changed-file list from Git. To
+integrate project checks, adapt the [harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
+to `intelligence/policies/harness.yaml`. Bootstrap leaves this choice to each
+project. See the [command table and exit codes](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+
 The compact [Repo Docs AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
 sets the reading budget and authority order in one root router. Fill its
 verification harness with the target project's test, lint, and benchmark commands.
@@ -136,8 +155,7 @@ for commands and packaged files.
 
 Run the [Repo Docs bootstrap CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
 to create missing files and install the retrieval helpers in an existing
-repository directory. `<SKILL_DIR>` is the directory containing the Repo Docs
-`SKILL.md`. Use `--dry-run` to preview the scaffold.
+repository directory. Use `--dry-run` to preview the scaffold.
 
 ```bash
 python3 "<SKILL_DIR>/scripts/bootstrap_repo_docs.py" --repo-root <path> --profile full --retrieval on --intelligence on

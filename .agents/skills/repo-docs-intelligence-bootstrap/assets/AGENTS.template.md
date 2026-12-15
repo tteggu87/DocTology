@@ -33,11 +33,14 @@ Resolve disagreements in this authority order.
 - Maintain the index READMEs for the complete Repo Docs scaffold.
   Do not create placeholder ADRs, plans, evidence, reviews, or decisions.
 - Add a nested `AGENTS.md` only at an independent operating root with its own
-  build, test, deployment, or safety boundary. Do not add folder-specific
-  `AGENTS.md` files under `docs/`, `wiki/`, or `intelligence/`. Route from the
-  root to the relevant docs and contracts.
+  build, test, deployment, or safety boundary.
+  Do not add folder-specific `AGENTS.md` files under `docs/`, `wiki/`, or `intelligence/`.
+  Route from the root to the relevant docs and contracts.
 
 ## Two-gear workflow
+
+Use the bundled `repo_docs.py orient` before edits and `impact` after edits.
+`repo_docs.py gate` runs checks from the optional `intelligence/policies/harness.yaml` and validates Repo Docs.
 
 **Fast path** covers exploration, tests, and local fixes that preserve contracts,
 entrypoints, and architecture. Run focused code tests and lint for edits and use

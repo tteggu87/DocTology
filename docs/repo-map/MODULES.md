@@ -55,12 +55,19 @@ superseded_by: N/A
   copy after the approved migration.
 - `.agents/skills/repo-docs-intelligence-bootstrap/` owns templates, validation,
   portable docs indexing, optional native SQLite readers, shared SQL, and dogfood tooling.
+  [`repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
+  owns Agent CLI output, orientation, impact classification, drift findings and
+  gate orchestration. The [harness template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
+  supplies project check examples. The [validator](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
+  owns validation and receipt verification. The [YAML fallback](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_yaml.py)
+  supports the CLI without site packages.
   [`bootstrap_repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
   creates missing scaffold files and installs optional retrieval helpers while preserving existing files.
   Its [AGENTS template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
   routes Fast Path and Full Gate work. Its [14 evaluations](../../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json)
   include small-edit scope and entrypoint authority checks.
-- `scripts/manage_skills.py`: three-skill inventory validation and installation only.
+- `scripts/` contains operator launchers and maintenance helpers. `scripts/manage_skills.py` owns three-skill inventory validation and installation.
+- `desktop/` owns the Tauri host and sidecar lifecycle. `packaging/` owns sidecar builds and smoke checks.
 - `tests/`: application and distribution regression coverage.
 
 The Studio runtime retains isolated read-only Pi chat with inventory-bound

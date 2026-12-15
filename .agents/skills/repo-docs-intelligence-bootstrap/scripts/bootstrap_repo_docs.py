@@ -192,10 +192,11 @@ def create_file(target: Path, contents: bytes, *, executable: bool) -> bool:
 
 
 def validate(root: Path) -> dict[str, object]:
+    python = [sys.executable, "-S"] if sys.flags.no_site else [sys.executable]
     try:
         process = subprocess.run(
             [
-                sys.executable,
+                *python,
                 str(SCRIPTS / "validate_repo_docs_intelligence.py"),
                 "--repo-root",
                 str(root),
