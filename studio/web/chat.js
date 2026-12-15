@@ -545,6 +545,7 @@ export function createChatController({
           conversationId: state.activeConversationId || undefined,
           model: $("model-input").value.trim(),
           reasoningEffort: state.reasoningEffort,
+          sourceScope: state.mode === "wiki" ? { ...state.sourceScope } : undefined,
           expectedRoot: state.workspaceRoot,
         }),
         signal: controller.signal,

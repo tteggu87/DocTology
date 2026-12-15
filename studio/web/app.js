@@ -46,6 +46,7 @@ const state = {
   llmConfig: null,
   llmModels: [],
   reasoningEffort: "",
+  sourceScope: { general: true, email: true, wiki: true, raw: true },
   legacyServer: false,
   latestLint: null,
   lintFilter: "all",
@@ -252,39 +253,75 @@ function renderFileList() {
     return;
   }
 
-  const folders = new Map();
+  const ROOT_LABELS = { wiki: "위키 (wiki)", raw: "원문 (raw)" };
+  const tree = { dirs: new Map(), files: [] };
   for (const file of files) {
     const segments = file.path.split("/");
-    const depth = Math.min(segments.length - 1, segments[0] === "wiki" ? 2 : 1);
-    const group = segments.slice(0, depth).join("/") || "작업 공간";
-    if (!folders.has(group)) folders.set(group, []);
-    folders.get(group).push(file);
+    let node = tree;
+    let prefix = "";
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      if (!node.dirs.has(seg)) {
+        node.dirs.set(seg, { name: seg, path: prefix, dirs: new Map(), files: [] });
+      }
+      node = node.dirs.get(seg);
+    }
+    node.files.push(file);
   }
-  for (const [group, entries] of folders) {
+
+  function countNodeFiles(node) {
+    let n = node.files.length;
+    for (const sub of node.dirs.values()) n += countNodeFiles(sub);
+    return n;
+  }
+
+  function renderFileEntry(file) {
+    const li = document.createElement("li");
+    const btn = actionButton("", () => openDocument(file.path), "item-btn file-leaf-btn");
+    const name = file.path.split("/").pop() || file.path;
+    btn.append(element("span", name, "file-name"));
+    btn.classList.toggle("active", state.activeDocPath === file.path);
+    btn.title = file.path;
+    li.appendChild(btn);
+    return li;
+  }
+
+  function renderDirNode(dirNode, depth) {
     const row = element("li");
-    const details = element("details", null, "folder-group");
-    details.open = Boolean(filter) || !collapsedFolders.has(group);
+    const details = element("details", null, depth === 0 ? "folder-group folder-root" : "folder-group folder-sub");
+    details.open = Boolean(filter) || !collapsedFolders.has(dirNode.path);
     details.addEventListener("toggle", () => {
       if (filter || !details.isConnected || $("file-filter").value.trim()) return;
-      if (details.open) collapsedFolders.delete(group);
-      else collapsedFolders.add(group);
+      if (details.open) collapsedFolders.delete(dirNode.path);
+      else collapsedFolders.add(dirNode.path);
     });
-    const summary = element("summary", group);
-    summary.append(element("span", entries.length, "count"));
-    const files = element("ul", null, "folder-files");
-    for (const file of entries) {
-      const li = document.createElement("li");
-      const btn = actionButton("", () => openDocument(file.path), "item-btn");
-      const parts = file.path.split("/");
-      btn.append(element("span", parts.pop(), "file-name"), element("span", parts.join("/") || ".", "item-sub"));
-      btn.classList.toggle("active", state.activeDocPath === file.path);
-      btn.title = file.path;
-      li.appendChild(btn);
-      files.append(li);
+    const label = depth === 0 && ROOT_LABELS[dirNode.name] ? ROOT_LABELS[dirNode.name] : dirNode.name;
+    const summary = element("summary", label);
+    summary.append(element("span", countNodeFiles(dirNode), "count"));
+    const childList = element("ul", null, "folder-files");
+    const subDirs = [...dirNode.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, "ko"));
+    for (const sub of subDirs) {
+      childList.append(renderDirNode(sub, depth + 1));
     }
-    details.append(summary, files);
+    for (const file of dirNode.files) {
+      childList.append(renderFileEntry(file));
+    }
+    details.append(summary, childList);
     row.append(details);
-    listEl.append(row);
+    return row;
+  }
+
+  const rootOrder = name => (name === "wiki" ? 0 : name === "raw" ? 1 : 2);
+  const topDirs = [...tree.dirs.values()].sort(
+    (a, b) => rootOrder(a.name) - rootOrder(b.name) || a.name.localeCompare(b.name, "ko")
+  );
+  for (const dirNode of topDirs) {
+    listEl.append(renderDirNode(dirNode, 0));
+  }
+  if (tree.files.length) {
+    const rootGroup = { name: "작업 공간", path: "__root__", dirs: new Map(), files: tree.files };
+    listEl.append(renderDirNode(rootGroup, 0));
   }
 }
 
@@ -877,11 +914,25 @@ function renderRetrievalStatusBadge(status) {
   ].filter(Boolean).join(" · ");
 }
 
+function formatSourceScopeLabel(scope) {
+  if (!scope || typeof scope !== "object") return "";
+  const domains = [];
+  if (scope.general !== false) domains.push("일반 자료");
+  if (scope.email !== false) domains.push("이메일");
+  const layers = [];
+  if (scope.wiki !== false) layers.push("위키");
+  if (scope.raw !== false) layers.push("원문");
+  if (domains.length === 2 && layers.length === 2) return "";
+  return `근거 범위 · ${domains.join("+")} / ${layers.join("+")}`;
+}
+
 function appendUsageBar(container, usage) {
   if (!usage) return;
   const lanes = usage.lanes || {};
   const bar = element("div", null, "usage-bar");
   const add = (label, tone) => bar.append(element("span", label, tone));
+  const scopeLabel = formatSourceScopeLabel(usage.sourceScope);
+  if (scopeLabel) add(scopeLabel);
   if (usage.searchProfile) add(usage.searchProfileLabel || usage.searchProfile);
   // A merged result may have a lexical primary source and an ONNX contribution.
   // Older records with no positive evidence cannot tell us ONNX was unused.
@@ -2103,6 +2154,8 @@ async function bootstrap() {
   $("runs-section").classList.toggle("hidden", !hasIngest);
   $("onnx-settings-btn").hidden = state.mode !== "wiki";
   $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
+  $("chat-scope-bar").hidden = state.mode !== "wiki";
+  syncSourceScopeChips();
   intakeController.setIntakeBusy(false);
   if (state.legacyServer) {
     $("llm-reasoning-format").disabled = true;
@@ -2128,6 +2181,50 @@ async function bootstrap() {
 }
 
 const LAYOUT_STORAGE_PREFIX = "doctology.v2.layout.";
+const CHAT_SCOPE_STORAGE_KEY = "doctology.v2.chatScope";
+
+function loadSavedSourceScope() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CHAT_SCOPE_STORAGE_KEY) || "null");
+    if (!raw || typeof raw !== "object") return;
+    const next = {
+      general: raw.general !== false,
+      email: raw.email !== false,
+      wiki: raw.wiki !== false,
+      raw: raw.raw !== false,
+    };
+    if ((next.general || next.email) && (next.wiki || next.raw)) {
+      state.sourceScope = next;
+    }
+  } catch { /* Default all-on scope remains available. */ }
+}
+
+function syncSourceScopeChips() {
+  for (const [id, key] of [
+    ["scope-general-btn", "general"],
+    ["scope-email-btn", "email"],
+    ["scope-wiki-btn", "wiki"],
+    ["scope-raw-btn", "raw"],
+  ]) {
+    const btn = $(id);
+    if (!btn) continue;
+    const on = Boolean(state.sourceScope[key]);
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  }
+}
+
+function toggleSourceScope(key) {
+  const next = { ...state.sourceScope, [key]: !state.sourceScope[key] };
+  if (!(next.general || next.email) || !(next.wiki || next.raw)) {
+    showToast("출처(일반 자료/이메일)와 층위(위키/원문)는 각각 최소 1개 이상 선택해야 합니다.");
+    return;
+  }
+  state.sourceScope = next;
+  syncSourceScopeChips();
+  try { localStorage.setItem(CHAT_SCOPE_STORAGE_KEY, JSON.stringify(next)); } catch { /* Session scope remains active. */ }
+}
+
 const PANEL_RESIZE_BOUNDS = {
   left: { min: 180, max: 420, varName: "--left-custom-width", suffix: "left-width" },
   right: { min: 260, max: 640, varName: "--right-custom-width", suffix: "right-width" },
@@ -2569,6 +2666,16 @@ $("chat-form").addEventListener("submit", (e) => {
   input.rows = 2;
   sendChatMessage(query);
 });
+loadSavedSourceScope();
+syncSourceScopeChips();
+for (const [id, key] of [
+  ["scope-general-btn", "general"],
+  ["scope-email-btn", "email"],
+  ["scope-wiki-btn", "wiki"],
+  ["scope-raw-btn", "raw"],
+]) {
+  $(id).addEventListener("click", () => toggleSourceScope(key));
+}
 
 $("chat-input").addEventListener("input", event => {
   const field = event.currentTarget;

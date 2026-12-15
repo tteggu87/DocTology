@@ -134,6 +134,15 @@
           <button id="chat-jump-bottom" class="btn-sm" type="button">↓ 맨 아래</button>
         </div>
         <form id="chat-form" class="chat-composer">
+          <div id="chat-scope-bar" class="chat-scope-bar" role="group" aria-label="답변 근거 범위">
+            <span class="scope-group-label">출처</span>
+            <button id="scope-general-btn" class="scope-chip active" type="button" data-scope-axis="domain" data-scope-key="general" aria-pressed="true" title="교육·분석 등 일반 자료 (이메일 제외)">일반 자료</button>
+            <button id="scope-email-btn" class="scope-chip active" type="button" data-scope-axis="domain" data-scope-key="email" aria-pressed="true" title="Outlook 이메일 원문 및 위키">이메일</button>
+            <span class="scope-divider" aria-hidden="true"></span>
+            <span class="scope-group-label">층위</span>
+            <button id="scope-wiki-btn" class="scope-chip active" type="button" data-scope-axis="layer" data-scope-key="wiki" aria-pressed="true" title="정리된 위키 문서 (wiki/)">위키</button>
+            <button id="scope-raw-btn" class="scope-chip active" type="button" data-scope-axis="layer" data-scope-key="raw" aria-pressed="true" title="원문 자료 (raw/)">원문</button>
+          </div>
           <textarea id="chat-input" rows="2" aria-label="질문" placeholder="문서를 바탕으로 질문하세요"></textarea>
           <div class="composer-actions">
             <div id="model-control" class="model-control">

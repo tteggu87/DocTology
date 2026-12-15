@@ -206,7 +206,7 @@ assert.equal(composer.disabled, true);
                     self.assertEqual(list(client.stream(request)), ["ok"])
                     for stream, body in zip((False, True), sent[-2:], strict=True):
                         self.assertEqual(body, {"model": model["id"], "messages": [{"role": "user", "content": "hello"}],
-                                                "max_tokens": 2048, "stream": stream, **expected})
+                                                "max_tokens": 16384, "stream": stream, **expected})
                 for send in (client.complete, lambda req: list(client.stream(req))):
                     before = len(sent)
                     with self.assertRaisesRegex(RuntimeError, "422.*추론") as error:

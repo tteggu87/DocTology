@@ -257,12 +257,12 @@ export function createReaderController({
         element("span", citationLabel(receipt), "reference-path"),
         element("span", [receipt.evidenceId ? "발췌 위치 확인" : "문서 확인", receipt.originalVerified && "원본 대조",
           receipt.sha256 && "SHA-256 " + receipt.sha256.slice(0, 12)].filter(Boolean).join(" · "), "reference-status"));
-      if (receipt.claim) button.append(element("span", receipt.claim, "reference-path"));
+      if (receipt.claim) button.append(element("span", receipt.claim, "reference-excerpt"));
       for (const cell of receipt.tableCells || []) {
         button.append(element("span", "추출 표 " + cell.row + "행 " + cell.column + "열 · " +
           cell.header + " " + cell.value, "reference-path"));
       }
-      if (receipt.excerpt) button.append(element("span", receipt.excerpt, "reference-path"));
+      if (receipt.excerpt) button.append(element("span", receipt.excerpt, "reference-excerpt"));
       row.append(button);
       list.append(row);
     });

@@ -190,7 +190,9 @@ assert.equal(get("file-pager").hidden, true);
                             self.assertNotIn("onclick=", body)
                             self.assertIn(">위키 파일 추가</button>", body)
                             for control in ("stop-ingest-btn", "continue-ingest-btn", "lint-select-btn",
-                                            "resize-left-handle", "resize-right-handle"):
+                                            "resize-left-handle", "resize-right-handle",
+                                            "chat-scope-bar", "scope-general-btn", "scope-email-btn",
+                                            "scope-wiki-btn", "scope-raw-btn"):
                                 self.assertEqual(body.count(f'id="{control}"'), 1)
                         elif path.endswith(".js"):
                             self.assertNotIn("innerHTML", body)
@@ -220,6 +222,9 @@ assert.equal(get("file-pager").hidden, true);
             (root / "wiki" / "concepts" / "guide.md").write_text("# 가이드\n\n본문입니다.\n", encoding="utf-8")
             (root / "raw" / "source.md").write_text("# 원본\n\n원문 내용\n", encoding="utf-8")
             (root / "state" / "internal.md").write_text("# 내부\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "project_doc.md").write_text("# 프로젝트 문서\n", encoding="utf-8")
+            (root / "README.md").write_text("# Root Readme\n", encoding="utf-8")
 
             llm = CallableLLMClient(lambda _req: "ok")
             app = StudioServerApp(workspace_root=root, mode="wiki", llm=llm)
@@ -234,6 +239,8 @@ assert.equal(get("file-pager").hidden, true);
                 self.assertEqual(paths.get("wiki/concepts/guide.md"), "wiki")
                 self.assertEqual(paths.get("raw/source.md"), "raw")
                 self.assertNotIn("state/internal.md", paths)
+                self.assertNotIn("docs/project_doc.md", paths)
+                self.assertNotIn("README.md", paths)
 
                 # Read valid file
                 with urlopen(f"{base}/api/v2/files/read?path={quote('wiki/concepts/guide.md')}") as resp:
@@ -394,6 +401,141 @@ assert.equal(get("file-pager").hidden, true);
                     bare_hits.append(f"app.js:{lineno} -> {fn_name}() moved to {mod_name}")
         self.assertEqual(bare_hits, [], f"Bare calls to moved controller functions: {bare_hits}")
         self.assertIn("intakeController.setIntakeBusy(false);", app_src)
+
+    def test_chat_2x2_source_scope_isolation_and_outlook_wiki_routing(self) -> None:
+        from http.client import HTTPConnection
+        from studio.graphs.ingest_graph import WikiIngestGraph
+        from studio.core.store import StudioStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "wiki" / "concepts").mkdir(parents=True)
+            (root / "wiki" / "outlook" / "inbox").mkdir(parents=True)
+            (root / "raw" / "outlook" / "inbox").mkdir(parents=True)
+            (root / "wiki" / "concepts" / "edu.md").write_text(
+                "# 교육 자료\n\nSharedKeyword 일반 위키 내용.\n", encoding="utf-8"
+            )
+            (root / "raw" / "general_note.md").write_text(
+                "# 일반 원문\n\nSharedKeyword 일반 원문 내용.\n", encoding="utf-8"
+            )
+            (root / "wiki" / "outlook" / "inbox" / "weekly.md").write_text(
+                "# 주간 이메일 위키\n\nSharedKeyword 이메일 위키 내용.\n", encoding="utf-8"
+            )
+            (root / "raw" / "outlook" / "inbox" / "weekly_mail.md").write_text(
+                "# 주간 이메일 원문\n\nSharedKeyword 이메일 원문 내용.\n", encoding="utf-8"
+            )
+
+            app = StudioServerApp(
+                workspace_root=root,
+                mode="wiki",
+                llm=CallableLLMClient(lambda _req: "요약 결과입니다. [S1]"),
+            )
+            self.addCleanup(app.close)
+            server = create_server(app, port=0)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+
+            def post_chat(scope_payload):
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                try:
+                    payload = {
+                        "query": "SharedKeyword 요약",
+                        "expectedRoot": str(app.workspace_root),
+                        "sourceScope": scope_payload,
+                    }
+                    conn.request(
+                        "POST",
+                        "/api/v2/chat/stream",
+                        body=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Studio-Token": app.token},
+                    )
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8")
+                    if resp.status != 200:
+                        return resp.status, json.loads(raw)
+                    events = []
+                    for block in raw.split("\n\n"):
+                        ev_type, data_line = "", ""
+                        for line in block.splitlines():
+                            if line.startswith("event:"):
+                                ev_type = line[6:].strip()
+                            elif line.startswith("data:"):
+                                data_line = line[5:].strip()
+                        if ev_type and data_line:
+                            events.append((ev_type, json.loads(data_line)))
+                    return resp.status, events
+                finally:
+                    conn.close()
+
+            # 1. General Wiki only (exclude email & raw, and persist sourceScope in SQLite for reopen)
+            status, events = post_chat({"general": True, "email": False, "wiki": True, "raw": False})
+            self.assertEqual(status, 200)
+            reads = [p["path"] for ev, p in events if ev == "tool_call" and p.get("tool") == "read_document"]
+            self.assertEqual(reads, ["wiki/concepts/edu.md"])
+            done = dict(events)["done"]
+            self.assertEqual(
+                done["retrievalUsage"]["sourceScope"],
+                {"general": True, "email": False, "wiki": True, "raw": False},
+            )
+            reopened = app.store.get_conversation(done["conversationId"])
+            self.assertEqual(
+                reopened["messages"][-1]["retrievalUsage"]["sourceScope"],
+                {"general": True, "email": False, "wiki": True, "raw": False},
+            )
+
+            # 1b. Shared wiki/_meta/index.md must not leak email titles into general-only overview queries
+            (root / "wiki" / "_meta").mkdir(parents=True, exist_ok=True)
+            (root / "wiki" / "_meta" / "index.md").write_text("# Index\n- SECRET_MAIL_TITLE\n", encoding="utf-8")
+            status, events = post_chat({"general": True, "email": False, "wiki": True, "raw": False})
+            self.assertEqual(status, 200)
+            reads = [p["path"] for ev, p in events if ev == "tool_call" and p.get("tool") == "read_document"]
+            self.assertNotIn("wiki/_meta/index.md", reads)
+
+            # 2. Email only (both wiki/outlook and raw/outlook)
+            status, events = post_chat({"general": False, "email": True, "wiki": True, "raw": True})
+            self.assertEqual(status, 200)
+            reads = {p["path"] for ev, p in events if ev == "tool_call" and p.get("tool") == "read_document"}
+            self.assertEqual(reads, {"wiki/outlook/inbox/weekly.md", "raw/outlook/inbox/weekly_mail.md"})
+
+            # 3. Email wiki only (exclude raw/outlook)
+            status, events = post_chat({"general": False, "email": True, "wiki": True, "raw": False})
+            self.assertEqual(status, 200)
+            reads = [p["path"] for ev, p in events if ev == "tool_call" and p.get("tool") == "read_document"]
+            self.assertEqual(reads, ["wiki/outlook/inbox/weekly.md"])
+
+            # 4. Invalid empty axes rejected with 400
+            for bad in (
+                {"general": False, "email": False, "wiki": True, "raw": True},
+                {"general": True, "email": True, "wiki": False, "raw": False},
+                {"general": "yes"},
+                {"unknown": True},
+            ):
+                status, _ = post_chat(bad)
+                self.assertEqual(status, 400, bad)
+
+            # 5. Ingest routes raw/outlook/* strictly under wiki/outlook/* even if LLM suggests wiki/sources/*
+            store = StudioStore(root / "state" / "ingest_route.db", workspace_root=root)
+            self.addCleanup(store.close)
+            llm = CallableLLMClient(
+                lambda _req: json.dumps({
+                    "action": "project",
+                    "target_path": "wiki/sources/wrong_place.md",
+                    "markdown": "# Weekly Mail\n\nSummary.\n",
+                })
+            )
+            graph = WikiIngestGraph(root, llm, store, parallelism=1)
+            run = graph.start(["raw/outlook/inbox/weekly_mail.md"], require_review=True)
+            self.assertEqual(run.status, "interrupted")
+            self.assertTrue(run.draft_manifest)
+            self.assertTrue(all(t.startswith("wiki/outlook/inbox/") for t in run.draft_manifest))
+
+            # 6. CSS layout invariants: reference-card column 2 pinning & responsive chat width
+            css = (Path(__file__).resolve().parent.parent / "studio" / "web" / "styles.css").read_text(encoding="utf-8")
+            self.assertIn(".reference-card > :not(.reference-number) { grid-column: 2;", css)
+            self.assertIn("1440px", css)
 
 
 if __name__ == "__main__":

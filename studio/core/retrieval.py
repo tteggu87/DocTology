@@ -415,6 +415,59 @@ class WikiBootstrapBinding:
 
 
 _GRAPH_FILE_CACHE_MAX = 4096
+_SOURCE_SCOPE_KEYS = ("general", "email", "wiki", "raw")
+
+
+def normalize_source_scope(raw: Any) -> dict[str, bool]:
+    """Validate and normalize the 2x2 chat source scope ({general, email} x {wiki, raw})."""
+    if raw is None:
+        return {"general": True, "email": True, "wiki": True, "raw": True}
+    if not isinstance(raw, dict):
+        raise ValueError("sourceScope must be an object")
+    unknown = set(raw) - set(_SOURCE_SCOPE_KEYS)
+    if unknown:
+        raise ValueError(f"Unknown sourceScope keys: {', '.join(sorted(unknown))}")
+    scope: dict[str, bool] = {}
+    for key in _SOURCE_SCOPE_KEYS:
+        val = raw.get(key, True)
+        if type(val) is not bool:
+            raise ValueError(f"sourceScope.{key} must be a boolean")
+        scope[key] = val
+    if not (scope["general"] or scope["email"]):
+        raise ValueError("sourceScope must enable at least one domain (general or email)")
+    if not (scope["wiki"] or scope["raw"]):
+        raise ValueError("sourceScope must enable at least one layer (wiki or raw)")
+    return scope
+
+
+def is_full_source_scope(scope: dict[str, bool]) -> bool:
+    return all(scope.get(key, True) for key in _SOURCE_SCOPE_KEYS)
+
+
+def is_outlook_path(relative: str) -> bool:
+    """Case-insensitive check for Outlook email raw or wiki paths (Windows-safe)."""
+    norm = str(relative).replace("\\", "/").lstrip("/").casefold()
+    return norm.startswith("raw/outlook/") or norm.startswith("wiki/outlook/")
+
+
+def path_matches_source_scope(relative: str, scope: dict[str, bool]) -> bool:
+    """Classify a workspace path into {general, email} x {wiki, raw}."""
+    norm = str(relative).replace("\\", "/").lstrip("/")
+    norm_cf = norm.casefold()
+    # Shared wiki/_meta/ mixes general and email titles; exclude it when a domain is turned off.
+    if norm_cf.startswith("wiki/_meta/") and not (scope.get("general", True) and scope.get("email", True)):
+        return False
+    is_email = is_outlook_path(norm)
+    if is_email and not scope.get("email", True):
+        return False
+    if not is_email and not scope.get("general", True):
+        return False
+    is_raw = norm_cf.startswith("raw/")
+    if is_raw and not scope.get("raw", True):
+        return False
+    if not is_raw and not scope.get("wiki", True):
+        return False
+    return True
 
 
 def _trust_stat_only_cache() -> bool:
@@ -769,11 +822,15 @@ class UnifiedRetrieval:
         mixed = profile["id"] == "ko_mixed"
         extra_hits: set[str] = set()
         passages: dict[str, PassageRef] = {}
+        filtered_subset = inventory is not None and not getattr(inventory, "_full_workspace", False)
         if lexical_only:
             semantic_hits, sem_warnings = {}, []
         else:
+            sem_limit = max(limit, 20) if use_fields or mixed else limit
+            if filtered_subset:
+                sem_limit = min(200, max(sem_limit * 4, 48))
             semantic_hits, sem_warnings = self._probe_semantic_candidates(
-                query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
+                query, inv, sem_limit, passages,
                 "wiki" if self.mode == "project" else scope, extra_hits,
             )
         if mixed:
@@ -811,6 +868,8 @@ class UnifiedRetrieval:
         if precise:
             lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
         probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
+        if filtered_subset:
+            probe_limit = min(200, max(probe_limit * 4, 48))
         sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit)
         warnings.extend(sem_warnings)
 

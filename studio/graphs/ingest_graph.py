@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from typing import Annotated, Any, Iterator, TypedDict
+import unicodedata
 import uuid
 import weakref
 
@@ -40,7 +41,7 @@ from studio.core.gates import (
 from studio.core.incremental import manifest_units, reusable_units
 from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
 from studio.core.meta_sync import sync_wiki_meta
-from studio.core.retrieval import DocumentInventory, UnifiedRetrieval
+from studio.core.retrieval import DocumentInventory, UnifiedRetrieval, is_outlook_path
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
@@ -53,8 +54,18 @@ _SLUG_RE = re.compile(r"[^a-zA-Z0-9가-힣_-]+")
 
 
 def _slugify(text: str) -> str:
-    cleaned = _SLUG_RE.sub("-", text.strip().lower()).strip("-")
+    normalized = unicodedata.normalize("NFC", text.strip()).lower()
+    cleaned = _SLUG_RE.sub("-", normalized).strip("-")
     return cleaned[:64] or "untitled"
+
+
+def _outlook_folder_segment(part: str) -> str:
+    nfc = unicodedata.normalize("NFC", part.strip())
+    slug = _slugify(nfc)
+    if slug != nfc.lower():
+        suffix = hashlib.sha256(nfc.encode("utf-8")).hexdigest()[:6]
+        return f"{slug[:57]}-{suffix}"
+    return slug
 
 
 def _unit_title(path: str, heading: str) -> str:
@@ -424,8 +435,22 @@ class WikiIngestGraph:
             f"Parent list items and table headers (context only, do not duplicate as content):\n{context}\n"
             if context else ""
         )
-        default_target = f"wiki/sources/{_slugify(Path(unit.source_path).stem)}.md"
+        norm_source = str(unit.source_path).replace("\\", "/").lstrip("/")
+        is_outlook_source = is_outlook_path(norm_source)
+        if is_outlook_source:
+            rel_under = norm_source[len("raw/outlook/") :]
+            parent_parts = [_outlook_folder_segment(p) for p in Path(rel_under).parent.parts if p not in {"", "."}]
+            sub = "/".join(parent_parts)
+            slug = _slugify(Path(norm_source).stem)
+            default_target = f"wiki/outlook/{sub}/{slug}.md" if sub else f"wiki/outlook/{slug}.md"
+        else:
+            default_target = f"wiki/sources/{_slugify(Path(unit.source_path).stem)}.md"
 
+        email_rule = (
+            "\n- Because this source is an Outlook email, target_path MUST start with 'wiki/outlook/'."
+            if is_outlook_source
+            else "\n- Do NOT place non-email documents under 'wiki/outlook/'."
+        )
         system_prompt = (
             self._skill_prompt_prefix()
             + "You are a DocTology wiki ingest worker. Transform the provided raw source unit into a clean "
@@ -436,10 +461,19 @@ class WikiIngestGraph:
             "- If action is 'project', target_path MUST start with 'wiki/' and end with '.md', and markdown MUST start with an H1 heading (# ...).\n"
             "- If action is 'omit', reason MUST be non-empty.\n"
             "- Preserve factual fidelity to the source unit."
+            + email_rule
         )
         existing_candidates: list[str] = []
         try:
             retrieval, topic_inv = self._draft_wiki_snapshot(run_id)
+            scoped_inv = DocumentInventory(
+                retrieval,
+                {
+                    rel: path
+                    for rel, path in topic_inv.items()
+                    if is_outlook_path(rel) == is_outlook_source
+                },
+            )
             raw_stem = Path(unit.source_path).stem
             slug_stem = _slugify(raw_stem)
             stem_hint = raw_stem if slug_stem == raw_stem else f"{raw_stem} {slug_stem}"
@@ -450,7 +484,7 @@ class WikiIngestGraph:
                 scope="wiki",
                 lexical_only=True,
                 max_scan_files=48,
-                inventory=topic_inv,
+                inventory=scoped_inv,
             )
             for cand in search_res.candidates:
                 if cand.path.startswith("wiki/") and not cand.path.startswith("wiki/_meta/"):
@@ -519,6 +553,10 @@ class WikiIngestGraph:
 
         try:
             _, norm_target = validate_wiki_target_path(self.workspace_root, target_path)
+            if is_outlook_source and not is_outlook_path(norm_target):
+                _, norm_target = validate_wiki_target_path(self.workspace_root, default_target)
+            elif not is_outlook_source and is_outlook_path(norm_target):
+                _, norm_target = validate_wiki_target_path(self.workspace_root, default_target)
         except ValueError:
             _, norm_target = validate_wiki_target_path(self.workspace_root, default_target)
 
@@ -654,8 +692,13 @@ class WikiIngestGraph:
 
     def _previously_certified_source_hashes(self, paths: list[str]) -> dict[str, str]:
         outcomes = source_outcomes(self.workspace_root, self.store, paths)
-        return {path: result.sha256 for path, result in outcomes.items()
-                if result.certified and "targetHashes" in result.receipt}
+        return {
+            path: result.sha256
+            for path, result in outcomes.items()
+            if result.certified
+            and isinstance(result.receipt.get("targetHashes"), dict)
+            and all(is_outlook_path(path) == is_outlook_path(t) for t in result.receipt["targetHashes"])
+        }
 
     @staticmethod
     def _compute_diff_summary(

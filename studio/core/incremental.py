@@ -6,6 +6,7 @@ from pathlib import Path
 import hashlib
 
 from studio.core.gates import canonical_digest, validate_source_path
+from studio.core.retrieval import is_outlook_path
 from studio.core.source_status import complete_receipt
 from studio.core.store import StudioStore
 from studio.core.units import SourceUnit
@@ -75,6 +76,9 @@ def reusable_units(root: Path, store: StudioStore, planned: list[dict]) -> tuple
                 if mapping["status"] != "projected":
                     continue
                 target = mapping["targetPath"]
+                if is_outlook_path(path) != is_outlook_path(target):
+                    blocked.add(target)
+                    continue
                 key = _key(old)
                 if not key[-1] or old_keys[key] != 1 or new_keys[key] != 1:
                     # Never reuse only part of a page touched by changed sections.

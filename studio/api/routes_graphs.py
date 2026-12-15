@@ -15,6 +15,7 @@ from studio.api.intake import _refresh_after_intake
 from studio.api.routes_settings import _requested_reasoning_effort
 from studio.core.gates import validate_source_path
 from studio.core.impact import source_impact
+from studio.core.retrieval import normalize_source_scope
 from studio.graphs.chat_graph import WikiChatGraph
 from studio.graphs.ingest_graph import WikiIngestGraph, unit_drafted_event
 from studio.graphs.lint_graph import WikiLintGraph
@@ -233,6 +234,11 @@ def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
     if not query:
         handler._send_json({"error": "query is required"}, code=400)
         return
+    try:
+        source_scope = normalize_source_scope(body.get("sourceScope"))
+    except ValueError as exc:
+        handler._send_json({"error": str(exc)}, code=400)
+        return
     conversation_id = str(body.get("conversationId") or f"conv_{uuid.uuid4().hex[:12]}")
     model = str(body.get("model") or "")
 
@@ -244,7 +250,9 @@ def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
     cancel_event = _DisconnectCancelEvent(handler)
     try:
         try:
-            history = app.store.chat_context(conversation_id, str(app.workspace_root))
+            history = app.store.chat_context(
+                conversation_id, str(app.workspace_root), source_scope=source_scope
+            )
         except ValueError as exc:
             handler._send_json({"error": str(exc)}, code=409)
             return
@@ -260,6 +268,7 @@ def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
             model=model,
             reasoning_effort=_requested_reasoning_effort(body),
             cancel_event=cancel_event,
+            source_scope=source_scope,
         ):
             final_state = state
             if not handler._send_sse_event(event.event_type, event.data):

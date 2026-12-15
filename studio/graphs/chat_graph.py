@@ -13,7 +13,14 @@ from studio.core.citations import CitationIndex, answer_links, normalize_citatio
 from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
-from studio.core.retrieval import DocumentInventory, ReadReceipt, UnifiedRetrieval
+from studio.core.retrieval import (
+    DocumentInventory,
+    ReadReceipt,
+    UnifiedRetrieval,
+    is_full_source_scope,
+    normalize_source_scope,
+    path_matches_source_scope,
+)
 from studio.core.passage_windows import PassageRef
 from studio.core.skills import SkillLoader
 from studio.graphs.state import ChatState, GraphEvent
@@ -24,6 +31,32 @@ _SOURCE_RE = re.compile(r"(원문|출처|근거|raw|source)", re.IGNORECASE)
 
 class CancelledError(RuntimeError):
     """Raised when a graph execution is cooperatively cancelled."""
+
+
+def _filter_history_for_scope(history: list[dict] | None, scope: dict[str, bool]) -> list[dict]:
+    """Drop prior turns whose read/cited paths conflict with (or lack provenance for) a restricted sourceScope."""
+    if not history or is_full_source_scope(scope):
+        return list(history or ())
+    filtered: list[dict] = []
+    idx = 0
+    while idx < len(history):
+        msg = history[idx]
+        if msg.get("role") == "user" and idx + 1 < len(history) and history[idx + 1].get("role") == "assistant":
+            assistant = history[idx + 1]
+            paths: list[str] = []
+            if isinstance(assistant.get("readPaths"), list):
+                paths.extend(p for p in assistant["readPaths"] if isinstance(p, str) and p)
+            if isinstance(assistant.get("receipts"), list):
+                paths.extend(
+                    r["path"] for r in assistant["receipts"]
+                    if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+                )
+            if paths and all(path_matches_source_scope(p, scope) for p in paths):
+                filtered.extend((msg, assistant))
+            idx += 2
+        else:
+            idx += 1
+    return filtered
 
 
 class _ChatLGState(TypedDict, total=False):
@@ -117,9 +150,27 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "hybrid_retrieve"}))
-        ctx["inventory"] = self.retrieval.inventory()
+        full_inv = self.retrieval.inventory()
+        source_scope = normalize_source_scope(ctx.get("source_scope"))
+        ctx["history"] = _filter_history_for_scope(ctx.get("history"), source_scope)
+        if is_full_source_scope(source_scope):
+            ctx["inventory"] = full_inv
+            ctx["full_inventory"] = full_inv
+        else:
+            ctx["inventory"] = DocumentInventory(
+                self.retrieval,
+                {rel: path for rel, path in full_inv.items() if path_matches_source_scope(rel, source_scope)},
+            )
+            ctx["full_inventory"] = full_inv
+            state.retrieval_usage["sourceScope"] = dict(source_scope)
+        ctx["scoped_empty"] = not is_full_source_scope(source_scope) and len(ctx["inventory"]) == 0
         state, retrieve_events = self.hybrid_retrieve(
-            state, history=ctx["history"], hints=ctx["hints"], inventory=ctx["inventory"],
+            state,
+            history=ctx["history"],
+            hints=ctx["hints"],
+            inventory=ctx["inventory"],
+            source_scope=source_scope,
+            full_inventory=ctx["full_inventory"],
         )
         for ev in retrieve_events:
             self._emit(ev)
@@ -145,8 +196,14 @@ class WikiChatGraph:
         state: ChatState = ctx["state"]
         self._check_cancel(ctx["cancel_event"])
         self._emit(GraphEvent("node_start", {"node": "synthesize_answer"}))
-        for ev in self.synthesize_answer(state, ctx["excerpts"], history=ctx["history"], cancel_event=ctx["cancel_event"],
-                                         reasoning_effort=ctx["reasoning_effort"]):
+        for ev in self.synthesize_answer(
+            state,
+            ctx["excerpts"],
+            history=ctx["history"],
+            cancel_event=ctx["cancel_event"],
+            reasoning_effort=ctx["reasoning_effort"],
+            scoped_empty=bool(ctx.get("scoped_empty")),
+        ):
             self._emit(ev)
         self._emit(GraphEvent("node_end", {"node": "synthesize_answer"}))
         return {"draft_answer": state.draft_answer}
@@ -183,12 +240,32 @@ class WikiChatGraph:
         return state
 
     def hybrid_retrieve(
-        self, state: ChatState, *, history: list[dict] | None = None, hints: dict[str, str | PassageRef] | None = None,
+        self,
+        state: ChatState,
+        *,
+        history: list[dict] | None = None,
+        hints: dict[str, str | PassageRef] | None = None,
         inventory: DocumentInventory | None = None,
+        source_scope: dict[str, bool] | None = None,
+        full_inventory: DocumentInventory | None = None,
     ) -> tuple[ChatState, list[GraphEvent]]:
         events: list[GraphEvent] = []
-        inv = self.retrieval.inventory() if inventory is None else inventory
-        result = self.retrieval.search(state.query, limit=8, scope="all", inventory=inv)
+        scope_cfg = normalize_source_scope(source_scope)
+        if inventory is None:
+            full_inv = self.retrieval.inventory() if full_inventory is None else full_inventory
+            if is_full_source_scope(scope_cfg):
+                inv = full_inv
+            else:
+                inv = DocumentInventory(
+                    self.retrieval,
+                    {rel: path for rel, path in full_inv.items() if path_matches_source_scope(rel, scope_cfg)},
+                )
+                state.retrieval_usage["sourceScope"] = dict(scope_cfg)
+        else:
+            inv = inventory
+            full_inv = inv if full_inventory is None else full_inventory
+        ret_scope = "wiki" if not scope_cfg["raw"] else ("raw" if not scope_cfg["wiki"] else "all")
+        result = self.retrieval.search(state.query, limit=8, scope=ret_scope, inventory=inv)
         state.warnings.extend(result.warnings)
         if result.metadata.get("scanLimited") and (state.intent == "overview" or not result.metadata.get("onnxUsed")):
             count = result.metadata.get("scanCount")
@@ -219,8 +296,10 @@ class WikiChatGraph:
                 for previous in history[-1].get("receipts", [])[:3]:
                     path = previous.get("path")
                     if path and path not in inv:
-                        state.warnings.append(f"이전 답변의 인용 문서를 다시 읽을 수 없습니다 ({path}).")
-                    if path not in inv or len(state.candidate_paths) >= state.budget.max_docs:
+                        if path not in full_inv:
+                            state.warnings.append(f"이전 답변의 인용 문서를 다시 읽을 수 없습니다 ({path}).")
+                        continue
+                    if len(state.candidate_paths) >= state.budget.max_docs:
                         continue
                     if path not in state.candidate_paths:
                         state.candidate_paths.append(path)
@@ -358,7 +437,7 @@ class WikiChatGraph:
                 "lanes", {"onnx": 0, "fts": 0, "scan": 0, "ppr_bridge": 0, "wikilink": 0}
             )
             for linked in receipt.links[:3]:
-                if linked not in seen and linked not in queue and len(queue) < state.budget.max_docs:
+                if linked in inventory and linked not in seen and linked not in queue and len(queue) < state.budget.max_docs:
                     queue.append(linked)
                     sources[linked] = ["wikilink"]
                     lanes["wikilink"] = int(lanes.get("wikilink", 0)) + 1
@@ -420,6 +499,7 @@ class WikiChatGraph:
         history: list[dict] | None = None,
         reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
+        scoped_empty: bool = False,
     ) -> Iterator[GraphEvent]:
         self._check_cancel(cancel_event)
         check = assess_evidence(state.query, excerpts, history=history, intent=state.intent)
@@ -427,6 +507,14 @@ class WikiChatGraph:
         if check["status"] == "insufficient":
             missing = ", ".join(code if code.startswith("--") else code.upper()
                                 for code in check["missingIdentifiers"][:5])
+            if check["reason"] == "no_excerpts" and scoped_empty:
+                reason = "현재 선택한 근거 범위에 해당하는 문서가 없습니다."
+                state.warnings.append(f"근거 부족으로 답변을 보류했습니다. {reason}")
+                state.draft_answer = (
+                    f"{reason} 입력창 상단의 출처(일반 자료/이메일)·층위(위키/원문) 토글을 조정하거나 문서를 추가해 주세요."
+                )
+                yield GraphEvent("token", {"text": state.draft_answer, "provisional": True})
+                return
             reason = {
                 "no_excerpts": "이번 질문에 사용할 수 있는 문서 발췌문이 없습니다.",
                 "missing_identifier": f"읽은 범위에서 요청한 식별자({missing})를 찾지 못했습니다.",
@@ -443,17 +531,48 @@ class WikiChatGraph:
             }.get(check["reason"], "읽은 발췌문과 질문의 일치 여부가 불확실합니다.")
             state.warnings.append(f"{caution} 인용된 원문을 확인해 주세요.")
         messages = self._build_messages(state, excerpts, history)
+        cancel_fn = cancel_event.is_set if cancel_event is not None else None
         request = LLMRequest(
             messages=messages,
             model=state.model,
             reasoning_effort=reasoning_effort,
-            cancel_check=(cancel_event.is_set if cancel_event is not None else None),
+            cancel_check=cancel_fn,
         )
         chunks: list[str] = []
         for token in self.llm.stream(request):
             self._check_cancel(cancel_event)
             chunks.append(token)
             yield GraphEvent("token", {"text": token, "provisional": True})
+        if not "".join(chunks).strip() and hasattr(self.llm, "last_stream_meta"):
+            self._check_cancel(cancel_event)
+            meta = self.llm.last_stream_meta()
+            recovered = ""
+            recovery_error = ""
+            try:
+                fallback_req = LLMRequest(
+                    messages=messages,
+                    model=state.model,
+                    reasoning_effort="",
+                    cancel_check=cancel_fn,
+                )
+                recovered = self.llm.complete(fallback_req).content.strip()
+            except LLMCancelledError:
+                raise
+            except Exception as exc:
+                recovery_error = str(exc)
+            if recovered:
+                chunks = [recovered]
+                yield GraphEvent("token", {"text": recovered, "provisional": True})
+            elif recovery_error:
+                state.warnings.append(f"빈 스트림 복구 호출도 실패했습니다 · {recovery_error}")
+            elif meta.get("sawReasoning") or meta.get("finishReason") == "length":
+                state.warnings.append(
+                    "모델이 추론 과정에 출력 토큰 한도를 소진해 본문을 생성하지 못했습니다. 추론 강도를 낮추거나 질문 범위를 좁혀 다시 시도해 주세요."
+                )
+            else:
+                state.warnings.append(
+                    "모델 서버가 빈 본문을 반환했습니다. API 설정의 모델·추론 형식을 확인해 주세요."
+                )
         state.draft_answer = "".join(chunks)
 
     def verify_citations(self, state: ChatState, excerpts: dict[str, ReadReceipt]) -> ChatState:
@@ -523,6 +642,7 @@ class WikiChatGraph:
         model: str = "",
         reasoning_effort: str | None = None,
         cancel_event: threading.Event | None = None,
+        source_scope: dict[str, bool] | None = None,
     ) -> Iterator[tuple[GraphEvent, ChatState]]:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         state = ChatState(
@@ -536,7 +656,8 @@ class WikiChatGraph:
         )
         self._active_runs[run_id] = {"state": state, "excerpts": {}, "history": history, "hints": {},
                                      "cancel_event": cancel_event,
-                                     "reasoning_effort": reasoning_effort}
+                                     "reasoning_effort": reasoning_effort,
+                                     "source_scope": normalize_source_scope(source_scope)}
         try:
             for event in self.compiled_graph.stream({"run_id": run_id}, stream_mode="custom"):
                 if isinstance(event, GraphEvent):

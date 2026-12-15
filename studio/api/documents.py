@@ -592,36 +592,48 @@ def _list_workspace_files(
     root = Path(workspace_root).resolve()
     files: list[dict[str, Any]] = []
     total = matched = 0
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        cur_dir = Path(dirpath)
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".") and not (cur_dir / d).is_symlink()
-        )
-        for fname in sorted(filenames):
-            if fname.startswith("."):
-                continue
-            fpath = cur_dir / fname
-            if fpath.suffix.lower() not in _ALLOWED_EXTS:
-                continue
-            try:
-                info = fpath.lstat()
-            except OSError:
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            total += 1
-            rel = fpath.relative_to(root).as_posix()
-            if needle and needle not in unicodedata.normalize("NFC", rel).casefold():
-                continue
-            matched += 1
-            if matched <= offset or len(files) >= limit:
-                continue
-            top = rel.split("/", 1)[0] if "/" in rel else "root"
-            if mode == "wiki":
-                group = top if top in {"wiki", "raw", "docs"} else "other"
-            else:
-                group = top if top in {"docs", "wiki"} else "project"
-            files.append({"path": rel, "group": group, "size": info.st_size})
+    if mode == "wiki":
+        # In wiki workspaces, expose only the canonical wiki/ and raw/ trees
+        # rather than cluttering the explorer with host repository/project docs.
+        walk_roots = [
+            candidate
+            for name in ("wiki", "raw")
+            if (candidate := root / name).is_dir() and not candidate.is_symlink()
+        ]
+    else:
+        walk_roots = [root]
+
+    for walk_root in walk_roots:
+        for dirpath, dirnames, filenames in os.walk(walk_root, followlinks=False):
+            cur_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".") and not (cur_dir / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fpath = cur_dir / fname
+                if fpath.suffix.lower() not in _ALLOWED_EXTS:
+                    continue
+                try:
+                    info = fpath.lstat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                total += 1
+                rel = fpath.relative_to(root).as_posix()
+                if needle and needle not in unicodedata.normalize("NFC", rel).casefold():
+                    continue
+                matched += 1
+                if matched <= offset or len(files) >= limit:
+                    continue
+                top = rel.split("/", 1)[0] if "/" in rel else "root"
+                if mode == "wiki":
+                    group = top if top in {"wiki", "raw"} else "other"
+                else:
+                    group = top if top in {"docs", "wiki"} else "project"
+                files.append({"path": rel, "group": group, "size": info.st_size})
     return {
         "files": files,
         "total": total,

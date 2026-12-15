@@ -238,7 +238,7 @@ class LLMSettingsTest(unittest.TestCase):
             self.assertEqual((status, events[-1]["status"]), (200, "completed"))
             path, _, payload = self.remote.requests[-1]
             self.assertEqual((path, payload["reasoning_effort"], payload["max_tokens"]),
-                             ("/v1/chat/completions", effort, 2048))
+                             ("/v1/chat/completions", effort, 16384))
             self.assertNotIn("temperature", payload)
         for route, override in (("ingest/start", {}), ("ingest/start/stream", {"reasoningEffort": "low"})):
             status, state = self.request(route, {"sourcePaths": ["raw/note.md"], "requireReview": True,
@@ -671,3 +671,172 @@ class LLMSettingsTest(unittest.TestCase):
             ]
         self.assertLess(time.monotonic() - t0, 1.5)
         self.assertEqual(states[-1].status, "cancelled")
+
+    def test_stream_handles_content_blocks_non_sse_json_and_reasoning_empty_recovery(self):
+        from studio.core import llm as llm_mod
+        from studio.core.retrieval import UnifiedRetrieval
+        from studio.graphs.chat_graph import WikiChatGraph
+
+        # 1. List-typed delta.content blocks
+        class ListBlockSSE:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def __iter__(self):
+                return iter([
+                    b'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":[{"type":"text","text":"Weekly "},{"type":"text","text":"summary"}]}}]}\n',
+                    b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+                    b"data: [DONE]\n",
+                ])
+
+        client = OpenAICompatibleClient("http://127.0.0.1:9999/v1", default_model="m", max_rpm=0, max_tpm=0)
+        with patch.object(llm_mod, "urlopen", return_value=ListBlockSSE()):
+            text = "".join(client.stream(LLMRequest([LLMMessage("user", "hi")])))
+        self.assertEqual(text, "Weekly summary")
+        self.assertEqual(client.last_stream_meta(), {"finishReason": "stop", "sawReasoning": True})
+
+        # 2. Non-SSE JSON fallback when gateway ignores stream=true
+        class JsonResp:
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "Non-SSE answer"}, "finish_reason": "stop"}],
+                    "usage": {"total_tokens": 120},
+                }).encode("utf-8")
+
+        with patch.object(llm_mod, "urlopen", return_value=JsonResp()):
+            text2 = "".join(client.stream(LLMRequest([LLMMessage("user", "hi")])))
+        self.assertEqual(text2, "Non-SSE answer")
+
+        # 3. ChatGraph recovers automatically when stream exhausts max_tokens on reasoning_content only
+        (self.root / "wiki").mkdir(exist_ok=True)
+        (self.root / "wiki" / "weekly.md").write_text("# Weekly\n\nWeeklySummaryPoint alpha.\n", encoding="utf-8")
+        graph = WikiChatGraph(UnifiedRetrieval(self.root), client)
+        call_payloads: list[dict] = []
+
+        class ReasoningOnlySSE:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def __iter__(self):
+                return iter([
+                    b'data: {"choices":[{"delta":{"reasoning_content":"long internal reasoning..."}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":""},"finish_reason":"length"}]}\n',
+                    b"data: [DONE]\n",
+                ])
+
+        class CompleteRecoveryResp:
+            headers = {"Content-Type": "application/json"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "주간 요약 결과입니다. [S1]"}}],
+                    "usage": {"total_tokens": 450},
+                }).encode("utf-8")
+
+        def fake_urlopen(req, timeout=60.0):
+            body = json.loads(req.data.decode("utf-8"))
+            call_payloads.append(body)
+            return ReasoningOnlySSE() if body.get("stream") else CompleteRecoveryResp()
+
+        with patch.object(llm_mod, "urlopen", side_effect=fake_urlopen):
+            events = list(graph.run_stream(query="WeeklySummaryPoint 요약", conversation_id="conv_rec", reasoning_effort="high"))
+        final_state = events[-1][1]
+        self.assertEqual(final_state.status, "completed")
+        self.assertIn("주간 요약 결과입니다.", final_state.draft_answer)
+        self.assertEqual(len(call_payloads), 2)
+        self.assertTrue(call_payloads[0]["stream"])
+        self.assertEqual(call_payloads[0]["max_tokens"], 16384)
+        self.assertFalse(call_payloads[1]["stream"])
+        self.assertEqual(call_payloads[1]["max_tokens"], 16384)
+        self.assertNotIn("reasoning_effort", call_payloads[1])
+
+    def test_thinking_blocks_excluded_snapshot_deduped_text_plain_json_and_complete_tpm_settle(self):
+        from studio.core import llm as llm_mod
+
+        # 1. thinking/reasoning blocks must NEVER leak into content, and trailing message snapshot must not duplicate
+        class MixedBlockAndSnapshotSSE:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def __iter__(self):
+                return iter([
+                    b'data: {"choices":[{"delta":{"content":[{"type":"thinking","text":"SECRET_THOUGHT"},{"type":"reasoning","text":"MORE_THOUGHT"},{"type":"text","text":"An"}]}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":"swer"}}]}\n',
+                    b'data: {"choices":[{"delta":{},"message":{"content":"Answer"},"finish_reason":"stop"}]}\n',
+                    b"data: [DONE]\n",
+                ])
+
+        client = OpenAICompatibleClient("https://corp.llm/v1", default_model="m", max_rpm=45, max_tpm=450_000)
+        with patch.object(llm_mod, "urlopen", return_value=MixedBlockAndSnapshotSSE()):
+            out = "".join(client.stream(LLMRequest([LLMMessage("user", "hi")])))
+        self.assertEqual(out, "Answer")
+        self.assertTrue(client.last_stream_meta()["sawReasoning"])
+
+        # 2. text/plain JSON non-SSE fallback
+        class TextPlainJson:
+            headers = {"Content-Type": "text/plain"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def __iter__(self):
+                return iter([
+                    b'{"choices":[{"message":{"content":[{"type":"thinking","text":"HIDDEN"},{"type":"text","text":"PlainJSON"}]}}]}\n'
+                ])
+
+        with patch.object(llm_mod, "urlopen", return_value=TextPlainJson()), patch.object(llm_mod, "_sleep_cancellable"):
+            out2 = "".join(client.stream(LLMRequest([LLMMessage("user", "hi")])))
+        self.assertEqual(out2, "PlainJSON")
+        self.assertTrue(client.last_stream_meta()["sawReasoning"])
+
+        # 3. complete() without usage settles TPM far below 16384 reservation
+        class NoUsageResp:
+            headers = {"Content-Type": "application/json"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "short ok"}}]}).encode("utf-8")
+
+        client2 = OpenAICompatibleClient("https://corp.llm/v1", default_model="m", max_rpm=45, max_tpm=450_000)
+        with patch.object(llm_mod, "urlopen", return_value=NoUsageResp()):
+            resp = client2.complete(LLMRequest([LLMMessage("user", "hi")]))
+        self.assertEqual(resp.content, "short ok")
+        self.assertLess(client2._limiter._window[-1][2], 1000)

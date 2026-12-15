@@ -32,6 +32,11 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
     missing = usage.get("missingEntities")
     if isinstance(missing, list):
         summary["missingEntities"] = [item for item in missing if isinstance(item, str)]
+    source_scope = usage.get("sourceScope")
+    if isinstance(source_scope, dict):
+        keys = ("general", "email", "wiki", "raw")
+        if all(type(source_scope.get(k)) is bool for k in keys):
+            summary["sourceScope"] = {k: source_scope[k] for k in keys}
     return summary
 
 
@@ -198,8 +203,18 @@ class StudioStore:
             ],
         }
 
-    def chat_context(self, conversation_id: str, workspace_root: str) -> list[dict[str, Any]]:
+    def chat_context(
+        self,
+        conversation_id: str,
+        workspace_root: str,
+        *,
+        source_scope: dict[str, bool] | None = None,
+    ) -> list[dict[str, Any]]:
         """Load only the last three committed turns, with bounded text for the model."""
+        from studio.core.retrieval import is_full_source_scope, normalize_source_scope, path_matches_source_scope
+
+        scope_cfg = normalize_source_scope(source_scope)
+        restricted = not is_full_source_scope(scope_cfg)
         with self._lock:
             conv = self._conn.execute(
                 "SELECT workspace_root FROM conversations WHERE id = ?", (conversation_id,)
@@ -209,15 +224,37 @@ class StudioStore:
             if conv["workspace_root"] != workspace_root:
                 raise ValueError("Conversation belongs to another workspace")
             rows = self._conn.execute(
-                """SELECT role, substr(content, 1, 1500) AS content, receipts_json
-                   FROM messages WHERE conversation_id = ? AND role IN ('user', 'assistant')
-                   ORDER BY rowid DESC LIMIT 6""",
+                """SELECT m.role, substr(m.content, 1, 1500) AS content, m.receipts_json, r.read_paths_json
+                   FROM messages m
+                   LEFT JOIN message_retrieval r ON r.message_id = m.id AND m.role = 'assistant'
+                   WHERE m.conversation_id = ? AND m.role IN ('user', 'assistant')
+                   ORDER BY m.rowid DESC LIMIT 6""",
                 (conversation_id,),
             ).fetchall()
-        return [
-            {"role": row["role"], "content": row["content"], "receipts": json.loads(row["receipts_json"])}
-            for row in reversed(rows)
-        ]
+        ordered = list(reversed(rows))
+        if not restricted:
+            return [
+                {"role": row["role"], "content": row["content"], "receipts": json.loads(row["receipts_json"])}
+                for row in ordered
+            ]
+        filtered: list[dict[str, Any]] = []
+        idx = 0
+        while idx < len(ordered):
+            row = ordered[idx]
+            if row["role"] == "user" and idx + 1 < len(ordered) and ordered[idx + 1]["role"] == "assistant":
+                assistant = ordered[idx + 1]
+                receipts = json.loads(assistant["receipts_json"])
+                read_paths = json.loads(assistant["read_paths_json"]) if assistant["read_paths_json"] else []
+                paths = [p for p in read_paths if isinstance(p, str) and p] + [
+                    r["path"] for r in receipts if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+                ]
+                if paths and all(path_matches_source_scope(p, scope_cfg) for p in paths):
+                    filtered.append({"role": row["role"], "content": row["content"], "receipts": json.loads(row["receipts_json"])})
+                    filtered.append({"role": assistant["role"], "content": assistant["content"], "receipts": receipts})
+                idx += 2
+            else:
+                idx += 1
+        return filtered
 
     def delete_conversation(self, conversation_id: str) -> bool:
         with self._lock, self._conn:

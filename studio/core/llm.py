@@ -48,7 +48,7 @@ class LLMRequest:
     messages: tuple[LLMMessage, ...] | list[LLMMessage]
     model: str = ""
     temperature: float = 0.0
-    max_tokens: int = 2048
+    max_tokens: int = 16384
     reasoning_effort: str | None = None  # None inherits the default model's setting; "" omits controls.
     cancel_check: Callable[[], bool] | None = None
 
@@ -106,6 +106,59 @@ def _provider_endpoint(base_url: str, suffix: str) -> str:
     parsed = urlparse(base_url)
     path = parsed.path.rstrip("/").removesuffix("/chat/completions")
     return parsed._replace(path=path + suffix, fragment="").geturl()
+
+
+_TEXT_CONTENT_TYPES = frozenset({"text", "output_text"})
+_REASONING_CONTENT_TYPES = frozenset({"thinking", "reasoning", "thought"})
+
+
+def _extract_content_and_reasoning(value: Any) -> tuple[str, int]:
+    """Extract user-facing text and count hidden reasoning characters from string or typed content blocks."""
+    if isinstance(value, str):
+        return value, 0
+    if isinstance(value, list):
+        parts: list[str] = []
+        reasoning_chars = 0
+        for item in value:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                kind = str(item.get("type") or "").strip().lower()
+                if kind in _REASONING_CONTENT_TYPES:
+                    for key in ("text", "thinking", "reasoning", "content"):
+                        val = item.get(key)
+                        if isinstance(val, str):
+                            reasoning_chars += len(val)
+                    continue
+                if kind and kind not in _TEXT_CONTENT_TYPES:
+                    continue
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts), reasoning_chars
+    return "", 0
+
+
+def _extract_text_content(value: Any) -> str:
+    return _extract_content_and_reasoning(value)[0]
+
+
+def _reasoning_field_chars(obj: dict[str, Any]) -> int:
+    total = 0
+    for key in ("reasoning_content", "reasoning", "thought"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            total += len(val)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    total += len(item)
+                elif isinstance(item, dict):
+                    for subkey in ("text", "thinking", "reasoning", "content"):
+                        sub = item.get(subkey)
+                        if isinstance(sub, str):
+                            total += len(sub)
+    return total
 
 
 def _provider_error(exc: HTTPError, request: Request) -> RuntimeError:
@@ -522,6 +575,7 @@ class OpenAICompatibleClient:
         self._explicit_max_tpm = max_tpm
         self._config_generation = 0
         self._limiter = _RateLimiter(max_rpm=max_rpm, max_tpm=max_tpm)
+        self._stream_meta = threading.local()
         self.max_retries_429 = max(0, int(max_retries_429))
         self.max_retries_transient = max(0, int(max_retries_transient))
         self.configure(base_url=base_url, api_key=api_key, reasoning_format=reasoning_format,
@@ -692,22 +746,41 @@ class OpenAICompatibleClient:
                 reason = exc.reason if isinstance(exc, URLError) else str(exc)
                 raise RuntimeError(f"LLM connection failed: {reason}") from None
 
+    def last_stream_meta(self) -> dict[str, Any]:
+        info = getattr(self._stream_meta, "info", None)
+        return dict(info) if isinstance(info, dict) else {"finishReason": None, "sawReasoning": False}
+
     def complete(self, request: LLMRequest) -> LLMResponse:
         resp, http_req, limiter, res_id = self._open_with_retry(request, stream=False)
+        prompt_est = _estimate_prompt_tokens(request)
         try:
             with resp:
                 raw = json.loads(resp.read().decode("utf-8"))
         except (OSError, HTTPException, ValueError) as exc:
             # Keep the window entry because the upstream provider already accepted the request.
             raise RuntimeError(f"LLM response error: {exc}") from None
-        usage = dict(raw.get("usage") or {})
-        total_tokens = usage.get("total_tokens")
-        limiter.record_success(res_id, int(total_tokens) if isinstance(total_tokens, int) else None)
         choices = raw.get("choices") or []
         if not choices:
+            usage = dict(raw.get("usage") or {})
+            total_tokens = usage.get("total_tokens")
+            settled = int(total_tokens) if isinstance(total_tokens, int) and total_tokens > 0 else max(64, prompt_est)
+            limiter.record_success(res_id, settled)
             raise RuntimeError("LLM response contained no choices")
-        message = choices[0].get("message") or {}
-        content = str(message.get("content") or "")
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+        content, block_reasoning = _extract_content_and_reasoning(message.get("content"))
+        if not content:
+            alt_text, alt_reasoning = _extract_content_and_reasoning(choice.get("text"))
+            content = alt_text
+            block_reasoning += alt_reasoning
+        reasoning_chars = block_reasoning + _reasoning_field_chars(message)
+        usage = dict(raw.get("usage") or {})
+        total_tokens = usage.get("total_tokens")
+        if isinstance(total_tokens, int) and total_tokens > 0:
+            settled = int(total_tokens)
+        else:
+            settled = max(64, prompt_est + max(1, int((len(content) + reasoning_chars) / 2.0)))
+        limiter.record_success(res_id, settled)
         return LLMResponse(
             content=content,
             model=str(raw.get("model") or json.loads(http_req.data)["model"]),
@@ -715,36 +788,126 @@ class OpenAICompatibleClient:
         )
 
     def stream(self, request: LLMRequest) -> Iterator[str]:
+        self._stream_meta.info = {"finishReason": None, "sawReasoning": False}
         resp, _http_req, limiter, res_id = self._open_with_retry(request, stream=True)
         prompt_est = _estimate_prompt_tokens(request)
         streamed_chars = 0
+        reasoning_chars = 0
         reported_tokens: int | None = None
+        finish_reason: str | None = None
+        saw_reasoning = False
+        saw_delta_content = False
+        headers = getattr(resp, "headers", None)
+        content_type = str(headers.get("Content-Type") or "").lower() if headers is not None else ""
+
+        def _consume_json_body(raw_text: str) -> str:
+            nonlocal reported_tokens, finish_reason, saw_reasoning, reasoning_chars
+            try:
+                raw = json.loads(raw_text)
+            except ValueError:
+                return ""
+            if not isinstance(raw, dict):
+                return ""
+            usage = raw.get("usage")
+            if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+                reported_tokens = int(usage["total_tokens"])
+            choices = raw.get("choices")
+            if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                choice = choices[0]
+                if isinstance(choice.get("finish_reason"), str):
+                    finish_reason = choice["finish_reason"]
+                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                text, blk_r = _extract_content_and_reasoning(message.get("content"))
+                if not text:
+                    text, alt_r = _extract_content_and_reasoning(choice.get("text"))
+                    blk_r += alt_r
+                r_chars = blk_r + _reasoning_field_chars(message)
+                if r_chars > 0:
+                    saw_reasoning = True
+                    reasoning_chars += r_chars
+                return text
+            return ""
+
         try:
             with resp:
-                for raw_line in resp:
-                    if request.cancel_check is not None and request.cancel_check():
-                        raise LLMCancelledError("LLM request cancelled")
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    payload_str = line[5:].strip()
-                    if payload_str == "[DONE]":
-                        break
+                if "application/json" in content_type:
                     try:
-                        chunk = json.loads(payload_str)
-                    except json.JSONDecodeError:
-                        continue
-                    usage = chunk.get("usage")
-                    if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
-                        reported_tokens = int(usage["total_tokens"])
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    text = delta.get("content")
-                    if isinstance(text, str) and text:
+                        body_text = resp.read().decode("utf-8", errors="replace")
+                    except (OSError, HTTPException):
+                        body_text = ""
+                    text = _consume_json_body(body_text)
+                    if text:
                         streamed_chars += len(text)
                         yield text
+                else:
+                    json_lines: list[str] | None = None
+                    saw_any_line = False
+                    for raw_line in resp:
+                        if request.cancel_check is not None and request.cancel_check():
+                            raise LLMCancelledError("LLM request cancelled")
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if not saw_any_line:
+                            saw_any_line = True
+                            if line.startswith("{"):
+                                json_lines = [line]
+                                continue
+                        if json_lines is not None:
+                            json_lines.append(line)
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        payload_str = line[5:].strip()
+                        if payload_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(payload_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+                            reported_tokens = int(usage["total_tokens"])
+                        choices = chunk.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        choice = choices[0]
+                        if isinstance(choice.get("finish_reason"), str):
+                            finish_reason = choice["finish_reason"]
+                        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                        delta_text, delta_blk_r = _extract_content_and_reasoning(delta.get("content"))
+                        if not delta_text:
+                            alt_dt, alt_dr = _extract_content_and_reasoning(delta.get("text"))
+                            delta_text = alt_dt
+                            delta_blk_r += alt_dr
+                        r_chars = delta_blk_r + _reasoning_field_chars(delta)
+                        text = delta_text
+                        if delta_text:
+                            saw_delta_content = True
+                        elif not saw_delta_content:
+                            msg_text, msg_blk_r = _extract_content_and_reasoning(message.get("content"))
+                            r_chars += msg_blk_r + _reasoning_field_chars(message)
+                            text = msg_text
+                        else:
+                            r_chars += _reasoning_field_chars(message)
+                        if r_chars > 0:
+                            saw_reasoning = True
+                            reasoning_chars += r_chars
+                        if text:
+                            streamed_chars += len(text)
+                            yield text
+                    if json_lines is not None:
+                        text = _consume_json_body("\n".join(json_lines))
+                        if text:
+                            streamed_chars += len(text)
+                            yield text
         finally:
-            settled = reported_tokens if reported_tokens is not None else max(64, prompt_est + max(1, int(streamed_chars / 2.0)))
+            self._stream_meta.info = {"finishReason": finish_reason, "sawReasoning": saw_reasoning}
+            if reported_tokens is not None and reported_tokens > 0:
+                settled = reported_tokens
+            else:
+                settled = max(64, prompt_est + max(1, int((streamed_chars + reasoning_chars) / 2.0)))
             limiter.record_success(res_id, settled)
