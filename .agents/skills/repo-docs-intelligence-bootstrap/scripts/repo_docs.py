@@ -1081,8 +1081,16 @@ def run_harness_check(root, section, check):
         return result
 
     try:
+        command = check["cmd"]
+        if "{python}" in command:
+            quoted_python = (
+                subprocess.list2cmdline([sys.executable])
+                if os.name == "nt"
+                else shlex.quote(sys.executable)
+            )
+            command = command.replace("{python}", quoted_python)
         proc = subprocess.Popen(
-            check["cmd"], shell=True, cwd=cwd, start_new_session=os.name != "nt",
+            command, shell=True, cwd=cwd, start_new_session=os.name != "nt",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
             env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         )

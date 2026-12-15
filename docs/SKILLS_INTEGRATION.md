@@ -137,10 +137,16 @@ python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . drift
 
 For a full gate, run `gate --finalize` and then `gate --verify-finalized` after
 the last edit. Receipt verification skips the harness and derives any implicit
-changed-file list in temporary storage outside the repository. To
-integrate project checks, adapt the [harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
+changed-file list in temporary storage outside the repository.
+DocTology enables its [project harness](../intelligence/policies/harness.yaml)
+with distribution and Repo Docs checks, a Studio ingest-to-citation smoke test
+and an offline lexical recall threshold. Use the Studio environment's
+interpreter for the full gate so the smoke test can load LangGraph.
+The `{python}` token selects that interpreter with platform-specific quoting.
+The child commands load site packages even when the Agent CLI runs with `-S`.
+To integrate checks in another repository, adapt the [harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
 to `intelligence/policies/harness.yaml`. Paths must resolve within the repository.
-Checks inherit the current shell environment and have process-tree timeouts and
+Checks inherit the shell environment and have process-tree timeouts and
 redacted output. See the [command table and harness schema](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
 
 The compact [Repo Docs AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)

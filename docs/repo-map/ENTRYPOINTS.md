@@ -32,6 +32,7 @@ superseded_by: N/A
 - Studio launchers: `runtime/start_dashboard.command` and `runtime/start_dashboard.bat`; root `Wiki-Studio.command` and `Wiki-Studio.bat` are thin compatibility forwarders.
 - Skill entrypoints: each retained `.agents/skills/*/SKILL.md` and its documented sibling scripts.
 - [Repo Docs Agent CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py) runs under `python3 -S` (and `python -S` on Windows `cmd.exe`/PowerShell with CP949-safe output and lock-retry atomic writes, covered by the `windows-repo-docs` job in [CI](../../.github/workflows/ci.yml)). Use `--help-json` for the command schema, `orient` before edits, `impact` and `drift` for verification scope, and `gate --finalize` followed by read-only `gate --verify-finalized` for closeout.
+- [DocTology's harness](../../intelligence/policies/harness.yaml) runs automatically with `gate --gear full`. Launch the CLI with the Studio environment's Python and `-S` so `{python}` selects that interpreter for each check. The [feature map](../FEATURES.md) links the rest of the user workflows to their checks, including `python -m unittest tests/test_studio_v2_e2e_smoke.py`.
 - Standalone LLM Wiki loop gates: `llm-wiki-loop/scripts/wiki_loop.py --repo-root <vault> preflight|workflow|batch|check` runs reusable gates without copying executables into the vault.
 - Verification: `python3 -m unittest discover -s tests` and the bundled Repo Docs validator.
 

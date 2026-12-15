@@ -2,12 +2,12 @@
 title: DocTology repository memory
 type: meta
 status: active
-updated: 2026-12-11
+updated: 2026-12-15
 ---
 
 # Repository memory index
 
-Canonical reading starts at the [documentation portal](../../docs/README.md), [current state](../../docs/CURRENT_STATE.md), and [repository map](../../docs/repo-map/README.md).
+Canonical reading starts at the [documentation portal](../../docs/README.md), [current state](../../docs/CURRENT_STATE.md), [feature verification map](../../docs/FEATURES.md), and [repository map](../../docs/repo-map/README.md).
 
 This wiki is derived repository memory. It contains no personal corpus and does not override code, tests, `AGENTS.md`, or current docs.
 

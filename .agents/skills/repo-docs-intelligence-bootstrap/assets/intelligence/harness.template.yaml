@@ -5,19 +5,19 @@ metadata:
 
 fast_checks:
   - name: focused tests
-    cmd: "python -m unittest discover -s tests -p test_cli.py"
+    cmd: "{python} -m unittest discover -s tests -p test_cli.py"
     timeout_seconds: 60
     required: true
 
 full_checks:
   - name: full test suite
-    cmd: "python -m unittest discover -s tests"
+    cmd: "{python} -m unittest discover -s tests"
     timeout_seconds: 180
     cwd: .
 
 benchmarks:
   - name: retrieval quality
-    cmd: "python scripts/benchmark.py --format json"
+    cmd: "{python} scripts/benchmark.py --format json"
     timeout_seconds: 120
     expect_json_field: metrics.ndcg_at_10
     min_value: 0.75

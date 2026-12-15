@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import venv
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -494,6 +495,53 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertIn("[REDACTED]", rendered)
         self.assertNotIn("fixtureToken1234", rendered)
         self.envelope(self.run_cli("gate", "--gear", "full", "--skip-harness"), "gate", "[L]")
+
+    def test_harness_python_token_executes_spaced_interpreter_and_preserves_json(self) -> None:
+        shutil.copytree(FIXTURE, self.root, dirs_exist_ok=True)
+        python_environment = self.root.parent / "python environment"
+        venv.create(python_environment, symlinks=os.name != "nt")
+        interpreter = python_environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        self.assertTrue(interpreter.is_file())
+        self.write("run.py", "import sys\nassert not sys.flags.no_site\nprint(sys.argv[1])\n")
+        payload = '{"metrics": {"score": 1}}'
+        args = ["run.py", payload]
+        arguments = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+        command = "{python} " + arguments
+        self.write(
+            "intelligence/policies/harness.yaml",
+            f"benchmarks:\n  - name: JSON score\n    cmd: {json.dumps(command)}\n"
+            "    expect_json_field: metrics.score\n    min_value: 1\n",
+        )
+
+        with mock.patch.object(sys, "executable", str(interpreter)):
+            result = self.run_cli("gate", "--gear", "full")
+        row, = self.envelope(result, "gate", "[L]")["data"]["harness"]["checks"]
+        self.assertEqual(row["status"], "passed")
+        self.assertEqual(row["metric"]["value"], 1)
+        self.assertEqual(row["stdout_tail"].strip(), payload)
+
+    def test_harness_python_token_uses_windows_command_line_quoting(self) -> None:
+        interpreter = r"C:\Program Files\Python\python.exe"
+        check = {
+            "name": "Windows", "cmd": "{python} -m unittest", "cwd": ".",
+            "required": True, "timeout_seconds": 10,
+        }
+        process = mock.Mock(returncode=0)
+        process.communicate.return_value = ("", "")
+        windows_os = SimpleNamespace(name="nt", environ=os.environ)
+        with (
+            mock.patch.object(repo_docs, "os", windows_os),
+            mock.patch.object(sys, "executable", interpreter),
+            mock.patch.object(subprocess, "list2cmdline", wraps=subprocess.list2cmdline) as quote,
+            mock.patch.object(subprocess, "Popen", return_value=process) as launch,
+        ):
+            row = repo_docs.run_harness_check(self.root, "fast_checks", check)
+
+        quote.assert_called_once_with([interpreter])
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args, (f'"{interpreter}" -m unittest',))
+        self.assertTrue(launch.call_args.kwargs["shell"])
+        self.assertEqual(row["status"], "passed")
 
     def test_gate_cwd_confined_and_validator_failure_structured(self) -> None:
         self.envelope(

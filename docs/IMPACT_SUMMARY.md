@@ -9,6 +9,30 @@ superseded_by: N/A
 
 ## Changed
 
+The [active DocTology harness](../intelligence/policies/harness.yaml) runs project
+checks with the interpreter selected by the Repo Docs CLI. The
+[feature verification map](FEATURES.md) lists eight workflows and the commands
+that exercise them. A new offline smoke test follows an approved ingest through
+wiki search, verified citation and workspace reopen.
+
+- `.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml`
+- `.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md`
+- `.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py`
+- `docs/CURRENT_STATE.md`
+- `docs/FEATURES.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/README.md`
+- `docs/SKILLS_INTEGRATION.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `intelligence/policies/harness.yaml`
+- `tests/test_repo_docs_cli.py`
+- `tests/test_studio_v2_e2e_smoke.py`
+- `wiki/_meta/index.md`
+- `wiki/_meta/log.md`
+
+## Previous Repo Docs hardening
+
 Repo Docs hardening makes receipt verification read-only, aligns structural
 drift checks, tightens harness and retrieval boundaries, and protects the
 previous skill copy during failed installation. The affected code, regression
@@ -112,14 +136,21 @@ Option C adds the [standard-library Repo Docs Agent CLI](../.agents/skills/repo-
 
 ## Checked Not Changed
 
-The [portal](README.md) and [wiki reading index](../wiki/_meta/index.md) still route to the current docs. The [skill](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md) and [AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md) retain their 255- and 68-line layouts. The [shared search SQL](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_search.sql) and [traversal SQL](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_traverse.sql) remain the native query contracts.
+The [skill](../.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md) and
+[AGENTS template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
+are 255 and 68 lines. The [skill manager](../scripts/manage_skills.py) checks
+and installs three source directories. The [validator](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
+owns the existing finalization receipt schema.
 
 ## Remaining Drift
 
-The repository-wide Ruff check reports 112 pre-existing violations in seven legacy dashboard test files. Studio and Outlook lint checks pass.
-
-Flat ADRs and other documented legacy locations remain supported. Derived retrieval candidates still require a canonical Markdown read. See the [workflow guide](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md) for optional harness adoption.
+The smoke test requires LangGraph to exercise Studio and uses a deterministic
+LLM fixture. Live model providers and Windows COM remain outside its coverage.
 
 ## Validator Summary
 
-The full gate seals the exact Git change list with zero validator errors or warnings. Read-only verification checks the same list and fingerprint against the final file contents. Coverage includes the distribution inventory, focused Repo Docs tests, the full unit suite, and the read-only dogfood inventory.
+The full gate runs five harness checks before Repo Docs validation. The lexical
+benchmark measures recall at five on the bundled offline corpus with an
+accepted range of 0.9–1.0. Finalization seals the Git change list when the
+harness and validator pass. Read-only verification checks the list and
+fingerprint against the final contents.

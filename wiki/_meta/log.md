@@ -7,6 +7,8 @@ updated: 2026-12-15
 
 # Maintenance log
 
+- 2026-12-15 — [Repo Docs CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)에 실행 환경의 인터프리터를 쓰는 `{python}` 토큰을 추가하고 [DocTology 하네스](../../intelligence/policies/harness.yaml)를 활성화했다. [기능 검증 지도](../../docs/FEATURES.md)는 사용자 진입점과 검증 명령을 연결한다. [Studio 스모크 테스트](../../tests/test_studio_v2_e2e_smoke.py)는 격리 위키에서 승인·반영, 메타 갱신, 검색·인용, 재시작을 확인한다. 검증 범위는 [현재 상태](../../docs/CURRENT_STATE.md)와 [변경 요약](../../docs/IMPACT_SUMMARY.md)에 기록했다.
+
 - 2026-12-15 — Studio v2의 [이미지 OCR 설정](../../studio/README.md#이미지-ocr-설정)에 멀티모달 LLM과 로컬 Tesseract를 추가했다. [OCR 모듈](../../studio/core/vision_ocr.py)은 위키에만 전사 결과를 캐시한다. [통합 테스트](../../tests/test_studio_v2_vision_ocr.py)에서 별도 주소의 키 격리, 문서 재추출, 메일 내보내기를 확인했다. [구현 계획과 검증 범위](../../docs/plans/2026-12-15-studio-v2-vision-llm-ocr.md).
 
 - 2026-12-15 — Studio v2에서 64 KiB 이하 문서를 통째로 처리하고, 큰 문서는 인접 섹션을 묶도록 [분할기](../../studio/core/units.py)와 [변경 영향 미리보기](../../studio/core/impact.py)를 맞췄다. [초안 워커](../../studio/graphs/ingest_graph.py)는 재개·재작성 시에도 원문 내 위치와 제한된 목차를 받는다. 같은 원문의 여러 초안도 한 페이지로 통합하며 서로 다른 원문이 같은 대상을 선택할 때만 충돌로 처리한다. [계획과 검증 결과](../../docs/plans/2026-12-15-studio-v2-coarse-ingest-units.md).

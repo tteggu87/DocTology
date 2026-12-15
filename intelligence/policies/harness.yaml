@@ -1,0 +1,27 @@
+metadata:
+  status: Active
+  purpose: Run DocTology checks before Repo Docs finalization.
+
+fast_checks:
+  - name: skills inventory
+    cmd: "{python} scripts/manage_skills.py check"
+    timeout_seconds: 30
+  - name: repo docs cli and distribution
+    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_distribution.py"
+    timeout_seconds: 60
+
+full_checks:
+  - name: repo docs full suite
+    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_bootstrap.py tests/test_repo_docs_dogfood.py tests/test_repo_docs_intelligence_validator.py tests/test_repo_docs_retrieval.py tests/test_distribution.py"
+    timeout_seconds: 120
+  - name: studio v2 e2e smoke
+    cmd: "{python} -m unittest tests/test_studio_v2_e2e_smoke.py"
+    timeout_seconds: 60
+
+benchmarks:
+  - name: studio v2 lexical recall
+    cmd: "{python} scripts/bench_studio_v2.py --json"
+    expect_json_field: profiles.lexical.recallAtK
+    min_value: 0.9
+    max_value: 1.0
+    timeout_seconds: 60

@@ -7,6 +7,9 @@ superseded_by: N/A
 
 # Current state
 
+The [feature verification map](FEATURES.md) connects eight user workflows to
+their entrypoints, code, checks, and failure or restart behavior.
+
 ## Studio v2 experiment
 
 Studio v2 supports [Vision LLM OCR](../studio/core/vision_ocr.py) and explicit local Tesseract in [API settings](../studio/README.md#이미지-ocr-설정). OCR defaults to off with the legacy `STUDIO_OCR=1` opt-in. Image intake, missing PDF text layers and opt-in Outlook exports use the selected engine. A different OCR endpoint receives the main key only with explicit consent. Matching endpoint and key share the main rate limiter. Wiki mode caches transcriptions by engine and image hash. Changing the endpoint or model invalidates affected extraction versions. See the [plan and verification](plans/2026-12-15-studio-v2-vision-llm-ocr.md).
@@ -100,9 +103,17 @@ the validator, `repo_docs_retrieval.py`, and `manage_skills.py`.
 `bootstrap_repo_docs.py` normalizes shell wrappers to LF, and `repo_docs_query.ps1`
 binds UTF-8 hex values over SQLite stdin in batch mode with fixed output settings
 (covered by the `windows-repo-docs` CP949/UTF-8 matrix job in [CI](../.github/workflows/ci.yml)).
-Projects can copy the [optional harness](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml)
-to `intelligence/policies/harness.yaml` to run their tests, lint, and benchmark
-thresholds before validation. The standard-library parser rejects duplicate keys,
+DocTology's [active harness](../intelligence/policies/harness.yaml) runs the skill
+inventory and focused Repo Docs tests on the fast gear. Full gear also runs the
+Repo Docs suite, the [Studio v2 smoke test](../tests/test_studio_v2_e2e_smoke.py),
+and the offline lexical recall benchmark (accepted range 0.9–1.0).
+Run the full gear with the Studio virtual environment's Python and `-S`.
+The harness replaces each `{python}` token with the quoted path to that
+interpreter, and the Studio child commands load its site packages.
+The smoke fixture drafts and applies a page, checks metadata, retrieves and
+verifies a citation, and reopens the same temporary wiki with fresh instances.
+Other projects can start from the [optional harness template](../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml).
+The standard-library parser rejects duplicate keys,
 unknown sections, and explicit null sections. Policy files and check working
 directories must resolve within the repository. Shell commands inherit the active
 environment, timed-out checks terminate their process tree, and reported output

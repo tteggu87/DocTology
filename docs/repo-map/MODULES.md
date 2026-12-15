@@ -62,14 +62,16 @@ superseded_by: N/A
   [`repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
   owns Agent CLI output (including CP949-safe text, Windows `cmd.exe` next actions, and
   lock-retried atomic writes), orientation, impact classification, drift findings and
-  gate orchestration. The [PowerShell SQLite reader](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
+  gate orchestration, including expansion of `{python}` to the quoted active
+  interpreter. The [PowerShell SQLite reader](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_query.ps1)
   binds UTF-8 hex parameters over stdin with batch output isolated from user SQLite settings.
   [Python retrieval](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_retrieval.py)
   owns repository-bounded Markdown indexing and read-only SQLite access. The
   [validator](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/validate_repo_docs_intelligence.py)
   owns the shared entrypoint-path classifier and receipt publication and verification.
   The [standard-library YAML parser](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs_yaml.py)
-  reads the [optional project harness](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml) in all environments.
+  reads [DocTology's active harness](../../intelligence/policies/harness.yaml)
+  and the [template for other projects](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/intelligence/harness.template.yaml).
   [`bootstrap_repo_docs.py`](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/bootstrap_repo_docs.py)
   creates missing scaffold files and installs optional retrieval helpers while preserving existing files.
   Its [AGENTS template](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)
@@ -77,7 +79,10 @@ superseded_by: N/A
   include small-edit scope and entrypoint authority checks.
 - `scripts/` contains operator launchers and maintenance helpers. `scripts/manage_skills.py` owns three-skill inventory validation and installation.
 - `desktop/` owns the Tauri host and sidecar lifecycle. `packaging/` owns sidecar builds and smoke checks.
-- `tests/`: application and distribution regression coverage.
+- `tests/`: application and distribution regression coverage. The [Studio v2
+  smoke test](../../tests/test_studio_v2_e2e_smoke.py) joins the ingest and chat
+  graphs, local retrieval and the SQLite store over one temporary wiki and
+  checks the same evidence after reopening it.
 
 The Studio runtime retains isolated read-only Pi chat with inventory-bound
 `wiki_list`, `wiki_search`, `wiki_read`, and `wiki_links` tools. It delegates all

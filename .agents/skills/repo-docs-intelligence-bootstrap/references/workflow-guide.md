@@ -60,6 +60,11 @@ Fast uses `fast_checks`. Full also runs `full_checks` and `benchmarks`.
 Finalization and receipt verification select full gear. Each check runs in a
 shell with the active environment and `PATH`. It can set a process-tree timeout,
 a `cwd` inside the repository, and `required: false` for advisory failures.
+Start Python commands with an unquoted `{python}` token inside the YAML string,
+for example `cmd: "{python} -m unittest discover -s tests"`. The gate quotes the
+current interpreter path for the platform and leaves other braces intact.
+Interpreter flags belong in the check command itself. A gate launched with
+`-S` still lets checks import packages from the selected virtual environment.
 Benchmark stdout can be checked as JSON with a dot-separated `expect_json_field`
 and inclusive `min_value` or `max_value` bounds.
 

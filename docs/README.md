@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-13
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
@@ -11,6 +11,7 @@ superseded_by: N/A
 - [Studio v2 setup, checks and limits](../studio/README.md)
 
 - [Current state](CURRENT_STATE.md)
+- [Feature verification map](FEATURES.md)
 - [Architecture](ARCHITECTURE.md)
 - [Layer boundaries](LAYERS.md)
 - [Skill integration](SKILLS_INTEGRATION.md)
