@@ -292,7 +292,7 @@ function renderFileList() {
     const details = element("details", null, depth === 0 ? "folder-group folder-root" : "folder-group folder-sub");
     details.open = Boolean(filter) || !collapsedFolders.has(dirNode.path);
     details.addEventListener("toggle", () => {
-      if (filter || !details.isConnected || $("file-filter").value.trim()) return;
+      if (filter || !details.isConnected) return;
       if (details.open) collapsedFolders.delete(dirNode.path);
       else collapsedFolders.add(dirNode.path);
     });
