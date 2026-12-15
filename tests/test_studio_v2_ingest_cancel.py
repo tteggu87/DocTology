@@ -191,6 +191,36 @@ class IngestCancelTests(unittest.TestCase):
         for target in result.written_targets:
             self.assertNotIn("Tampered", (self.root / target).read_text(encoding="utf-8"))
 
+    def test_resume_preserves_original_chunk_positions_and_merges_once(self):
+        path = self.paths[0]
+        (self.root / path).write_bytes("".join(f"# {i}\n" + "x" * 40 + "\n" for i in range(3)).encode())
+        prompts, merges = [], []
+
+        def draft(req):
+            if "semantic merge worker" in req.messages[0].content:
+                merges.append(req)
+                return json.dumps({"merged_markdown": "# Complete"})
+            prompts.append(req.messages[-1].content)
+            if len(prompts) == 1:
+                self.app.ingest_controls.cancel("chunks")
+            return "# Draft"
+
+        self.app.llm = CallableLLMClient(draft)
+        graph = self.app.create_ingest_graph()
+        graph.max_unit_bytes = 64
+        stopped = graph.start([path], run_id="chunks", parallelism=1)
+        self.assertEqual((stopped.status, len(stopped.completed_unit_ids)), ("cancelled", 1))
+        self.assertEqual(merges, [])
+        self.assertEqual(graph._run_outlines, {})
+        resumed = graph.resume("chunks")
+        self.assertEqual(resumed.status, "certified", resumed.gate_errors)
+        self.assertEqual(len(prompts), 3)
+        for index, prompt in enumerate(prompts, 1):
+            self.assertIn(f"Document Position: chunk {index}/3", prompt)
+            self.assertIn("Document Outline:\n0\n1\n2\n", prompt)
+        self.assertEqual(len(merges), 1)
+        self.assertEqual(resumed.conflicts, [])
+
     def test_changed_input_blocks_stopped_run_before_another_provider_call(self):
         def draft(_):
             self.app.ingest_controls.cancel("stale")

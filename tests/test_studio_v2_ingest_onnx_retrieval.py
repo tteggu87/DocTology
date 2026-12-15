@@ -19,11 +19,11 @@ class IngestLexicalTests(unittest.TestCase):
         for directory in ("state", "raw", "wiki/concepts"):
             (root / directory).mkdir(parents=True)
         (root / "wiki/concepts/main.md").write_text("# Turtle", encoding="utf-8")
-        (root / "raw/source.md").write_text("# Turtle habitat\nSea\n# Turtle diet\nAlgae\n", encoding="utf-8")
+        (root / "raw/source.md").write_text("# Turtle habitat\nWarm coastal seas\n# Turtle diet\nSeagrass and algae\n", encoding="utf-8")
         store = StudioStore(None, workspace_root=root)
         self.addCleanup(store.close)
         self.reply = Mock(return_value='{"action":"omit","reason":"fixture"}')
-        self.graph = WikiIngestGraph(root, CallableLLMClient(self.reply), store, parallelism=2)
+        self.graph = WikiIngestGraph(root, CallableLLMClient(self.reply), store, parallelism=2, max_unit_bytes=64)
         self.addCleanup(self.graph.close)
 
     def test_plan_and_parallel_drafts_skip_onnx_until_apply(self):

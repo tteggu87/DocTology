@@ -1,11 +1,14 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-09-01
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
 # High-impact symbols
+
+- [`split_source_units`](../../studio/core/units.py) defines the unit hashes and byte ranges shared by [ingest planning](../../studio/graphs/ingest_graph.py) and [`source_impact`](../../studio/core/impact.py). Both use a 64 KiB default so previews compare like units.
+- [`WikiIngestGraph._merge_drafts`](../../studio/graphs/ingest_graph.py) synthesizes all drafts for a target in plan order. The caller determines conflict status from distinct sources, independently of how many chunks were merged.
 
 - `scripts.manage_skills.SKILLS`: fixes the public inventory.
 - `scripts.manage_skills.validate_source`: rejects missing or extra active skills.

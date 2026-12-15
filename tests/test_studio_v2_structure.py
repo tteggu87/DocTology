@@ -7,7 +7,7 @@ import unittest
 from studio.core.llm import CallableLLMClient
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.store import StudioStore
-from studio.core.units import SourceUnit, read_unit_with_context, split_source_units
+from studio.core.units import SourceUnit, extract_document_outline, read_unit_text, read_unit_with_context, split_source_units
 from studio.graphs.ingest_graph import WikiIngestGraph
 
 
@@ -19,12 +19,49 @@ class TestDocumentStructure(unittest.TestCase):
         self.rel = "raw/통계.md"
         self.doc = self.root / self.rel
 
+    def test_whole_document_includes_preamble_and_ignores_fenced_headings(self):
+        prefix = "metadata\r\n~~~~md\r\n# Example\r\n~~~\r\n## Still code\r\n~~~~\r\n"
+        for text, heading in ((prefix, "(root)"), (prefix + "# 제목 ###\r\n## 부록\r\n", "제목")):
+            with self.subTest(heading=heading):
+                data = text.encode().ljust(65536, b"x")
+                self.doc.write_bytes(data)
+                unit, = split_source_units(self.root, self.rel)
+                self.assertEqual((unit.heading_path, unit.start_byte, unit.end_byte), (heading, 0, 65536))
+                self.assertEqual(read_unit_text(self.root, unit), data.decode())
+                self.assertEqual(unit.content_sha256, unit.source_sha256)
+
+    def test_greedy_packing_keeps_adjacent_sections_and_utf8_boundaries(self):
+        sections = [f"# 항목 {i}\r\n" + "한" * 7000 + "\r\n" for i in range(7)]
+        self.doc.write_bytes("".join(sections).encode())
+        units = split_source_units(self.root, self.rel)
+        self.assertEqual(units, split_source_units(self.root, self.rel))
+        self.assertEqual([u.heading_path for u in units], ["항목 0", "항목 3", "항목 6"])
+        pieces = [read_unit_text(self.root, u) for u in units]
+        self.assertEqual(pieces, ["".join(sections[i:i + 3]) for i in range(0, 7, 3)])
+        self.assertEqual([u.start_byte for u in units], [0] + [u.end_byte for u in units[:-1]])
+        self.assertTrue(all(u.end_byte - u.start_byte <= 65536 for u in units))
+        self.assertEqual("".join(pieces), "".join(sections))
+
+    def test_outline_bounds_and_fences(self):
+        titles = [f"항목 {n}" for n in range(40)]
+        self.doc.write_bytes(("```md\n# Sample\n```\n" + "".join(f"## {h}\n" for h in titles)).encode())
+        self.assertEqual(extract_document_outline(self.root, self.rel), titles[:30])
+        self.assertEqual(extract_document_outline(self.root, self.rel, max_headings=2), titles[:2])
+        self.assertEqual(extract_document_outline(self.root, self.rel, max_chars=7), ["항목 0", "항목"])
+        self.doc.write_bytes(("# " + "가" * 1600 + "\n# More").encode())
+        self.assertEqual(extract_document_outline(self.root, self.rel), ["가" * 1500])
+        unit, = split_source_units(self.root, self.rel)
+        self.doc.write_bytes(b"   # C#\n")
+        self.assertEqual(extract_document_outline(self.root, self.rel), ["C#"])
+        with self.assertRaisesRegex(ValueError, "Stale source"):
+            extract_document_outline(self.root, self.rel, expected_sha256=unit.source_sha256)
+
     def test_long_table_carries_units_headers_outline_without_copying_source(self):
         text = ("# 통계\r\n1. 사업 계획\r\n가. 연구 개발\r\n1) 총 예산\r\n(단위: 만원)\r\n"
                 "| 지자체 | 금액 |\r\n|---|---|\r\n"
                 + "".join(f"| 지역번호 {n} | {n} |\r\n" for n in range(1500)))
         self.doc.write_bytes(text.encode())
-        units = split_source_units(self.root, self.rel)
+        units = split_source_units(self.root, self.rel, max_unit_bytes=16384)
         self.assertGreaterEqual(len(units), 3)
         pieces = []
         for i, unit in enumerate(units):

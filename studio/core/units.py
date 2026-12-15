@@ -1,13 +1,14 @@
 """Deterministic UTF-8 byte-range Markdown unit splitter for WikiIngestGraph."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import re
 from typing import Any
 
-_HEADING_RE = re.compile(rb"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*\r?\n?$")
+_HEADING_RE = re.compile(rb"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*\r?\n?$")
 _FENCE_RE = re.compile(rb"^[ \t]{0,3}(`{3,}|~{3,})")
 
 
@@ -210,11 +211,83 @@ def _context_ranges(lines: list[bytes], starts: list[int]) -> dict[int, tuple[tu
     return contexts
 
 
+def _headings(lines: list[bytes]) -> Iterator[tuple[int, int, str]]:
+    """Yield byte offset, level and title for ATX headings outside fenced code."""
+    offset = 0
+    fence = b""
+    for line in lines:
+        if marker := _FENCE_RE.match(line):
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = b""
+        elif not fence and (heading := _HEADING_RE.match(line)):
+            yield offset, len(heading[1]), heading[2].decode("utf-8", errors="replace").strip()
+        offset += len(line)
+
+
+def extract_document_outline(
+    workspace_root: Path, source_path: str, max_headings: int = 30, max_chars: int = 1500,
+    *, expected_sha256: str | None = None,
+) -> list[str]:
+    """Collect prompt-only titles, counting the newlines between titles in the budget."""
+    resolved, _ = _resolve_source_file(workspace_root, source_path)
+    data = resolved.read_bytes()
+    if expected_sha256 is not None and _sha256_bytes(data) != expected_sha256:
+        raise ValueError(f"Stale source detected for {source_path} during outline extraction")
+    titles = []
+    for _, _, title in _headings(data.splitlines(keepends=True)):
+        if len(titles) >= max_headings or max_chars <= 0:
+            break
+        titles.append(title[:max_chars])
+        max_chars -= len(titles[-1]) + 1
+    return titles
+
+
+def _sections(lines: list[bytes], size: int) -> Iterator[tuple[str, int, int]]:
+    stack: list[tuple[int, str]] = []
+    start, path = 0, "(root)"
+    for offset, level, title in _headings(lines):
+        if offset > start:
+            yield path, start, offset
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, title))
+        start, path = offset, " > ".join(item[1] for item in stack)
+    yield path, start, size
+
+
+def _packed_ranges(data: bytes, lines: list[bytes], limit: int) -> Iterator[tuple[str, int, int]]:
+    if len(data) <= limit:
+        title = next((title for _, _, title in _headings(lines)), "(root)")
+        yield title, 0, len(data)
+        return
+
+    pending = None
+    for path, start, end in _sections(lines, len(data)):
+        if pending:
+            label, first, last = pending
+            if end - first <= limit:
+                pending = label, first, end
+                continue
+            yield label, first, last
+            pending = None
+        if end - start <= limit:
+            pending = path, start, end
+        else:
+            # Keep the part series intact for impact comparison and structural context.
+            parts = _split_utf8_safe(data, start, end, limit)
+            for index, (left, right) in enumerate(parts, 1):
+                yield f"{path} (part {index}/{len(parts)})", left, right
+    if pending:
+        yield pending
+
+
 def split_source_units(
     workspace_root: Path,
     source_path: str,
     *,
-    max_unit_bytes: int = 16384,
+    max_unit_bytes: int = 65536,
 ) -> list[SourceUnit]:
     """Deterministically split a Markdown/text source into UTF-8 byte-range units."""
     if max_unit_bytes < 64:
@@ -244,70 +317,19 @@ def split_source_units(
             )
         ]
 
-    # Scan line-by-line keeping exact byte offsets, respecting fenced code blocks
-    sections: list[tuple[str, int, int]] = []
-    heading_stack: list[tuple[int, str]] = []
-    in_fence = False
-    fence_char = b""
-    fence_len = 0
-
-    sec_start = 0
-    sec_heading = "(root)"
-    offset = 0
     lines = data.splitlines(keepends=True)
-
-    for line in lines:
-        line_len = len(line)
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[:1]
-                fence_len = len(marker)
-            elif marker[:1] == fence_char and len(marker) >= fence_len:
-                in_fence = False
-                fence_char = b""
-                fence_len = 0
-        elif not in_fence:
-            heading_match = _HEADING_RE.match(line)
-            if heading_match:
-                if offset > sec_start:
-                    sections.append((sec_heading, sec_start, offset))
-                level = len(heading_match.group(1))
-                title = heading_match.group(2).decode("utf-8", errors="replace").strip()
-                while heading_stack and heading_stack[-1][0] >= level:
-                    heading_stack.pop()
-                heading_stack.append((level, title))
-                sec_heading = " > ".join(item[1] for item in heading_stack)
-                sec_start = offset
-        offset += line_len
-
-    if offset > sec_start:
-        sections.append((sec_heading, sec_start, offset))
-
     units: list[SourceUnit] = []
-    unit_idx = 0
-    for heading_path, start, end in sections:
-        sub_ranges = _split_utf8_safe(data, start, end, max_unit_bytes)
-        total_parts = len(sub_ranges)
-        for part_idx, (s_byte, e_byte) in enumerate(sub_ranges, start=1):
-            chunk = data[s_byte:e_byte]
-            content_sha = _sha256_bytes(chunk)
-            label = heading_path if total_parts == 1 else f"{heading_path} (part {part_idx}/{total_parts})"
-            uid = unit_id(unit_idx, content_sha)
-            units.append(
-                SourceUnit(
-                    unit_id=uid,
-                    source_path=rel_posix,
-                    source_sha256=source_sha256,
-                    heading_path=label,
-                    start_byte=s_byte,
-                    end_byte=e_byte,
-                    content_sha256=content_sha,
-                )
-            )
-            unit_idx += 1
+    for label, start, end in _packed_ranges(data, lines, max_unit_bytes):
+        content_sha = _sha256_bytes(data[start:end])
+        units.append(SourceUnit(
+            unit_id=unit_id(len(units), content_sha),
+            source_path=rel_posix,
+            source_sha256=source_sha256,
+            heading_path=label,
+            start_byte=start,
+            end_byte=end,
+            content_sha256=content_sha,
+        ))
 
     if len(units) > 1:
         contexts = _context_ranges(lines, [u.start_byte for u in units[1:]])

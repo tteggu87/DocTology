@@ -1,6 +1,7 @@
 """WikiIngestGraph: native LangGraph StateGraph with Send parallel fan-out, interrupt/Command review, and pure-Python gates."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 import difflib
 import hashlib
@@ -46,7 +47,7 @@ from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
-from studio.core.units import SourceUnit, read_unit_with_context, split_source_units
+from studio.core.units import SourceUnit, extract_document_outline, read_unit_with_context, split_source_units
 from studio.graphs.state import GraphEvent, IngestState, InterruptRequest, UnitMapping
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
@@ -70,6 +71,18 @@ def _outlook_folder_segment(part: str) -> str:
 
 def _unit_title(path: str, heading: str) -> str:
     return heading if heading and heading != "(root)" else Path(path).stem
+
+
+def _unit_positions(planned: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Count the complete plan, including reused and already finished units on resume."""
+    totals = Counter(u["sourcePath"] for u in planned)
+    seen = Counter()
+    positions = {}
+    for unit in planned:
+        source = unit["sourcePath"]
+        seen[source] += 1
+        positions[unit["unitId"]] = {"unit_index": seen[source], "total_source_units": totals[source]}
+    return positions
 
 
 def _elapsed_ms(start: float) -> int:
@@ -272,7 +285,7 @@ class WikiIngestGraph:
         skills: SkillLoader | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         controls: IngestControls | None = None,
-        max_unit_bytes: int = 16384,
+        max_unit_bytes: int = 65536,
         parallelism: int = 3,
         max_retries: int = 2,
         autonomous: bool = False,
@@ -287,6 +300,7 @@ class WikiIngestGraph:
         self.parallelism = max(1, min(8, int(parallelism)))
         self._slot_pools: dict[str, queue.Queue[int]] = {}
         self._run_wiki_snapshots: dict[str, tuple[UnifiedRetrieval, DocumentInventory]] = {}
+        self._run_outlines: dict[str, dict[str, list[str]]] = {}
         self._slot_lock = threading.Lock()
         self.max_retries = max(0, int(max_retries))
         self.autonomous = bool(autonomous)
@@ -426,8 +440,21 @@ class WikiIngestGraph:
                     return self._run_wiki_snapshots.setdefault(run_id, snapshot)
         return snapshot
 
+    def _document_outline(self, run_id: str, unit: SourceUnit) -> list[str]:
+        # Keep titles out of LangGraph Send checkpoints, including on collision redrafts.
+        with self._slot_lock:
+            outlines = self._run_outlines.get(run_id, {})
+            if unit.source_path in outlines:
+                return outlines[unit.source_path]
+        titles = extract_document_outline(
+            self.workspace_root, unit.source_path, expected_sha256=unit.source_sha256,
+        )
+        with self._slot_lock:
+            return outlines.setdefault(unit.source_path, titles)
+
     def _draft_single_unit(
         self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str | None = None,
+        unit_index: int = 1, total_source_units: int = 1, document_outline: list[str] | None = None,
     ) -> tuple[UnitMapping, str] | None:
         """Read a verified byte range and its preceding structure for an isolated draft."""
         unit_text, context = read_unit_with_context(self.workspace_root, unit)
@@ -451,6 +478,25 @@ class WikiIngestGraph:
             if is_outlook_source
             else "\n- Do NOT place non-email documents under 'wiki/outlook/'."
         )
+        document_hint = ""
+        document_rule = "\n- This is the complete source document. Synthesize it into a coherent wiki page."
+        if total_source_units > 1:
+            if document_outline is None:
+                document_outline = self._document_outline(run_id, unit)
+            outline = "\n".join(document_outline[:30])[:1500] or "(no headings)"
+            document_hint = (
+                f"Document Position: chunk {unit_index}/{total_source_units}\n"
+                f"Document Outline:\n{outline}\n"
+            )
+            document_rule = (
+                "\n- This is one chunk of a larger document. Preceding and following chunks are drafted "
+                "separately and merged later."
+                "\n- Never treat missing earlier or later context as truncation or incompleteness. "
+                "Never omit substantive content for that reason. Use the outline only for orientation."
+                "\n- Do not invent per-part filenames like *-part1.md or *-part2.md. Keep target_path aligned "
+                "with Default Target or an existing topic page unless a clearly distinct standalone concept page is warranted."
+                "\n- Do not put mechanical (part k/n) or (section k/n) labels in Markdown headings."
+            )
         system_prompt = (
             self._skill_prompt_prefix()
             + "You are a DocTology wiki ingest worker. Transform the provided raw source unit into a clean "
@@ -462,6 +508,7 @@ class WikiIngestGraph:
             "- If action is 'omit', reason MUST be non-empty.\n"
             "- Preserve factual fidelity to the source unit."
             + email_rule
+            + document_rule
         )
         existing_candidates: list[str] = []
         try:
@@ -505,6 +552,7 @@ class WikiIngestGraph:
             f"Unit ID: {unit.unit_id}\n"
             f"Heading Path: {unit.heading_path}\n"
             f"Default Target: {default_target}\n"
+            f"{document_hint}"
             f"{existing_block}\n{structural_hint}"
             f"--- UNIT CONTENT ---\n{unit_text}\n--- END UNIT ---"
         )
@@ -618,15 +666,15 @@ class WikiIngestGraph:
                 merged_parts.append(text)
             else:
                 if lines and lines[0].startswith("# "):
-                    lines[0] = "#" + lines[0]
+                    title = re.sub(r"\s+\((?:part|section) \d+/\d+\)\s*$", "", lines[0], flags=re.I)
+                    lines[0] = "#" + title
                 merged_parts.append("\n".join(lines))
 
         fallback_text = "\n\n".join(merged_parts).strip() + "\n"
         merged_text = fallback_text
 
-        # Semantic LLM merge when updating an existing wiki page or merging cross-source drafts
         distinct_sources = {str(m.get("sourcePath") or "") for m in mappings}
-        needs_semantic_merge = bool(existing_text.strip()) or len(distinct_sources) > 1
+        needs_semantic_merge = bool(existing_text.strip()) or len(distinct_sources) > 1 or len(draft_texts) > 1
         if needs_semantic_merge and draft_texts and not self.controls.requested(run_id):
             merge_system = (
                 "You are a DocTology wiki semantic merge worker. Merge the existing wiki page (if provided) "
@@ -636,7 +684,9 @@ class WikiIngestGraph:
                 "- Preserve ALL existing verified facts, numbers, and links from the existing page.\n"
                 "- Integrate new facts from the drafts without duplicating identical paragraphs.\n"
                 "- If claims contradict each other, keep both with their source context under '## Open Questions'.\n"
-                "- Output MUST start with an H1 heading (# ...)."
+                "- Combine chunks of the same source in document order into a unified page. Remove duplicate "
+                "introductions, chunk-boundary artifacts, mechanical part labels and truncation disclaimers.\n"
+                "- Output MUST start with a single H1 heading (# ...). Use lower levels for all sections."
             )
             draft_blocks = "\n\n".join(
                 f"--- NEW DRAFT {i + 1} ---\n{txt}" for i, txt in enumerate(draft_texts)
@@ -1027,7 +1077,8 @@ class WikiIngestGraph:
         if lg.get("status") in {"cancelled", "failed"}:
             return END
         completed = set(lg.get("completed_unit_ids") or [])
-        pending = [u for u in (lg.get("planned_units") or []) if str(u["unitId"]) not in completed]
+        planned = lg.get("planned_units") or []
+        pending = [u for u in planned if str(u["unitId"]) not in completed]
         if not pending or self.controls.requested(lg["run_id"]):
             return "reconcile_conflicts"
         # Prime the shared wiki-only snapshot once on the coordinator thread before worker fan-out.
@@ -1035,6 +1086,7 @@ class WikiIngestGraph:
             self._draft_wiki_snapshot(lg["run_id"])
         except Exception:
             pass
+        positions = _unit_positions(planned)
         return [
             Send(
                 "draft_unit",
@@ -1044,6 +1096,7 @@ class WikiIngestGraph:
                     "model": lg.get("model", ""),
                     "reasoning_effort": lg.get("reasoning_effort"),
                     "unit": u,
+                    **positions[u["unitId"]],
                 },
             )
             for u in pending
@@ -1071,7 +1124,12 @@ class WikiIngestGraph:
                    **lane}
         try:
             self._emit(GraphEvent("unit_started", started))
-            draft = self._draft_single_unit(run_id, model, unit, payload.get("reasoning_effort"))
+            draft = self._draft_single_unit(
+                run_id, model, unit, payload.get("reasoning_effort"),
+                unit_index=payload.get("unit_index", 1),
+                total_source_units=payload.get("total_source_units", 1),
+                document_outline=payload.get("document_outline"),
+            )
             if draft is None:
                 return {"draft_results": [], "draft_errors": []}
             mapping, _ = draft
@@ -1103,6 +1161,7 @@ class WikiIngestGraph:
         if reused_hashes and not draft_errors:
             draft_errors.extend(check_target_freshness(self.workspace_root, reused_hashes))
             plans = {u["unitId"]: u for u in lg["planned_units"]}
+            positions = _unit_positions(lg["planned_units"])
             while not draft_errors:
                 fresh = {m.get("targetPath") for m in by_uid.values() if not m.get("reusedFromRunId")}
                 collisions = [m["unitId"] for m in by_uid.values()
@@ -1110,7 +1169,7 @@ class WikiIngestGraph:
                 if not collisions:
                     break
                 for uid in collisions:
-                    result = self._node_draft_unit({**lg, "unit": plans[uid]})
+                    result = self._node_draft_unit({**lg, "unit": plans[uid], **positions[uid]})
                     if not result["draft_results"] and self.controls.requested(run_id):
                         return self._cancelled(lg, by_uid)
                     if result["draft_errors"]:
@@ -1611,6 +1670,7 @@ class WikiIngestGraph:
             if rid in self._slot_pools:
                 raise ValueError(f"Ingest run {rid} is already streaming")
             self._slot_pools[rid] = pool
+            self._run_outlines[rid] = {}
         try:
             # LangGraph's synchronous custom stream consumes an executor thread waiting
             # for events. Give the node runner its own bounded executor so a single
@@ -1624,6 +1684,7 @@ class WikiIngestGraph:
             with self._slot_lock:
                 self._slot_pools.pop(rid)
                 self._run_wiki_snapshots.pop(rid, None)
+                self._run_outlines.pop(rid, None)
 
     def start_stream(
         self,

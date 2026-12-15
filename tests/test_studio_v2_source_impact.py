@@ -23,12 +23,13 @@ class TestSourceImpact(unittest.TestCase):
         (self.root / "wiki").mkdir()
         self.path = "raw/plan.md"
         self.source = self.root / self.path
+        self.limit = 64
         self.store = StudioStore(None, workspace_root=self.root)
         self.addCleanup(self.store.close)
 
     def compare(self, content):
         self.source.write_text(content, encoding="utf-8")
-        return source_impact(self.root, self.store, self.path)
+        return source_impact(self.root, self.store, self.path, max_unit_bytes=self.limit)
 
     def baseline(self, content):
         self.source.write_text(content, encoding="utf-8")
@@ -40,14 +41,15 @@ class TestSourceImpact(unittest.TestCase):
                 "action": "project", "target_path": f"wiki/{title}.md", "markdown": f"# {title}\n",
             })
 
-        graph = WikiIngestGraph(self.root, CallableLLMClient(reply), self.store)
+        graph = WikiIngestGraph(self.root, CallableLLMClient(reply), self.store, max_unit_bytes=self.limit)
         self.addCleanup(graph.close)
         run = graph.start([self.path], autonomous=True)
         self.assertEqual(run.status, "certified", run.gate_errors)
         return run
 
     def test_new_unchanged_and_changed_sections_report_no_bodies_or_writes(self):
-        text = "# 계획\nFirst old text\n# 검토\nSecond secret\n# 결과\nThird secret\n"
+        first = "# 계획\nFirst old text for the launch plan\n"
+        text = first + "# 검토\nSecond secret for the review\n# 결과\nThird secret for the results\n"
         self.assertEqual(self.compare(text)["status"], "no_baseline")
         baseline = self.baseline(text)
         same = self.compare(text)
@@ -55,7 +57,7 @@ class TestSourceImpact(unittest.TestCase):
         self.assertFalse(same["contentChanged"])
         self.assertEqual(same["sections"], [])
         # An insertion shifts the IDs of unchanged sections.
-        report = self.compare("# 신규\nNew note\n# 계획\nFirst old text\n# 검토\nChanged private amount\n")
+        report = self.compare("# 신규\nNew note announcing the meeting\n" + first + "# 검토\nChanged private amount\n")
         self.assertEqual(report["baselineRunId"], baseline.run_id)
         self.assertEqual((report["added"], report["changed"], report["deleted"]), (1, 1, 1))
         self.assertEqual(report["affectedTargets"], ["wiki/Second.md", "wiki/Third.md"])
@@ -65,35 +67,41 @@ class TestSourceImpact(unittest.TestCase):
         self.assertEqual(len(self.store.list_graph_runs()), 1)
 
     def test_duplicate_heading_pairing_and_ignoring_failed_or_quarantined_baselines(self):
-        baseline = self.baseline("# 동일\nFirst\n# 동일\nSecond\n")
+        baseline = self.baseline("# 동일\nFirst item in the draft report\n# 동일\nSecond item in the draft report\n")
         # Keep the original receipt for comparison even if the new page has disappeared.
         (self.root / "wiki/First.md").unlink()
         state = baseline.to_record()
         state["quarantined_targets"] = [{"unitIds": [state["planned_units"][0]["unitId"]]}]
         self.store.save_graph_run(run_id="quarantined", graph_id="wiki_ingest", status="certified", state_record=state)
         self.store.save_graph_run(run_id="failed", graph_id="wiki_ingest", status="failed", state_record=state)
-        report = self.compare("# 동일\nSecond\n# 동일\nFirst revised\n")
+        report = self.compare("# 동일\nSecond item in the draft report\n# 동일\nFirst revised item in the report\n")
         self.assertEqual(report["baselineRunId"], baseline.run_id)
         self.assertEqual(report["affectedTargets"], ["wiki/First.md"])
         self.assertEqual(report["changed"], 1)
 
     def test_large_result_preserves_totals_without_unbounded_list(self):
         self.baseline("# Start\nFirst\n")
-        report = self.compare("".join(f"# Section {n}\nBody\n" for n in range(150)))
+        report = self.compare("".join(f"# Section {n}\nBody of the numbered section\n" for n in range(150)))
         self.assertTrue(report["truncated"])
         self.assertEqual(report["added"], 150)
         self.assertEqual(len(report["sections"]), 80)
         self.assertEqual(report["affectedTargets"], ["wiki/First.md"])
 
     def test_long_section_groups_all_split_parts_as_one_change(self):
-        self.baseline("# Long\n" + "First item\n" * 1800)
-        report = self.compare("# Long\n" + "First item\n" * 1800 + "New amount\n")
+        self.limit = 65536
+        text = "# Long\n" + "First item\n" * 6500
+        baseline = self.baseline(text)
+        self.assertEqual(len(baseline.planned_units), 2)
+        report = self.compare(text + "New amount\n")
         self.assertEqual(report["sections"], [{"kind": "changed", "heading": "Long",
                                                "targets": ["wiki/First.md"]}])
 
     def test_http_impact_and_mode_boundary(self):
-        self.baseline("# Intro\nFirst\n")
-        self.source.write_text("# Intro\nFirst revised\n", encoding="utf-8")
+        self.limit = 65536
+        text = "# Intro\nFirst\n## Notes\n" + "Notes\n" * 4000
+        baseline = self.baseline(text)
+        self.assertEqual(len(baseline.planned_units), 1)
+        self.source.write_text(text + "Revised\n", encoding="utf-8")
         for mode in ("wiki", "project"):
             with self.subTest(mode=mode):
                 app = StudioServerApp(workspace_root=self.root, store=self.store, mode=mode,
@@ -108,7 +116,8 @@ class TestSourceImpact(unittest.TestCase):
                 if mode == "wiki":
                     with urlopen(base + urlencode({"path": self.path}), timeout=5) as response:
                         report = json.load(response)
-                    self.assertEqual((report["changed"], report["affectedTargets"]), (1, ["wiki/First.md"]))
+                    self.assertEqual((report["changed"], report["added"], report["affectedTargets"]),
+                                         (1, 0, ["wiki/First.md"]))
                 with self.assertRaises(HTTPError) as error:
                     path = self.path if mode == "project" else "raw/../wiki/First.md"
                     urlopen(base + urlencode({"path": path}), timeout=5)

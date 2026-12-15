@@ -14,7 +14,9 @@ class IncrementalDraftsTest(unittest.TestCase):
         (self.root / "raw").mkdir()
         (self.root / "wiki").mkdir()
         self.raw = self.root / "raw/notice.md"
-        self.raw.write_text("# A\nFirst\n# B\nSecond\n")
+        self.first_section = "# A\n" + "First " * 9 + "\n"
+        self.raw.write_text(self.first_section + "# B\nSecond\n")
+        self.prompts = {}
         self.calls = []
         self.same_page = False
 
@@ -24,15 +26,18 @@ class IncrementalDraftsTest(unittest.TestCase):
             text = request.messages[-1].content.split("--- UNIT CONTENT ---\n")[-1].split("--- END UNIT ---")[0]
             key = text.splitlines()[0][2:]
             self.calls.append(key)
+            self.prompts[key] = request.messages[-1].content
             target = "A" if self.same_page else key
             return json.dumps(dict(action="project", target_path=f"wiki/{target}.md", markdown=text))
 
         self.app = StudioServerApp(workspace_root=self.root, llm=CallableLLMClient(reply))
         self.addCleanup(self.app.close)
         self.graph = self.app.create_ingest_graph()
+        self.graph.max_unit_bytes = 64
 
     def ingest(self, review=False):
         self.calls.clear()
+        self.prompts.clear()
         run = self.graph.start(["raw/notice.md"], incremental=True, require_review=review)
         self.assertEqual(run.status, "interrupted" if review else "certified", run.gate_errors)
         return run
@@ -41,7 +46,7 @@ class IncrementalDraftsTest(unittest.TestCase):
         first = self.ingest()
         a = self.root / "wiki/A.md"
         before = a.stat().st_ino, a.read_bytes()
-        self.raw.write_text("# A\nFirst\n# B\nSecond updated\n")
+        self.raw.write_text(self.first_section + "# B\nSecond updated\n")
         result = self.ingest()
         self.assertEqual(self.calls, ["B"])
         self.assertEqual((a.stat().st_ino, a.read_bytes()), before)
@@ -61,7 +66,7 @@ class IncrementalDraftsTest(unittest.TestCase):
 
     def test_external_edit_during_review_blocks_reuse_and_writes(self):
         self.ingest()
-        self.raw.write_text("# A\nFirst\n# B\nChanged\n")
+        self.raw.write_text(self.first_section + "# B\nChanged\n")
         paused = self.ingest(review=True)
         self.assertEqual(self.calls, ["B"])
         a, b = self.root / "wiki/A.md", self.root / "wiki/B.md"
@@ -74,7 +79,7 @@ class IncrementalDraftsTest(unittest.TestCase):
 
     def test_deleted_section_warns_without_removing_its_page(self):
         self.ingest()
-        self.raw.write_text("# A\nFirst\n")
+        self.raw.write_text(self.first_section)
         result = self.ingest()
         self.assertTrue(any(w.startswith("removed_sections:") for w in result.warnings))
         self.assertEqual(self.calls, [])
@@ -83,7 +88,10 @@ class IncrementalDraftsTest(unittest.TestCase):
     def test_new_draft_collision_redrafts_both_units(self):
         self.ingest()
         self.same_page = True
-        self.raw.write_text("# A\nFirst\n# B\nChanged\n")
+        self.raw.write_text(self.first_section + "# B\nChanged\n")
         result = self.ingest(review=True)
         self.assertCountEqual(self.calls, ["A", "B"])
+        for index, key in enumerate(("A", "B"), 1):
+            self.assertIn(f"Document Position: chunk {index}/2", self.prompts[key])
+            self.assertIn("Document Outline:\nA\nB\n", self.prompts[key])
         self.assertFalse(any(m.get("reusedFromRunId") for m in result.unit_mappings))

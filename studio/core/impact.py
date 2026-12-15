@@ -91,7 +91,7 @@ def _changes(old: list[_Section], new: list[_Section]):
             yield "deleted", heading, paths
 
 
-def source_impact(root: Path, store: StudioStore, relative: str) -> dict[str, Any]:
+def source_impact(root: Path, store: StudioStore, relative: str, *, max_unit_bytes: int = 65536) -> dict[str, Any]:
     """Bounded, advisory diff of headings and unit hashes. Never read prior draft bodies."""
     rel = Path(relative)
     if (not relative.startswith("raw/") or rel.as_posix() != relative or "\\" in relative
@@ -118,7 +118,7 @@ def source_impact(root: Path, store: StudioStore, relative: str) -> dict[str, An
     if file_digest(path) == previous_hash:
         return {**report, "status": "compared", "contentChanged": False}
 
-    units = split_source_units(root, relative)
+    units = split_source_units(root, relative, max_unit_bytes=max_unit_bytes)
     if file_digest(path) != units[0].source_sha256 or check_extraction(root, relative):
         return {**report, "reason": "source_changed_during_comparison"}
     current = _sections([unit.to_dict() for unit in units], {})

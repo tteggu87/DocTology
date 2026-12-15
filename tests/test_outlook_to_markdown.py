@@ -539,7 +539,8 @@ class TestOutlookToMarkdown(unittest.TestCase):
             # Studio v2 unit splitter recognizes exported Markdown cleanly.
             for md_file in md_files:
                 units = split_source_units(workspace, md_file.relative_to(workspace).as_posix())
-                self.assertGreaterEqual(len(units), 1)
+                self.assertEqual(len(units), 1)
+                self.assertEqual((units[0].start_byte, units[0].end_byte), (0, md_file.stat().st_size))
 
             # Studio v2 Lint must NOT flag raw/outlook/inbox/assets/*.png as extraction_required errors.
             lint = WikiLintGraph(workspace_root=workspace, mode="wiki").run()

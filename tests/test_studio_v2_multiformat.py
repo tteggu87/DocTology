@@ -18,7 +18,7 @@ import zipfile
 from studio.api.server import StudioServerApp, create_server
 from studio.core.extractors import extract_to_markdown, parse_original_source_meta
 from studio.core.llm import CallableLLMClient
-from studio.core.units import split_source_units
+from studio.core.units import extract_document_outline, split_source_units
 
 
 def pdf(*pages):
@@ -169,8 +169,12 @@ class TestMultiformat(unittest.TestCase):
                     if fmt in {"pdf", "pptx"}:
                         units = split_source_units(self.root, entry["path"])
                         labels = ["Page 1", "Page 2"] if fmt == "pdf" else ["Slide 1", "Slide 2"]
+                        self.assertEqual(len(units), 1)
+                        self.assertEqual((units[0].start_byte, units[0].end_byte), (0, len(content)))
+                        titles = extract_document_outline(self.root, entry["path"])
+                        self.assertEqual(units[0].heading_path, titles[0])
                         for label in labels:
-                            self.assertTrue(any(label in u.heading_path for u in units))
+                            self.assertTrue(any(label in title for title in titles))
                         for unit in units:
                             self.assertEqual(unit.source_sha256, entry["sha256"])
                             excerpt = content[unit.start_byte:unit.end_byte]

@@ -8,3 +8,4 @@ Use this directory for real multi-stage work. Do not create placeholder plans.
 - [Skills hardening and ONNX semantic search completion](2026-12-04-skills-onnx-hardening.md) (completed)
 - [ONNX 검색 리뷰 후속 수정](2026-12-04-onnx-review-remediation.md) (completed)
 - [Studio v2 문서 대화 LangGraph 진행 및 검색 채널 소요 시간 시각화](2026-12-15-studio-v2-chat-dag-trace.md) (completed)
+- [Studio v2 위키화 통문서 우선 분할 및 다중 구간 통합 개선 계획](2026-12-15-studio-v2-coarse-ingest-units.md) (completed)

@@ -69,7 +69,8 @@ class SourceStatusTests(unittest.TestCase):
         self.assertEqual(self.statuses(), {bad: "certified", good: "certified"})
 
     def test_partial_quarantine_requires_retry_even_with_projected_units(self):
-        mixed = self.raw("mixed", "# Good\nA\n\n# Bad\nB\n")
+        self.graph.max_unit_bytes = 64
+        mixed = self.raw("mixed", "# Good\n" + "A" * 50 + "\n\n# Bad\nB\n")
         self.broken = True
         run = self.graph.start([mixed], autonomous=True)
         self.assertEqual(run.status, "certified")

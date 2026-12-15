@@ -101,7 +101,7 @@ class TestStudioV2IngestGraph(unittest.TestCase):
 
             def fake_llm(req: LLMRequest) -> str:
                 user_text = req.messages[-1].content
-                if "부록" in user_text:
+                if "부록" in user_text.split("--- UNIT CONTENT ---")[-1]:
                     return json.dumps({"action": "omit", "reason": "non_substantive_appendix"})
                 return json.dumps(
                     {
@@ -111,7 +111,7 @@ class TestStudioV2IngestGraph(unittest.TestCase):
                     }
                 )
 
-            graph = WikiIngestGraph(root, CallableLLMClient(fake_llm), store, mode="wiki")
+            graph = WikiIngestGraph(root, CallableLLMClient(fake_llm), store, mode="wiki", max_unit_bytes=64)
             state = graph.start(["raw/spec.md"])
 
             self.assertEqual(state.status, "certified")
@@ -131,6 +131,73 @@ class TestStudioV2IngestGraph(unittest.TestCase):
             assert saved is not None
             self.assertNotIn(unique_body_marker, json.dumps(saved["state"], ensure_ascii=False))
             store.close()
+
+    def test_chunk_context_and_semantic_merge_are_scoped_to_one_source(self):
+        root = self._make_workspace(self.enterContext(tempfile.TemporaryDirectory()))
+        store = StudioStore(root / "state" / "studio.db", workspace_root=root)
+        self.addCleanup(store.close)
+        sentinel = "PRIVATE_BODY_913"
+        first = "# Budget\n" + sentinel * 2000 + "\n"
+        second = "## Costs\n" + "항목\n" * 5000
+        (root / "raw/plan.md").write_bytes((first + second).encode())
+        (root / "raw/note.md").write_bytes(b"# Note\n## Summary\nDetails\n")
+        drafts, merges = [], []
+        merged = "# Budget\n\nTotal 100, costs 80."
+
+        def respond(request):
+            system, prompt = (message.content for message in request.messages)
+            if "semantic merge worker" in system:
+                merges.append((system, prompt))
+                return json.dumps({"merged_markdown": merged})
+            drafts.append((system, prompt))
+            if "Source: raw/note.md" in prompt:
+                return "# Note\n\nDetails"
+            return "# Budget\n\nTotal 100" if sentinel in prompt else "# Costs (part 2/2)\n\nCosts 80"
+
+        graph = WikiIngestGraph(root, CallableLLMClient(respond), store)
+        self.addCleanup(graph.close)
+        state = graph.start(["raw/plan.md", "raw/note.md"])
+        self.assertEqual(state.status, "certified", state.gate_errors)
+        self.assertEqual(state.conflicts, [])
+        self.assertEqual(len(drafts), 3)
+        whole, = [req for req in drafts if "Source: raw/note.md" in req[1]]
+        self.assertIn("complete source document", whole[0])
+        self.assertNotIn("Document Position:", whole[1])
+        for index, body in enumerate((first, second), 1):
+            system, prompt = next(req for req in drafts if f"Document Position: chunk {index}/2" in req[1])
+            self.assertIn("Document Outline:\nBudget\nCosts\n", prompt)
+            self.assertIn("Default Target: wiki/sources/plan.md", prompt)
+            self.assertIn(f"--- UNIT CONTENT ---\n{body}\n--- END UNIT ---", prompt)
+            for instruction in ("merged later", "truncation", "Never omit substantive content",
+                                "*-part1.md", "*-part2.md", "Default Target", "(part k/n)"):
+                self.assertIn(instruction, system)
+        merge_system, merge_prompt = merges[0]
+        self.assertEqual(len(merges), 1)
+        self.assertIn("single H1", merge_system)
+        self.assertIn("truncation disclaimers", merge_system)
+        self.assertLess(merge_prompt.index("Total 100"), merge_prompt.index("Costs 80"))
+        self.assertEqual((root / "wiki/sources/plan.md").read_text().strip(), merged)
+        persisted = json.dumps(store.get_graph_run(state.run_id)["state"])
+        self.assertNotIn(sentinel, persisted)
+        self.assertNotIn("document_outline", persisted)
+        self.assertEqual(graph._run_outlines, {})
+
+    def test_fallback_cleans_only_demoted_heading_suffixes(self):
+        root = self._make_workspace(self.enterContext(tempfile.TemporaryDirectory()))
+        store = StudioStore(None, workspace_root=root)
+        self.addCleanup(store.close)
+        graph = WikiIngestGraph(root, CallableLLMClient(lambda _: "{}"), store)
+        self.addCleanup(graph.close)
+        drafts = ["# Overview\n\nFact 1", "# Details (part 2/3)\n\nFact 2 (part 2/3)",
+                  "# References (section 3/3)\n\nFact 3 (section 3/3)"]
+        mappings = []
+        for index, draft in enumerate(drafts):
+            rel = f"draft{index}.md"
+            (root / rel).write_text(draft, encoding="utf-8")
+            mappings.append({"sourcePath": "raw/plan.md", "draftPath": rel})
+        path = graph._merge_drafts("fallback", "wiki/plan.md", mappings)
+        self.assertEqual((root / path).read_text(), "# Overview\n\nFact 1\n\n## Details\n\n"
+                         "Fact 2 (part 2/3)\n\n## References\n\nFact 3 (section 3/3)\n")
 
     def test_cross_source_conflict_interrupt_reject_and_approve(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -177,11 +244,11 @@ class TestStudioV2IngestGraph(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._make_workspace(tmp)
             (root / "raw" / "multi.md").write_text(
-                "# 첫 섹션\n\n첫 번째 내용\n\n## 둘째 섹션\n\n두 번째 내용\n",
+                "# 첫 섹션\n\n첫 번째 내용입니다.\n\n## 둘째 섹션\n\n두 번째 내용입니다.\n",
                 encoding="utf-8",
             )
             store = StudioStore(root / "state" / "studio.db", workspace_root=root)
-            units = split_source_units(root, "raw/multi.md")
+            units = split_source_units(root, "raw/multi.md", max_unit_bytes=64)
             self.assertEqual(len(units), 2)
 
             # Seed checkpoint as if unit 0 already completed and wrote its draft
@@ -221,6 +288,10 @@ class TestStudioV2IngestGraph(unittest.TestCase):
 
             def tracking_llm(req: LLMRequest) -> str:
                 user_text = req.messages[-1].content
+                if "semantic merge worker" in req.messages[0].content:
+                    return "{}"
+                self.assertIn("Document Position: chunk 2/2", user_text)
+                self.assertIn("Document Outline:\n첫 섹션\n둘째 섹션", user_text)
                 for u in units:
                     if u.unit_id in user_text:
                         called_units.append(u.unit_id)

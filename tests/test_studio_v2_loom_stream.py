@@ -100,8 +100,9 @@ class TestLoomStream(unittest.TestCase):
 
     def test_incremental_preflight_and_unit_counts_include_only_active_sources(self):
         old = self.source("old", "# Already certified\n")
-        new = self.source("new", "# First\n\nA.\n\n# Second\n\nB.\n")
+        new = self.source("new", "# First\n\n" + "A" * 50 + "\n\n# Second\n\nB.\n")
         graph = self.app.create_ingest_graph()
+        graph.max_unit_bytes = 64
         self.assertEqual(graph.start([old]).status, "certified")
         for paths, active, skipped in (([old, new], [new], [old]), ([old, new], [], [old, new])):
             with self.subTest(active=active):
@@ -118,7 +119,7 @@ class TestLoomStream(unittest.TestCase):
                     self.assertEqual(events[-1].event_type, "certified")
 
     def test_fallback_fills_only_the_missing_unit(self):
-        path = self.source("source", "# First\n\nAlpha.\n\n# Second\n\nBeta.")
+        path = self.source("source", "# First\n\n" + "Alpha." * 6000 + "\n\n# Second\n\n" + "Beta." * 6000)
         original = WikiIngestGraph.start_stream
 
         def drop_one(graph, *args, **kwargs):
