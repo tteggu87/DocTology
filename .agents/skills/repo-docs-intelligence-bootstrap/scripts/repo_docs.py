@@ -588,6 +588,27 @@ def changed_files(root, source=None):
     return [path for path in normalized_changes(root, paths) if not path.startswith("state/")]
 
 
+IMPACT_RATIO_RE = re.compile(r"^\d+/\d+$")
+IMPACT_ROOT_EXTENSIONS = frozenset({
+    ".md", ".py", ".toml", ".yaml", ".yml", ".json", ".txt", ".sh", ".ps1",
+    ".js", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".go", ".sql", ".cfg", ".ini",
+    ".lock", ".html", ".css",
+})
+
+
+def is_impact_path_candidate(root, candidate, normalized, changed_set):
+    if normalized in changed_set:
+        return True
+    resolved = in_repo(root, root / normalized)
+    if resolved is not None and resolved.exists():
+        return True
+    if any(ch.isspace() for ch in candidate) or candidate.startswith(("+", "-")):
+        return False
+    if "/" in normalized:
+        return not IMPACT_RATIO_RE.fullmatch(normalized) and any(ch.isalpha() for ch in normalized)
+    return Path(normalized).suffix.lower() in IMPACT_ROOT_EXTENSIONS
+
+
 def impact_data(root, changed):
     validator = load_sibling("validate_repo_docs_intelligence")
     canonical = [path for path in changed if path == "AGENTS.md" or path.startswith(("docs/", "intelligence/"))]
@@ -636,17 +657,21 @@ def impact_data(root, changed):
     summary = read_repo_document(root, root / "docs/IMPACT_SUMMARY.md")
     if summary is not None:
         section = validator.extract_impact_section(summary, "changed")
+        changed_set = set(changed)
         declared = set()
         for candidate in re.findall(r"`([^`\r\n]+)`", section):
             if candidate.startswith(("--", "http://", "https://")):
                 continue
             try:
-                declared.update(normalized_changes(root, [candidate]))
+                normalized_list = normalized_changes(root, [candidate])
             except CliError:
                 continue
+            for item in normalized_list:
+                if is_impact_path_candidate(root, candidate, item, changed_set):
+                    declared.add(item)
         data["impact_summary_diff"] = {
-            "missing_in_summary": sorted(set(changed) - declared),
-            "extra_in_summary": sorted(declared - set(changed)),
+            "missing_in_summary": sorted(changed_set - declared),
+            "extra_in_summary": sorted(declared - changed_set),
         }
     return data
 
@@ -1209,7 +1234,9 @@ def module_has_source(root, directory, validator, include_tests):
         ignored = ignored | TEST_DIRECTORIES
     for folder, subdirectories, files in os.walk(directory):
         subdirectories[:] = [
-            name for name in subdirectories if name not in ignored and not name.startswith(".")
+            name for name in subdirectories
+            if name not in ignored and not name.startswith(".")
+            and not (Path(folder) / name / "pyvenv.cfg").is_file()
         ]
         for file in files:
             path = Path(folder) / file
@@ -1667,11 +1694,15 @@ def verify(root, args):
         raise CliError("verify.invalid_feature", "Feature name must be non-empty.", "usage_error")
     mode = "all" if args.all else "feature" if selector else VERIFY_DEFAULT_MODE
     files = changed_files(root, args.changed_files) if args.changed_files or mode == "impacted" else []
-    data = {"mode": mode, "changed_files": files, "selected_checks": [], "checks": [], "blockers": []}
+    data = {
+        "mode": mode, "changed_files": files, "verified": False,
+        "verification_status": "not_run", "selected_checks": [], "checks": [], "blockers": [],
+    }
     diagnostics = {}
     try:
         configured = configured_harness(root, args.harness, "feature") or []
     except (OSError, ValueError) as exc:
+        data["verification_status"] = "failed"
         data["blockers"].append({"source": "verify", "code": "harness.config_invalid", "message": str(exc)})
         return "gate_blocked", data, diagnostics, []
 
@@ -1698,15 +1729,19 @@ def verify(root, args):
         selected = configured
     data["selected_checks"] = [{"section": section, **check} for section, check in selected]
     if not selected:
+        data["verification_status"] = "not_configured" if not configured else "not_run"
         actions = [] if selector else [action("repo_docs.py gate --gear fast", "Run the general fast checks.", "[L]")]
         return "ok", data, diagnostics, actions
     if args.dry_run:
+        data["verification_status"] = "not_run"
         return "ok", data, diagnostics, []
 
     destination = verification_destination(root, args)
     data["checks"] = [run_harness_check(root, section, check) for section, check in selected]
     data["blockers"] = harness_blockers(data["checks"], source="verify")
     status = "gate_blocked" if data["blockers"] else "ok"
+    data["verified"] = not data["blockers"]
+    data["verification_status"] = "failed" if data["blockers"] else "passed"
     evidence = scrub_secrets({
         "schema_version": VERIFICATION_SCHEMA,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
@@ -2295,16 +2330,19 @@ def review_git(root, collect_changes):
         return output.decode("utf-8", errors="replace")
 
     files, stat, excerpt, diagnostics = [], "", "", {}
+    coverage = {"unstaged": [], "staged": [], "untracked": []}
     try:
         probe = run("rev-parse", "--is-inside-work-tree")
         if probe.returncode or probe.stdout.strip() != b"true":
-            return files, stat, excerpt, {"git_status": "not_git"}
+            return files, stat, excerpt, coverage, {"git_status": "not_git"}
 
         # A worktree comparison can invoke clean/process filters even with
         # external diff and text conversion disabled.
         config = run("config", "--includes", "-z", "--name-only", "--get-regexp", r"^filter\.")
         if config.returncode not in (0, 1):
-            return files, stat, excerpt, {"git_status": "git_config_failed", "git_stderr": output_tail(config.stderr)}
+            return files, stat, excerpt, coverage, {
+                "git_status": "git_config_failed", "git_stderr": output_tail(config.stderr),
+            }
         drivers = {key.rpartition(".")[0] for key in git_text(config.stdout).split("\0") if key}
         for driver in sorted(drivers):
             prefix.extend(("-c", f"{driver}.process=", "-c", f"{driver}.clean=", "-c", f"{driver}.required=false"))
@@ -2316,16 +2354,18 @@ def review_git(root, collect_changes):
         pathspec = ("--", ".")
         stat_result = run(*diff, "--stat", *pathspec)
         patch_result = run(*diff, "--patch", *pathspec)
-        results = [stat_result, patch_result]
+        unstaged_res = run(*diff, "--name-only", "-z", *pathspec)
+        staged_res = run(*diff, "--name-only", "-z", "--cached", *pathspec)
+        untracked_res = run("ls-files", "--others", "--exclude-standard", "-z", *pathspec)
+        results = [stat_result, patch_result, unstaged_res, staged_res, untracked_res]
+        for key, res in (("unstaged", unstaged_res), ("staged", staged_res), ("untracked", untracked_res)):
+            if res.returncode == 0:
+                coverage[key] = [
+                    path.decode("utf-8", errors="surrogateescape")
+                    for path in res.stdout.split(b"\0") if path
+                ]
         if collect_changes:
-            paths = [run(*diff, "--name-only", "-z", *scope, *pathspec) for scope in ((), ("--cached",))]
-            paths.append(run("ls-files", "--others", "--exclude-standard", "-z", *pathspec))
-            results.extend(paths)
-            files = [
-                path.decode("utf-8", errors="surrogateescape")
-                for result in paths if result.returncode == 0
-                for path in result.stdout.split(b"\0") if path
-            ]
+            files = [*coverage["unstaged"], *coverage["staged"], *coverage["untracked"]]
         if stat_result.returncode == 0:
             stat = git_text(stat_result.stdout)
         if patch_result.returncode == 0:
@@ -2337,7 +2377,7 @@ def review_git(root, collect_changes):
         diagnostics["git_status"] = "git_unavailable"
     except subprocess.TimeoutExpired:
         diagnostics["git_status"] = "git_timeout"
-    return files, stat, excerpt, diagnostics
+    return files, stat, excerpt, coverage, diagnostics
 
 
 def harness_summary(root):
@@ -2368,9 +2408,18 @@ def review_packet(root, args):
         if not path.is_file():
             raise CliError("invalid_changed_list", "Changed-file list must be a regular file.", "usage_error")
         paths = changed_files(root, path)
-    git_paths, git_stat, git_diff, diagnostics = review_git(root, not explicit)
+    git_paths, git_stat, git_diff, coverage_raw, diagnostics = review_git(root, not explicit)
     if not explicit:
         paths = [path for path in normalized_changes(root, git_paths) if not path.startswith("state/")]
+    unstaged_files = [path for path in normalized_changes(root, coverage_raw["unstaged"]) if not path.startswith("state/")]
+    staged_files = [path for path in normalized_changes(root, coverage_raw["staged"]) if not path.startswith("state/")]
+    untracked_files = [path for path in normalized_changes(root, coverage_raw["untracked"]) if not path.startswith("state/")]
+    omitted_from_diff = sorted(set(paths) - set(unstaged_files))
+    if omitted_from_diff and not diagnostics.get("git_status"):
+        diagnostics["diff_coverage_warning"] = (
+            f"{len(omitted_from_diff)} changed file(s) are omitted from the unstaged_tracked diff_excerpt "
+            f"(staged: {len(staged_files)}, untracked: {len(untracked_files)})."
+        )
     impact = impact_data(root, paths)
     features = impact.get("impacted_features", [])
     excerpt = scrub_secrets(git_diff)
@@ -2397,6 +2446,12 @@ def review_packet(root, args):
         "verification_evidence": verification_evidence(root),
         "harness_summary": harness_summary(root),
         "diff_scope": "unstaged_tracked",
+        "diff_coverage": {
+            "unstaged_files": unstaged_files,
+            "staged_files": staged_files,
+            "untracked_files": untracked_files,
+            "omitted_from_diff": omitted_from_diff,
+        },
         "diff_truncated": len(excerpt) > end,
         "packet_digest": f"sha256:{digest}",
     }
@@ -2515,6 +2570,11 @@ def main(argv=None):
         payload = envelope(command, safety, root, exc.status, error={"code": exc.code, "message": str(exc)})
     except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         payload = envelope(command, safety, root, "error", error={"code": "command_failed", "message": str(exc)})
+    except Exception as exc:
+        payload = envelope(
+            command, safety, root, "error",
+            error={"code": "unexpected_error", "message": f"{type(exc).__name__}: {exc}"},
+        )
     if settings.format == "text":
         emit_text(payload)
     else:

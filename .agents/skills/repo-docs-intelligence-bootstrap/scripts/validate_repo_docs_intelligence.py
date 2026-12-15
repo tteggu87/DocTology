@@ -1057,36 +1057,79 @@ def validate_registered_entrypoints(repo_root: Path, report: ValidationReport) -
             validate_documentation(script_name, target, file_target=True)
 
 
-def collect_live_legacy_dependencies(repo_root: Path) -> list[Path]:
-    legacy_paths: set[Path] = set()
+def _iter_repo_python_files(repo_root: Path) -> list[Path]:
+    if (repo_root / ".git").exists():
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_TERMINAL_PROMPT="0")
+        try:
+            proc = subprocess.run(
+                [
+                    "git", "--no-optional-locks", "-C", str(repo_root),
+                    "-c", "core.quotePath=false",
+                    "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                    "--", "*.py",
+                ],
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                results: list[Path] = []
+                for raw_path in proc.stdout.split(b"\0"):
+                    if not raw_path:
+                        continue
+                    rel = raw_path.decode("utf-8", errors="surrogateescape")
+                    parts = Path(rel).parts
+                    if any(part in IGNORED_SCAN_DIRS or part.startswith(".") for part in parts):
+                        continue
+                    candidate = repo_root / rel
+                    if candidate.is_file():
+                        results.append(candidate)
+                return results
+        except (OSError, subprocess.SubprocessError):
+            pass
+    results = []
     for directory, subdirs, files in os.walk(repo_root):
         subdirs[:] = [
             name
             for name in subdirs
-            if name not in IGNORED_SCAN_DIRS and not name.startswith(".")
+            if name not in IGNORED_SCAN_DIRS
+            and not name.startswith(".")
+            and not (Path(directory) / name / "pyvenv.cfg").is_file()
         ]
         for name in files:
-            if not name.endswith(".py") or name.startswith("."):
+            if name.endswith(".py") and not name.startswith("."):
+                results.append(Path(directory) / name)
+    return results
+
+
+def collect_live_legacy_dependencies(repo_root: Path) -> list[Path]:
+    legacy_paths: set[Path] = set()
+    for path in _iter_repo_python_files(repo_root):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if b"legacy" not in raw.lower():
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        for module_name in re.findall(
+            r"^\s*from\s+([A-Za-z0-9_\.]+)\s+import\s+", text, re.MULTILINE
+        ):
+            if "legacy" not in module_name.lower():
                 continue
-            path = Path(directory) / name
-            text = path.read_text(encoding="utf-8")
-            for module_name in re.findall(
-                r"^\s*from\s+([A-Za-z0-9_\.]+)\s+import\s+", text, re.MULTILINE
-            ):
-                if "legacy" not in module_name.lower():
-                    continue
-                resolved = resolve_module_file(repo_root, module_name)
-                if resolved is not None:
-                    legacy_paths.add(resolved)
-            for module_name in re.findall(
-                r"^\s*import\s+([A-Za-z0-9_\.]+)", text, re.MULTILINE
-            ):
-                if "legacy" not in module_name.lower():
-                    continue
-                primary_name = module_name.split(",", 1)[0].strip()
-                resolved = resolve_module_file(repo_root, primary_name)
-                if resolved is not None:
-                    legacy_paths.add(resolved)
+            resolved = resolve_module_file(repo_root, module_name)
+            if resolved is not None:
+                legacy_paths.add(resolved)
+        for module_name in re.findall(
+            r"^\s*import\s+([A-Za-z0-9_\.]+)", text, re.MULTILINE
+        ):
+            if "legacy" not in module_name.lower():
+                continue
+            primary_name = module_name.split(",", 1)[0].strip()
+            resolved = resolve_module_file(repo_root, primary_name)
+            if resolved is not None:
+                legacy_paths.add(resolved)
     return sorted(legacy_paths)
 
 

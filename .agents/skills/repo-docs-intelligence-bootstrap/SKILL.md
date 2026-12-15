@@ -58,19 +58,19 @@ roots outside `docs/`, `wiki/`, and `intelligence/`.
 
 ## Documentation Authority Lifecycle
 
-Resolve disagreements in the following order.
+Separate **descriptive truth** (what runs) from **normative truth** (what must hold):
 
-1. live code, registered entrypoints, and tests establish what runs
-2. current canonical docs and accepted ADRs explain structure and decisions
-3. intelligence contracts define terms, actions, datasets, schemas, and bindings
-4. implementation plans, evidence, and reviews record intentions, verification, and findings
-5. wiki decisions, analyses, and sources preserve derived explanations
-6. derived search indexes select files to read
+- **Descriptive:** live code, registered entrypoints, and tests establish current runtime behavior.
+- **Normative:** current canonical docs and accepted ADRs, intelligence contracts, and policies define required structure, contracts, and rules.
+- **Supporting / derived:** implementation plans, evidence, and reviews record work and verification; wiki pages preserve derived explanations (`source_of_truth: false`); derived search indexes only select files to read.
 
-Check the higher authority and resolve or record the discrepancy in the same
-task. An implementation plan does not establish completion. A review records
-its disposition. A wiki decision links to the canonical decision and keeps
-`source_of_truth: false`.
+Do not rewrite normative contracts or docs to justify broken code. Fix code when
+it violates a contract or policy; fix docs or wiki when they lag live behavior;
+update contracts only with explicit approval; record unresolved conflicts and
+ask when intent is unclear. An implementation plan does not establish completion,
+a review records its disposition, and a wiki decision links to its canonical
+decision. See the [workflow guide](references/workflow-guide.md#authority-and-conflict-resolution)
+for the conflict resolution matrix.
 
 The Repo Docs profile always creates the complete operating scaffold for a
 new repository. Provide README indexes for `docs/adr/`, `docs/plans/`,

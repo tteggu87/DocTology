@@ -1389,6 +1389,103 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertEqual(report["status"], "passed")
         self.assertTrue(report["read_only"])
 
+    def test_verify_distinguishes_unconfigured_dry_run_passed_and_failed(self) -> None:
+        self.envelope(self.run_cli("bootstrap", "--retrieval", "off"), "bootstrap", "[M]")
+        unconfigured = self.envelope(self.run_cli("verify", "--impacted", "--dry-run"), "verify", "[R]")["data"]
+        self.assertFalse(unconfigured["verified"])
+        self.assertEqual(unconfigured["verification_status"], "not_configured")
+
+        self.write_feature_map()
+        self.configure_feature_checks()
+        self.write("state/changed.txt", "src/documents/new.py\n")
+        dry = self.envelope(
+            self.run_cli("verify", "--impacted", "--dry-run", "--changed-files", "state/changed.txt"),
+            "verify", "[R]",
+        )["data"]
+        self.assertFalse(dry["verified"])
+        self.assertEqual(dry["verification_status"], "not_run")
+
+        self.write("state/changed.txt", "README.md\n")
+        unmatched = self.envelope(
+            self.run_cli("verify", "--impacted", "--changed-files", "state/changed.txt"),
+            "verify", "[L]",
+        )["data"]
+        self.assertFalse(unmatched["verified"])
+        self.assertEqual(unmatched["verification_status"], "not_run")
+
+        passed = self.envelope(self.run_cli("verify", "--feature", "intake"), "verify", "[L]")["data"]
+        self.assertTrue(passed["verified"])
+        self.assertEqual(passed["verification_status"], "passed")
+
+        failed = self.envelope(self.run_cli("verify", "--all", code=4), "verify", "[L]")["data"]
+        self.assertFalse(failed["verified"])
+        self.assertEqual(failed["verification_status"], "failed")
+
+    def test_review_packet_reports_diff_coverage_and_omission_warning(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("Git is needed for this fixture")
+        self.write("staged.py", "X = 1\n")
+        self.write("untracked.py", "Y = 2\n")
+        self.git("init", "-q")
+        self.git("add", "staged.py")
+        packet = self.envelope(self.run_cli("review-packet"), "review-packet", "[R]")
+        data = packet["data"]
+        self.assertEqual(data["diff_excerpt"], "")
+        self.assertEqual(data["diff_coverage"]["unstaged_files"], [])
+        self.assertEqual(data["diff_coverage"]["staged_files"], ["staged.py"])
+        self.assertEqual(data["diff_coverage"]["untracked_files"], ["untracked.py"])
+        self.assertEqual(data["diff_coverage"]["omitted_from_diff"], ["staged.py", "untracked.py"])
+        self.assertIn("omitted from the unstaged_tracked diff_excerpt", packet["diagnostics"]["diff_coverage_warning"])
+
+    def test_impact_ignores_non_path_backticks_in_impact_summary(self) -> None:
+        self.write("src/app.py", "VALUE = 1\n")
+        self.write(
+            "docs/IMPACT_SUMMARY.md",
+            "## Changed\n"
+            "- `src/app.py` improved score by `+0.0366` (`-66.2%`, `196,672 B`, `9143944fc`, `PID 3915`, `SCORING_ABI_VERSION`, `3/5`).\n"
+            "- `docs/OLD_FILE.md` removed.\n",
+        )
+        self.write("state/changed.txt", "src/app.py\n")
+        data = self.envelope(
+            self.run_cli("impact", "--changed-files", "state/changed.txt"),
+            "impact", "[R]",
+        )["data"]
+        self.assertEqual(data["impact_summary_diff"]["missing_in_summary"], [])
+        self.assertEqual(data["impact_summary_diff"]["extra_in_summary"], ["docs/OLD_FILE.md"])
+
+    def test_main_returns_json_envelope_on_unexpected_exception(self) -> None:
+        import io
+        buf = io.StringIO()
+        with mock.patch.object(repo_docs, "impact", side_effect=TypeError("boom")), mock.patch.object(sys, "stdout", buf):
+            code = repo_docs.main(["--repo-root", str(self.root), "impact"])
+        self.assertEqual(code, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["error"]["code"], "unexpected_error")
+        self.assertIn("TypeError: boom", payload["error"]["message"])
+
+    def test_collect_live_legacy_dependencies_uses_git_and_prunes_pyvenv(self) -> None:
+        validator = repo_docs.load_sibling("validate_repo_docs_intelligence")
+        self.write("pkg/legacy_mod.py", "X = 1\n")
+        self.write("custom_env/pyvenv.cfg", "home = /usr/bin\n")
+        self.write("custom_env/lib/site.py", "import pkg.legacy_mod\n")
+        self.assertEqual(validator.collect_live_legacy_dependencies(self.root), [])
+
+        self.write("pkg/live.py", "from pkg.legacy_mod import X\n")
+        found = [p.relative_to(self.root).as_posix() for p in validator.collect_live_legacy_dependencies(self.root)]
+        self.assertEqual(found, ["pkg/legacy_mod.py"])
+
+        if shutil.which("git") is None:
+            return
+        self.write(".gitignore", "artifacts/\n")
+        self.write("artifacts/ignored_legacy_ref.py", "import pkg.other_legacy\n")
+        self.write("pkg/other_legacy.py", "Y = 2\n")
+        self.git("init", "-q")
+        self.git("add", ".gitignore", "pkg/legacy_mod.py", "pkg/live.py", "pkg/other_legacy.py")
+        found_git = [p.relative_to(self.root).as_posix() for p in validator.collect_live_legacy_dependencies(self.root)]
+        self.assertEqual(found_git, ["pkg/legacy_mod.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

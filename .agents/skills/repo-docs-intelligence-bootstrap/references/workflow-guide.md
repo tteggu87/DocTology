@@ -157,6 +157,21 @@ Each captured stdout or stderr excerpt is capped at 1,000 characters using
 head-and-tail truncation. Redaction runs first, and a cut never splits a
 `[REDACTED]` token.
 
+## Authority and conflict resolution
+
+Check both **descriptive truth** (live code, registered entrypoints, and tests)
+and **normative truth** (current canonical docs, accepted ADRs, intelligence
+contracts, and policies) before editing. Never silently rewrite a normative
+contract or policy to match a defective implementation.
+
+| Discrepancy | Resolution |
+| --- | --- |
+| Code violates an accepted ADR, contract, or policy | Fix the code (or escalate if the constraint is obsolete) |
+| Canonical docs lag verified live behavior | Update the affected canonical docs |
+| Approved requirement changes an existing contract | Update the contract, ADR, and code together with explicit approval |
+| Wiki analysis or decision note is outdated | Refresh or mark the wiki page stale (`source_of_truth: false`) |
+| Unclear whether code or contract is authoritative | Do not guess; record the conflict and ask for a decision |
+
 ## Workflow
 
 ### 1. Detect The Live Change Surface
@@ -537,6 +552,7 @@ Do not:
 - overdesign the intelligence layer
 - expand the ontology without a concrete ambiguity, drift, or reuse problem to solve
 - ignore validator warnings and still report the repository as fully aligned
+- rewrite normative contracts, ADRs, or policies to justify broken or non-compliant code
 - treat `wiki/` as canonical runtime truth
 - put a runtime, schema, or entrypoint claim only in `wiki/` without updating or citing the corresponding code, docs, or intelligence surface
 - create nested `AGENTS.md` files from directory size alone
