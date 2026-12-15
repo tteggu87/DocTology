@@ -632,24 +632,47 @@ def _focused_preview(text: str, focus: int) -> tuple[str, int, int]:
     return text[start:start + _PREVIEW_CHARS], start, line
 
 
-def _read_document(app: "StudioServerApp", path: str, *, focus_offset: int = 0) -> dict[str, Any]:
+def _resolve_document_target(
+    app: "StudioServerApp", path: str,
+) -> tuple[bool, str, dict[str, Any] | None, bool]:
+    """Resolve a requested document path to its readable Markdown/original target.
+
+    Returns (is_direct_convertible, target_relpath, original_info, has_companion).
+    """
     root = app.workspace_root
     direct = path.startswith("raw/") and Path(path).suffix.lower() in CONVERTIBLE_SOURCE_EXTS
-    original = None
-    read_path = path
     if direct:
         original = _original_file(root, path, {})
         companion = companion_extracted_relpath(path)
         if not (root / companion).exists():
-            title = Path(path).name
-            content = f"# {title}\n\n[Open original document]({original['viewUrl']})\n"
-            return {"path": path, "title": title, "sha256": hashlib.sha256(content.encode()).hexdigest(),
-                    "content": content, "totalChars": len(content), "truncated": False, "offset": 0, "firstLine": 1,
-                    "originalFile": original, "relations": _document_relations(app, path)}
+            return True, path, original, False
         _workspace_document(root, companion)
-        read_path = companion
-    inventory = app.retrieval.inventory()
-    receipt = app.retrieval.read_document(read_path, limit=_PREVIEW_CHARS, inventory=inventory)
+        return True, companion, original, True
+    return False, path, None, True
+
+
+def _read_document(
+    app: "StudioServerApp", path: str, *, focus_offset: int = 0, include_relations: bool = True,
+) -> dict[str, Any]:
+    root = app.workspace_root
+    direct, read_path, original, has_companion = _resolve_document_target(app, path)
+    if direct and not has_companion:
+        assert original is not None
+        title = Path(path).name
+        content = f"# {title}\n\n[Open original document]({original['viewUrl']})\n"
+        result = {"path": path, "title": title, "sha256": hashlib.sha256(content.encode()).hexdigest(),
+                  "content": content, "totalChars": len(content), "truncated": False, "offset": 0, "firstLine": 1,
+                  "originalFile": original}
+        if include_relations:
+            result["relations"] = _document_relations(app, path)
+        return result
+    inventory = app.retrieval.inventory() if include_relations else None
+    receipt = app.retrieval.read_document(
+        read_path,
+        limit=_PREVIEW_CHARS,
+        inventory=inventory,
+        resolve_links=include_relations,
+    )
     meta = parse_original_source_meta(receipt.excerpt)
     content, offset, first_line = receipt.excerpt, 0, 1
     if receipt.truncated and focus_offset > _PREVIEW_CHARS // 2:
@@ -664,12 +687,26 @@ def _read_document(app: "StudioServerApp", path: str, *, focus_offset: int = 0) 
             pass
     result = {"path": path if direct else receipt.path, "title": receipt.title, "sha256": receipt.sha256,
               "totalChars": receipt.total_chars, "truncated": receipt.truncated, "content": content,
-              "offset": offset, "firstLine": first_line,
-              "relations": _document_relations(app, receipt.path, inventory)}
+              "offset": offset, "firstLine": first_line}
+    if include_relations:
+        result["relations"] = _document_relations(app, receipt.path, inventory)
     result.update(_extraction_details(root, read_path, meta))
     if original:
         result["originalFile"] = original
     return result
+
+
+def _read_document_relations(app: "StudioServerApp", path: str) -> dict[str, Any]:
+    root = app.workspace_root
+    direct, target_path, _, _ = _resolve_document_target(app, path)
+    if not direct:
+        norm = str(path).replace("\\", "/").lstrip("/")
+        if not app.retrieval._admitted_relatives_for_path(norm):
+            raise ValueError(f"Document is outside allowed {app.mode} surface: {path}")
+        if not app.retrieval._is_safe_regular_file(root / norm):
+            raise FileNotFoundError(f"Document not found or unsafe: {path}")
+        target_path = norm
+    return {"path": path if direct else target_path, "relations": _document_relations(app, target_path)}
 
 
 def _open_native_file(abs_path: Path) -> None:
@@ -715,6 +752,25 @@ def _outlook_destination(root: Path, folder_path: str, subdir_override: str = ""
     return target_dir, f"raw/outlook/{subdir}"
 
 
+def _read_raw_meta_and_digest(fpath: Path) -> tuple[dict[str, Any] | None, str]:
+    """Read a raw source file once to compute its SHA-256 and parse leading extraction metadata."""
+    hasher = hashlib.sha256()
+    head_parts: list[bytes] = []
+    head_len = 0
+    with fpath.open("rb") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            if head_len < 24000:
+                take = chunk[: 24000 - head_len]
+                head_parts.append(take)
+                head_len += len(take)
+    head_text = b"".join(head_parts).decode("utf-8", errors="replace")
+    return parse_original_source_meta(head_text), f"sha256:{hasher.hexdigest()}"
+
+
 def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
     """Scan raw/ sources and correlate live SHA-256 with stored wiki_ingest runs."""
     if app.mode != "wiki":
@@ -730,6 +786,10 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
         }
 
     outcomes = source_outcomes(app.workspace_root, app.store)
+    with app._raw_board_cache_lock:
+        cache_snapshot = dict(app._raw_board_cache)
+    new_cache_entries: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any] | None, str]] = {}
+    seen_rels: set[str] = set()
     items: list[dict[str, Any]] = []
     for dirpath, dirnames, filenames in os.walk(raw_dir, followlinks=False):
         cur = Path(dirpath)
@@ -742,12 +802,19 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                 continue
             rel = fpath.relative_to(app.workspace_root).as_posix()
             try:
-                if not fpath.is_file():
+                info = fpath.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
                     continue
-                with fpath.open("rb") as stream:
-                    meta = parse_original_source_meta(stream.read(24000).decode("utf-8", errors="replace"))
-                live_sha = file_digest(fpath)
-                size = fpath.stat().st_size
+                stat_key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                cached = cache_snapshot.get(rel)
+                if cached is not None and cached[0] == stat_key:
+                    _, cached_meta, live_sha = cached
+                    meta = dict(cached_meta) if cached_meta is not None else None
+                else:
+                    meta, live_sha = _read_raw_meta_and_digest(fpath)
+                    new_cache_entries[rel] = (stat_key, dict(meta) if meta is not None else None, live_sha)
+                size = info.st_size
+                seen_rels.add(rel)
             except OSError:
                 continue
 
@@ -778,6 +845,13 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
                     "omittedUnits": receipt.get("omittedUnits", 0),
                 }
             )
+
+    with app._raw_board_cache_lock:
+        if new_cache_entries:
+            app._raw_board_cache.update(new_cache_entries)
+        stale_rels = [key for key in app._raw_board_cache if key not in seen_rels]
+        for key in stale_rels:
+            app._raw_board_cache.pop(key, None)
 
     total = len(items)
     certified_count = sum(1 for item in items if item["status"] == "certified")
@@ -952,6 +1026,14 @@ class StudioServerApp:
         self._conv_locks_guard = threading.Lock()
         self._outlook_factory = outlook_factory
         self._outlook_lock = threading.Lock()
+        self._raw_board_cache_lock = threading.Lock()
+        self._raw_board_cache: dict[
+            str, tuple[tuple[int, int, int, int, int], dict[str, Any] | None, str]
+        ] = {}
+
+    def invalidate_raw_board_cache(self) -> None:
+        with self._raw_board_cache_lock:
+            self._raw_board_cache.clear()
 
     def create_outlook_service(self) -> OutlookMailService:
         if self._outlook_factory is not None:
@@ -1211,18 +1293,31 @@ def _make_handler(app: StudioServerApp):
                 except ValueError as exc:
                     return self._send_json({"error": str(exc)}, code=400)
                 return self._send_json(page)
-            if route in {"/api/v2/files/read", "/api/v2/files/raw"}:
+            if route in {"/api/v2/files/read", "/api/v2/files/raw", "/api/v2/files/relations"}:
                 qs = parse_qs(parsed_url.query)
                 rel_path = (qs.get("path") or [""])[0].strip()
                 if not rel_path:
                     return self._send_json({"error": "path query parameter is required"}, code=400)
                 if route.endswith("/raw"):
                     return self._send_raw(rel_path, qs.get("download") == ["1"])
+                if route.endswith("/relations"):
+                    try:
+                        return self._send_json(_read_document_relations(app, rel_path))
+                    except FileNotFoundError as exc:
+                        return self._send_json({"error": str(exc)}, code=404)
+                    except (ValueError, OSError) as exc:
+                        return self._send_json({"error": str(exc)}, code=400)
                 try:
                     value = qs.get("focusOffset", ["0"])[0]
                     if not re.fullmatch(r"[0-9]{1,7}", value) or int(value) > _MAX_FILE_BYTES:
                         raise ValueError("Invalid focusOffset")
-                    document = _read_document(app, rel_path, focus_offset=int(value))
+                    include_relations = qs.get("relations", ["1"])[0] != "0"
+                    document = _read_document(
+                        app,
+                        rel_path,
+                        focus_offset=int(value),
+                        include_relations=include_relations,
+                    )
                 except FileNotFoundError as exc:
                     return self._send_json({"error": str(exc)}, code=404)
                 except (ValueError, OSError) as exc:
@@ -1573,11 +1668,13 @@ def _make_handler(app: StudioServerApp):
                         batch = route.endswith("/upload-batch")
                         result = (_upload_batch if batch else _import_folder)(app.workspace_root, body)
                         if result["uploaded" if batch else "imported"]:
+                            app.invalidate_raw_board_cache()
                             _refresh_after_intake(app.workspace_root, result)
                         return self._send_json(result)
                     dedupe = _bool_option(body, "dedupeByHash", default=False)
                     result = _upload_file(app.workspace_root, body, dedupe)
                     if not result.get("skipped"):
+                        app.invalidate_raw_board_cache()
                         _refresh_after_intake(app.workspace_root, result)
                 except (OSError, ValueError) as exc:
                     return self._send_json({"error": str(exc)}, code=400)
@@ -1589,6 +1686,7 @@ def _make_handler(app: StudioServerApp):
                 body = self._read_json_body()
                 if body is None:
                     return
+                app.invalidate_raw_board_cache()
                 return self._handle_conversation_promote(conv_id, body)
             if route == "/api/v2/lint/run":
                 body = self._read_json_body()
@@ -1746,6 +1844,7 @@ def _make_handler(app: StudioServerApp):
                 payload["exportedPaths"] = exported_rel
                 payload["exportedByKey"] = exported_rel_by_key
                 if payload["exported"] > 0:
+                    app.invalidate_raw_board_cache()
                     if stream_mode:
                         self._send_sse_event("phase", {"phase": "indexing", "message": "검색 색인 갱신 중…"})
                     _refresh_after_intake(app.workspace_root, payload)

@@ -16,6 +16,7 @@ import re
 import sqlite3
 import stat
 import sys
+import threading
 from typing import Any, Callable
 import unicodedata
 
@@ -51,6 +52,22 @@ _INDEX_SPECS = (
     ("wiki_index", "vault_wiki_fts"),
     ("raw_index", "vault_raw_fts"),
 )
+
+
+def _extract_raw_link_targets(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    md_targets: dict[str, None] = {}
+    if "](" in text:
+        for match in _MD_LINK_RE.finditer(text):
+            target = match.group(1).strip()
+            if target and not target.startswith(("http://", "https://", "mailto:")):
+                md_targets.setdefault(target, None)
+    wiki_targets: dict[str, None] = {}
+    if "[[" in text:
+        for match in _WIKI_LINK_RE.finditer(text):
+            target = match.group(1).strip()
+            if target:
+                wiki_targets.setdefault(target, None)
+    return tuple(md_targets), tuple(wiki_targets)
 
 
 def _linked(path: Path) -> bool:
@@ -261,7 +278,16 @@ class WikiBootstrapBinding:
         }
 
     @classmethod
-    def probe_onnx_status(cls, workspace_root: Path, *, mode="wiki") -> dict[str, Any]:
+    def probe_onnx_status(
+        cls,
+        workspace_root: Path,
+        *,
+        mode: str = "wiki",
+        wiki_health: dict[str, Any] | None = None,
+        engine: Any = None,
+        inventory: DocumentInventory | None = None,
+        extra_current_cache: dict[tuple[str, tuple[str, str]], bool] | None = None,
+    ) -> dict[str, Any]:
         """Non-throwing read-only probe of ONNX packages, model config, files, and vector cohort."""
         packages = cls._probe_packages()
         status = {
@@ -304,7 +330,7 @@ class WikiBootstrapBinding:
             model_present = Path(model_path).is_file() and Path(tokenizer_path).is_file()
             status["modelPresent"] = model_present
             with closing(mod.open_index(workspace_root)) as conn:
-                info = mod.lightweight_health(workspace_root, conn)
+                info = wiki_health if wiki_health is not None else mod.lightweight_health(workspace_root, conn)
                 only_extra = not info.get("semantic_vectors") and not mod.count_semantic_chunks(conn)
                 cohorts = {tuple(row) for row in conn.execute(
                     "SELECT DISTINCT model_identity, tokenizer_identity, preprocessing_identity "
@@ -333,7 +359,15 @@ class WikiBootstrapBinding:
                     with closing(mod.open_index(workspace_root)) as conn:
                         status["passages"] = passage_status(conn, provider)
                 expected = (provider.model_identity, provider.tokenizer_identity, provider.preprocessing_identity)
-                extra = extra_status(workspace_root, provider, only_extra=only_extra, mode=mode)
+                extra = extra_status(
+                    workspace_root,
+                    provider,
+                    only_extra=only_extra,
+                    mode=mode,
+                    engine=engine,
+                    inventory=inventory,
+                    current_cache=extra_current_cache,
+                )
                 status["extra"] = extra
                 if extra.get("overflow"):
                     main = status["passages"]
@@ -429,6 +463,10 @@ class UnifiedRetrieval:
         if profile is not None and profile not in PROFILES:
             raise ValueError("Unknown local search profile")
         self.profile = profile
+        self._graph_cache_lock = threading.Lock()
+        self._graph_file_cache: dict[
+            str, tuple[tuple[int, int, int, int, int], str, tuple[str, ...], tuple[str, ...]]
+        ] = {}
 
     def search_profile(self) -> dict:
         if self.profile or self.mode == "project":
@@ -484,22 +522,36 @@ class UnifiedRetrieval:
             return True
         return False
 
-    def inventory(self) -> DocumentInventory:
+    def inventory(self, *, scope: str = "all") -> DocumentInventory:
         found: dict[str, Path] = {}
         if self.mode == "wiki":
-            roots = [self.workspace_root / "wiki", self.workspace_root / "raw"]
-            singles = [self.workspace_root / "AGENTS.md"]
+            if scope == "wiki":
+                roots = [self.workspace_root / "wiki"]
+                singles = []
+            elif scope == "raw":
+                roots = [self.workspace_root / "raw"]
+                singles = []
+            else:
+                roots = [self.workspace_root / "wiki", self.workspace_root / "raw"]
+                singles = [self.workspace_root / "AGENTS.md"]
         else:
-            roots = [
-                self.workspace_root / "wiki",
-                self.workspace_root / "docs",
-                self.workspace_root / ".agents" / "skills",
-            ]
-            singles = [
-                self.workspace_root / "AGENTS.md",
-                self.workspace_root / "README.md",
-                self.workspace_root / "README.ko.md",
-            ]
+            if scope == "wiki":
+                roots = [self.workspace_root / "wiki"]
+                singles = []
+            elif scope == "raw":
+                roots = []
+                singles = []
+            else:
+                roots = [
+                    self.workspace_root / "wiki",
+                    self.workspace_root / "docs",
+                    self.workspace_root / ".agents" / "skills",
+                ]
+                singles = [
+                    self.workspace_root / "AGENTS.md",
+                    self.workspace_root / "README.md",
+                    self.workspace_root / "README.ko.md",
+                ]
         for single in singles:
             if self._is_safe_regular_file(single):
                 rel = single.relative_to(self.workspace_root).as_posix()
@@ -697,9 +749,12 @@ class UnifiedRetrieval:
         profile = self.search_profile()
         policy = PROFILES[profile["id"]]
         trace = {"searchProfile": profile["id"], "searchProfileLabel": profile["label"]}
-        inv = self._request_inventory(inventory)
-        if scope != "all":
-            inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
+        if inventory is None:
+            inv = self.inventory(scope=scope)
+        else:
+            inv = self._request_inventory(inventory)
+            if scope != "all":
+                inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
             return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
         # The length penalty is for competition among many partial matches.
@@ -969,15 +1024,18 @@ class UnifiedRetrieval:
         }
         return SearchResult(candidates=candidates, limited=limited, warnings=warnings, metadata=meta)
 
-    def _resolve_outbound_links(self, relative: str, text: str, inv: DocumentInventory) -> list[str]:
+    def _resolve_raw_link_targets(
+        self,
+        relative: str,
+        md_targets: tuple[str, ...],
+        wiki_targets: tuple[str, ...],
+        inv: DocumentInventory,
+    ) -> list[str]:
         found: list[str] = []
         seen: set[str] = set()
         current_dir = PurePosixPath(relative).parent
 
-        for match in _MD_LINK_RE.finditer(text):
-            target = match.group(1).strip()
-            if not target or target.startswith(("http://", "https://", "mailto:")):
-                continue
+        for target in md_targets:
             joined = PurePosixPath(current_dir, target)
             parts: list[str] = []
             for part in joined.parts:
@@ -993,12 +1051,7 @@ class UnifiedRetrieval:
                 seen.add(candidate)
                 found.append(candidate)
 
-        if "[[" not in text:
-            return found
-        for match in _WIKI_LINK_RE.finditer(text):
-            target = match.group(1).strip()
-            if not target:
-                continue
+        for target in wiki_targets:
             if target in inv:
                 candidate = target
             elif f"{target}.md" in inv:
@@ -1011,10 +1064,15 @@ class UnifiedRetrieval:
 
         return found
 
+    def _resolve_outbound_links(self, relative: str, text: str, inv: DocumentInventory) -> list[str]:
+        md_targets, wiki_targets = _extract_raw_link_targets(text)
+        return self._resolve_raw_link_targets(relative, md_targets, wiki_targets, inv)
+
     def read_document(
         self, relative_path: str, *, offset: int = 0, limit: int = 10000,
         focus_query: str = "", focus_hint: str | PassageRef = "",
         inventory: DocumentInventory | None = None,
+        resolve_links: bool = True,
     ) -> ReadReceipt:
         norm = str(relative_path).replace("\\", "/").lstrip("/")
         if not self._admitted_relatives_for_path(norm):
@@ -1048,7 +1106,7 @@ class UnifiedRetrieval:
         excerpt = text[safe_offset : safe_offset + safe_limit]
         excerpt_sha256 = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
         links = []
-        if "[[" in text or "](" in text:
+        if resolve_links and ("[[" in text or "](" in text):
             inv = self._request_inventory(inventory)
             links = [
                 target for target in self._resolve_outbound_links(norm, text, inv)
@@ -1097,16 +1155,28 @@ class UnifiedRetrieval:
         text, status = self.verified_receipt_text(receipt)
         return text is not None, status
 
-    def _document_digest(self, path: Path) -> str:
+    def _document_digest(self, path: Path, cache: dict[Path, str] | None = None) -> str:
+        if cache is not None and path in cache:
+            return cache[path]
         if not self._is_safe_regular_file(path):
             raise ValueError("Document is no longer safe to fingerprint")
         with path.open("rb") as stream:
             data = stream.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise ValueError("Document grew during fingerprinting")
-        return hashlib.sha256(data).hexdigest()
+        digest = hashlib.sha256(data).hexdigest()
+        if cache is not None:
+            cache[path] = digest
+        return digest
 
-    def _index_status(self, name: str, inv: Mapping[str, Path]) -> dict[str, Any]:
+    def _index_status(
+        self,
+        name: str,
+        inv: Mapping[str, Path],
+        *,
+        digest_cache: dict[Path, str] | None = None,
+        health_out: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         db_path = self.workspace_root / "state" / f"{name}.sqlite"
         record = {"name": name, "state": "missing", "fts": False, "rows": 0}
         if not db_path.exists():
@@ -1127,6 +1197,8 @@ class UnifiedRetrieval:
                         return {**record, "state": "unchecked"}
                     conn.row_factory = sqlite3.Row
                     info = mod.lightweight_health(self.workspace_root, conn)
+                    if health_out is not None and name == "wiki_index":
+                        health_out["wiki_index"] = info
                     record["rows"] = info["pages"]
                     current = info["state"] == "ready" and fts_rows == info["chunks"]
                 elif table == "raw_chunk_fts":
@@ -1137,10 +1209,10 @@ class UnifiedRetrieval:
                     live = {}
                     for path, file in inv.items():
                         if path.startswith("raw/"):
-                            stat = file.stat()
-                            live[path] = (stat.st_size, stat.st_mtime_ns)
+                            stat_info = file.stat()
+                            live[path] = (stat_info.st_size, stat_info.st_mtime_ns)
                             if _WINDOWS:
-                                live[path] += (self._document_digest(file),)
+                                live[path] += (self._document_digest(file, digest_cache),)
                     chunks = conn.execute("SELECT count(*) FROM raw_chunks").fetchone()[0]
                     current = live == indexed and fts_rows == chunks
                 elif table == "document_fts" and "stamp" in {
@@ -1151,11 +1223,17 @@ class UnifiedRetrieval:
                     current = indexed.keys() == inv.keys() and fts_rows == len(indexed)
                     if current:
                         for path, file in inv.items():
-                            stat = file.stat()
+                            stat_info = file.stat()
                             # Mirror StudioIndex._stamp without importing the standalone dashboard.
-                            stamp = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+                            stamp = [
+                                stat_info.st_dev,
+                                stat_info.st_ino,
+                                stat_info.st_size,
+                                stat_info.st_mtime_ns,
+                                stat_info.st_ctime_ns,
+                            ]
                             if _WINDOWS:
-                                stamp.append(self._document_digest(file))
+                                stamp.append(self._document_digest(file, digest_cache))
                             if json.loads(indexed[path]) != stamp:
                                 current = False
                                 break
@@ -1170,7 +1248,13 @@ class UnifiedRetrieval:
     def get_retrieval_status(self) -> dict:
         """Read-only probe of local SQLite retrieval indexes, ONNX vectors, and document inventory."""
         inv = self.inventory()
-        indexes = [self._index_status(name, inv) for name, _ in _INDEX_SPECS]
+        digest_cache: dict[Path, str] = {}
+        health_out: dict[str, Any] = {}
+        extra_current_cache: dict[tuple[str, tuple[str, str]], bool] = {}
+        indexes = [
+            self._index_status(name, inv, digest_cache=digest_cache, health_out=health_out)
+            for name, _ in _INDEX_SPECS
+        ]
         states = {entry["state"] for entry in indexes}
         overall = next(state for state in ("current", "stale", "error", "unchecked", "unsupported", "missing")
                        if state in states)
@@ -1189,13 +1273,20 @@ class UnifiedRetrieval:
                 "reason": None,
             }
         else:
-            onnx_status = WikiBootstrapBinding.probe_onnx_status(self.workspace_root, mode=self.mode)
+            onnx_status = WikiBootstrapBinding.probe_onnx_status(
+                self.workspace_root,
+                mode=self.mode,
+                wiki_health=health_out.get("wiki_index"),
+                engine=self,
+                inventory=inv,
+                extra_current_cache=extra_current_cache,
+            )
 
         return {
             "mode": self.mode,
             "root": str(self.workspace_root),
             "inventoryDocs": len(inv),
-            "vectorCoverage": vector_coverage(self, inv, onnx_status),
+            "vectorCoverage": vector_coverage(self, inv, onnx_status, current_cache=extra_current_cache),
             "searchProfile": self.search_profile(),
             "sqlite": {
                 "state": overall,
@@ -1220,23 +1311,56 @@ class UnifiedRetrieval:
         nodes_map: dict[str, dict] = {}
         edges: list[dict] = []
         seen_edges: set[tuple[str, str]] = set()
+        new_cache_entries: dict[
+            str, tuple[tuple[int, int, int, int, int], str, tuple[str, ...], tuple[str, ...]]
+        ] = {}
+        with self._graph_cache_lock:
+            cache_snapshot = dict(self._graph_file_cache)
+        custom_link_resolver = "_resolve_outbound_links" in self.__dict__
 
         for rel in rel_paths:
             fpath = inv[rel]
             if not self._is_safe_regular_file(fpath):
                 continue
             try:
-                raw = fpath.read_bytes()
-                if len(raw) > MAX_FILE_BYTES:
-                    continue
-                text = raw.decode("utf-8", errors="replace")
+                info = fpath.stat(follow_symlinks=False)
             except OSError:
                 continue
-            title = _extract_title(text, fpath.stem)
+            stat_key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            cached = cache_snapshot.get(rel)
+            if cached is not None and cached[0] == stat_key:
+                _, title, md_targets, wiki_targets = cached
+                outbound = self._resolve_raw_link_targets(rel, md_targets, wiki_targets, inv)
+            else:
+                try:
+                    with fpath.open("rb") as stream:
+                        fd_info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(fd_info.st_mode) or fd_info.st_size > MAX_FILE_BYTES:
+                            continue
+                        raw = stream.read(MAX_FILE_BYTES + 1)
+                    if len(raw) > MAX_FILE_BYTES:
+                        continue
+                    text = raw.decode("utf-8", errors="replace")
+                except OSError:
+                    continue
+                stat_key = (
+                    fd_info.st_dev,
+                    fd_info.st_ino,
+                    fd_info.st_size,
+                    fd_info.st_mtime_ns,
+                    fd_info.st_ctime_ns,
+                )
+                title = _extract_title(text, fpath.stem)
+                md_targets, wiki_targets = _extract_raw_link_targets(text)
+                if custom_link_resolver:
+                    outbound = self._resolve_outbound_links(rel, text, inv)
+                else:
+                    outbound = self._resolve_raw_link_targets(rel, md_targets, wiki_targets, inv)
+                new_cache_entries[rel] = (stat_key, title, md_targets, wiki_targets)
+
             group = rel.split("/", 1)[0] if "/" in rel else "root"
             nodes_map[rel] = {"id": rel, "title": title, "group": group, "degree": 0}
 
-            outbound = self._resolve_outbound_links(rel, text, inv)
             for target in outbound:
                 if target not in selected or target == rel:
                     continue
@@ -1245,6 +1369,14 @@ class UnifiedRetrieval:
                     continue
                 seen_edges.add(pair)
                 edges.append({"source": rel, "target": target})
+
+        with self._graph_cache_lock:
+            if new_cache_entries:
+                self._graph_file_cache.update(new_cache_entries)
+            if inventory is None:
+                stale_keys = [key for key in self._graph_file_cache if key not in inv]
+                for key in stale_keys:
+                    self._graph_file_cache.pop(key, None)
 
         # A discovered target may have disappeared or become unsafe before its read.
         edges = [edge for edge in edges if edge["target"] in nodes_map]

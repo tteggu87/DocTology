@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
@@ -11,7 +11,7 @@ superseded_by: N/A
 
 - [Studio-v2.bat](../../Studio-v2.bat) starts the [source launcher](../../scripts/run_studio.py) on a free port. The [browser](../../studio/web/app.js) starts with `GET /api/v2/session` and supports older servers through health and graph discovery. [Windows startup verification](../../.github/workflows/studio-windows-startup.yml) drives the actual BAT and Edge.
 
-- [Studio v2 API](../../studio/api/server.py) provides local model controls at `POST /api/v2/llm/reasoning`, stops pre-publication work at `POST /api/v2/ingest/cancel` and resumes a stopped run at `POST /api/v2/ingest/resume/stream` without a review decision. [Wiki file and health actions](../../studio/web/app.js) require explicit user initiation. The ONNX settings use `POST /api/v2/onnx/reindex` for both first-time setup and subsequent rebuilds.
+- [Studio v2 API](../../studio/api/server.py) provides fast single-file Markdown reads at `GET /api/v2/files/read?relations=0` with deferred link lookup at `GET /api/v2/files/relations`, local model controls at `POST /api/v2/llm/reasoning`, stops pre-publication work at `POST /api/v2/ingest/cancel` and resumes a stopped run at `POST /api/v2/ingest/resume/stream` without a review decision. [Wiki file and health actions](../../studio/web/app.js) require explicit user initiation. The ONNX settings use `POST /api/v2/onnx/reindex` for both first-time setup and subsequent rebuilds.
 
 - [Desktop host](../../desktop/src/main.rs) selects a workspace and starts [Studio](../../studio/__main__.py) with `--desktop` on an ephemeral loopback port. The [root Windows BAT](../../Build-Studio-Windows.bat) invokes the [Windows driver](../../packaging/build_windows.py) to create an NSIS installer from the verified [sidecar bundle](../../packaging/build_backend.py). The [Windows workflow](../../.github/workflows/studio-windows.yml) uses its `--ci` option to add MSI and then tests the NSIS installation. [Model comparison](../../scripts/compare_studio_models.py) evaluates local configurations in two temporary snapshots.
 

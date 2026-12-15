@@ -1042,6 +1042,16 @@ function renderRelations(relations) {
   }
 }
 
+async function loadDocumentRelations(relPath, request) {
+  try {
+    const data = await apiGet(`/api/v2/files/relations?path=${encodeURIComponent(relPath)}`);
+    if (request !== documentRequest) return;
+    renderRelations(data?.relations);
+  } catch {
+    // Keep the already-rendered document intact if relation lookup fails.
+  }
+}
+
 async function openDocument(relPath, heading = "", expectedHash = "", highlightExcerpt = "", preferOriginal = false, receipt = null) {
   const request = ++documentRequest;
   state.activeDocPath = relPath;
@@ -1071,7 +1081,7 @@ async function openDocument(relPath, heading = "", expectedHash = "", highlightE
 
   try {
     const focus = Number.isSafeInteger(receipt?.offset) && receipt.offset >= 0 ? "&focusOffset=" + receipt.offset : "";
-    const doc = await apiGet(`/api/v2/files/read?path=${encodeURIComponent(relPath)}${focus}`);
+    const doc = await apiGet(`/api/v2/files/read?path=${encodeURIComponent(relPath)}${focus}&relations=0`);
     if (request !== documentRequest) return;
     $("doc-placeholder").hidden = true;
     $("doc-title").textContent = doc.title || relPath.split("/").pop();
@@ -1085,7 +1095,11 @@ async function openDocument(relPath, heading = "", expectedHash = "", highlightE
     $("doc-sha").title = "SHA-256 " + (doc.sha256 || "");
     $("doc-sha").classList.toggle("hidden", !doc.sha256);
     $("doc-viewer").textContent = doc.content ?? "";
-    renderRelations(doc.relations);
+    if (doc.relations) {
+      renderRelations(doc.relations);
+    } else {
+      loadDocumentRelations(doc.path || relPath, request);
+    }
     $("doc-rendered").replaceChildren(renderMarkdownDom(doc.content, {
       knownPaths: knownPathSet(), sourcePath: doc.path, onOpenPath: openDocument
     }));

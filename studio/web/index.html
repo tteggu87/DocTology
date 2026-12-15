@@ -228,11 +228,13 @@
               <div id="ingest-stream-status" class="ingest-progress hidden" role="status"></div>
               <span id="loom-summary" role="status">원문 선택 대기</span>
             </div>
-            <button id="stop-ingest-btn" type="button" class="btn-danger" hidden>작업 중단</button>
-            <button id="continue-ingest-btn" type="button" class="btn-primary" hidden>이어서 작업</button>
-            <div class="deck-view-toggle" role="group" aria-label="진행 상황 보기">
-              <button id="deck-mode-btn" type="button" aria-pressed="true" aria-controls="ingest-command-deck">관제 데크 <span>(DAG + 칸반)</span></button>
-              <button id="loom-mode-btn" type="button" aria-pressed="false" aria-controls="ingest-loom-stage">Loom</button>
+            <div class="deck-controls">
+              <button id="stop-ingest-btn" type="button" class="btn-danger" hidden>작업 중단</button>
+              <button id="continue-ingest-btn" type="button" class="btn-primary" hidden>이어서 작업</button>
+              <div class="deck-view-toggle" role="group" aria-label="진행 상황 보기">
+                <button id="deck-mode-btn" type="button" aria-pressed="true" aria-controls="ingest-command-deck">관제 데크 <span>(DAG + 칸반)</span></button>
+                <button id="loom-mode-btn" type="button" aria-pressed="false" aria-controls="ingest-loom-stage">Loom</button>
+              </div>
             </div>
           </header>
           <section id="ingest-command-deck" class="command-deck" aria-label="관제 데크">

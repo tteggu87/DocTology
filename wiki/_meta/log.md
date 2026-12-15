@@ -2,10 +2,12 @@
 title: DocTology maintenance log
 type: meta
 status: active
-updated: 2026-12-14
+updated: 2026-12-15
 ---
 
 # Maintenance log
+
+- 2026-12-15 — Optimized [Studio v2 document reading and retrieval hot paths](../../studio/api/server.py): `/api/v2/files/read?relations=0` now reads only the selected Markdown file (skipping full inventory walks and 200-file graph rebuilds) while `/api/v2/files/relations` loads relation chips asynchronously in [app.js](../../studio/web/app.js); [UnifiedRetrieval](../../studio/core/retrieval.py) added stat-keyed per-file graph link parsing cache, scoped `inventory(scope=...)`, and per-request Windows digest/health deduplication across [extra_index.py](../../studio/core/extra_index.py); [WikiIngestGraph](../../studio/graphs/ingest_graph.py) shares one wiki-only snapshot per run with bounded lexical candidate scans (`max_scan_files=48`); and `_build_raw_source_board` performs single-pass hashing with stat caching. Verified with [test_studio_v2_read_performance.py](../../tests/test_studio_v2_read_performance.py).
 
 - 2026-12-14 — [Studio v2 ingest](../../studio/graphs/ingest_graph.py) now sends pending units straight to parallel drafts and uses lexical wiki candidates only. This supersedes the [Phase 1–2.5 preflight design](../../docs/reviews/2026-12-14-ingest-onnx-retrieval.md). Chat, manual reindex progress and post-apply vector refresh remain available. See [current state](../../docs/CURRENT_STATE.md) and the [module map](../../docs/repo-map/MODULES.md).
 

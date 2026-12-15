@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
@@ -11,7 +11,9 @@ superseded_by: N/A
 
 The [Classic Outlook importer](../studio/core/outlook_mail.py) (also exposed via the [standalone CLI](../scripts/outlook_to_markdown.py) and Studio v2's **이메일** tab next to **위키 파일 추가**) lists local stores/folders, previews mail metadata, streams selected mail into `raw/outlook/<folder>/`, isolates individual failures and recovers store-scoped identities from Markdown. [Studio v2](../studio/README.md) displays local images, exempts referenced raw assets from extraction checks, raises default JSON request body limits to 5 MiB, keeps the ingest view's visual and keyboard order aligned, and guards the API settings dialog during saves. Windows COM behavior still needs live verification.
 
-[Studio v2 ingest](../studio/graphs/ingest_graph.py) splits and validates sources, then sends pending units directly to parallel draft workers. Each worker looks up existing wiki pages by heading and filename using lexical search only. Planning and drafting skip ONNX checks, embedding and index updates. [Chat](../studio/graphs/chat_graph.py) still uses configured hybrid search. [Post-apply refresh](../studio/core/retrieval_refresh.py) and [manual reindexing](../studio/core/onnx_config.py) still update vectors. The settings dialog shows live reindex progress and estimated time remaining.
+[Studio v2 ingest](../studio/graphs/ingest_graph.py) splits and validates sources, then sends pending units directly to parallel draft workers. Each worker shares one per-run non-meta wiki inventory snapshot and looks up existing wiki pages by heading and filename using bounded lexical search (`max_scan_files=48`), returning immediately without disk scans when no non-meta wiki pages exist. Planning and drafting skip ONNX checks, embedding and index updates. [Chat](../studio/graphs/chat_graph.py) still uses configured hybrid search. [Post-apply refresh](../studio/core/retrieval_refresh.py) and [manual reindexing](../studio/core/onnx_config.py) still update vectors. The settings dialog shows live reindex progress and estimated time remaining.
+
+[Studio v2 document viewing](../studio/api/server.py) opens Markdown previews in O(1) via `/api/v2/files/read?relations=0` (reading only the selected file without walking the workspace or rebuilding the link graph) and loads link relations asynchronously via `/api/v2/files/relations`. [Knowledge graph parsing](../studio/core/retrieval.py) caches per-file titles and raw link targets by stat tuple while always rechecking file safety and resolving links against the live inventory, [retrieval status](../studio/core/extra_index.py) deduplicates per-request digests and extra-vector checks without relaxing Windows restored-mtime detection, and `_build_raw_source_board` hashes raw files in a single pass with stat-keyed caching.
 
 [Studio v2 chat](../studio/graphs/chat_graph.py) accepts manual reasoning levels for private model aliases. Read documents have turn-local source IDs. An explicit citation still needs a matching excerpt and current file hash. Raw-only wiki workspaces can show direct scan coverage and unverified reads separately from verified citations. Newly saved answers retain that distinction on reopen.
 

@@ -227,7 +227,16 @@ def extra_blocks(conn, provider, dimensions, block_size, scope):
             yield block
 
 
-def extra_status(root, provider, *, only_extra=False, mode="wiki"):
+def _cached_current(engine, inv, rel, source, current_cache):
+    if current_cache is None:
+        return _current(engine, inv, rel, source)
+    key = (rel, source)
+    if key not in current_cache:
+        current_cache[key] = _current(engine, inv, rel, source)
+    return current_cache[key]
+
+
+def extra_status(root, provider, *, only_extra=False, mode="wiki", engine=None, inventory=None, current_cache=None):
     path = root / "state" / INDEX
     if not path.exists() and not path.is_symlink():
         return {"state": "off"}
@@ -236,10 +245,11 @@ def extra_status(root, provider, *, only_extra=False, mode="wiki"):
             meta = _open_meta(db, provider)
             from studio.core.retrieval import UnifiedRetrieval
             docs, counts = _verified_sources(db, meta)
-            engine = UnifiedRetrieval(root, mode=mode)
-            inv = engine.inventory()
+            if engine is None:
+                engine = UnifiedRetrieval(root, mode=mode)
+            inv = engine.inventory() if inventory is None else inventory
             visible = {p for p in docs if mode == "wiki" or p.startswith("wiki/")}
-            current = {p for p in visible if _current(engine, inv, p, docs[p])}
+            current = {p for p in visible if _cached_current(engine, inv, p, docs[p], current_cache)}
             # Metadata probes never materialize primary bodies or vectors. If
             # this is the only lane, verify that it can actually serve results.
             if only_extra:
@@ -252,7 +262,7 @@ def extra_status(root, provider, *, only_extra=False, mode="wiki"):
         return {"state": "stale"}
 
 
-def vector_coverage(engine, inv, status):
+def vector_coverage(engine, inv, status, *, current_cache=None):
     """Report documents separately from vectors. Do not return file names or contents."""
     from studio.core.retrieval import WikiBootstrapBinding
 
@@ -290,7 +300,7 @@ def vector_coverage(engine, inv, status):
             exclusions["instructions"] += 1
         elif not _eligible(rel):
             exclusions["other"] += 1
-        elif rel in primary or (rel in extra and _current(engine, inv, rel, extra[rel])):
+        elif rel in primary or (rel in extra and _cached_current(engine, inv, rel, extra[rel], current_cache)):
             eligible.add(rel)
             indexed.add(rel)
         else:

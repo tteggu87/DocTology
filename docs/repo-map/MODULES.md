@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-14
+last_updated: 2026-12-15
 superseded_by: N/A
 ---
 
@@ -9,7 +9,7 @@ superseded_by: N/A
 
 - [Outlook mail import](../../studio/core/outlook_mail.py) connects to Windows Classic Outlook via thread-safe MAPI COM, previews folder mail metadata, rewrites `cid:` images into `assets/`, applies StoreID-scoped deduplication and optional OCR, and backs both Studio v2's **이메일** tab in [the server](../../studio/api/server.py) and the [CLI shim](../../scripts/outlook_to_markdown.py).
 
-- [Ingest planning](../../studio/graphs/ingest_graph.py) checks source hashes and dispatches unfinished units to parallel drafts. Drafts set `lexical_only=True` on [wiki search](../../studio/core/retrieval.py). [Chat](../../studio/graphs/chat_graph.py) retains the default [semantic search](../../studio/core/vector_search.py) alongside lexical results. [Retrieval refresh](../../studio/core/retrieval_refresh.py) runs after apply or on request and reports primary, passage and supplemental progress to [ONNX settings](../../studio/core/onnx_config.py) during manual rebuilds.
+- [Ingest planning](../../studio/graphs/ingest_graph.py) checks source hashes, primes one shared wiki-only inventory snapshot per run, and dispatches unfinished units to parallel drafts. Drafts set `lexical_only=True` and `max_scan_files=48` on [wiki search](../../studio/core/retrieval.py), which also caches per-file graph link parsing by stat tuple and deduplicates per-request status digests across [extra_index.py](../../studio/core/extra_index.py). [Chat](../../studio/graphs/chat_graph.py) retains the default [semantic search](../../studio/core/vector_search.py) alongside lexical results. [Retrieval refresh](../../studio/core/retrieval_refresh.py) runs after apply or on request and reports primary, passage and supplemental progress to [ONNX settings](../../studio/core/onnx_config.py) during manual rebuilds.
 
 - [Document stamps](../../runtime/wiki_dashboard_index.py) retain the five metadata fields and append a Windows-only SHA-256 digest. [Studio v2](../../studio/core/retrieval.py) checks the same format. [Raw indexing](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py) compares source checksums on Windows and verifies the final manifest before commit.
 

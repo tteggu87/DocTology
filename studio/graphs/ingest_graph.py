@@ -40,7 +40,7 @@ from studio.core.gates import (
 from studio.core.incremental import manifest_units, reusable_units
 from studio.core.llm import LLMClient, LLMMessage, LLMRequest
 from studio.core.meta_sync import sync_wiki_meta
-from studio.core.retrieval import UnifiedRetrieval
+from studio.core.retrieval import DocumentInventory, UnifiedRetrieval
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
@@ -275,6 +275,7 @@ class WikiIngestGraph:
         self.max_unit_bytes = max(64, int(max_unit_bytes))
         self.parallelism = max(1, min(8, int(parallelism)))
         self._slot_pools: dict[str, queue.Queue[int]] = {}
+        self._run_wiki_snapshots: dict[str, tuple[UnifiedRetrieval, DocumentInventory]] = {}
         self._slot_lock = threading.Lock()
         self.max_retries = max(0, int(max_retries))
         self.autonomous = bool(autonomous)
@@ -394,6 +395,26 @@ class WikiIngestGraph:
         except (KeyError, ValueError, FileNotFoundError):
             return ""
 
+    def _draft_wiki_snapshot(self, run_id: str) -> tuple[UnifiedRetrieval, DocumentInventory]:
+        """Share a single non-meta wiki inventory across parallel draft workers within a run."""
+        with self._slot_lock:
+            active_run = run_id in self._slot_pools
+            cached = self._run_wiki_snapshots.get(run_id)
+        if cached is not None:
+            return cached
+        retrieval = UnifiedRetrieval(self.workspace_root, mode="wiki")
+        wiki_inv = retrieval.inventory(scope="wiki")
+        topic_inv = DocumentInventory(
+            retrieval,
+            {rel: path for rel, path in wiki_inv.items() if rel.startswith("wiki/") and not rel.startswith("wiki/_meta/")},
+        )
+        snapshot = (retrieval, topic_inv)
+        if active_run:
+            with self._slot_lock:
+                if run_id in self._slot_pools:
+                    return self._run_wiki_snapshots.setdefault(run_id, snapshot)
+        return snapshot
+
     def _draft_single_unit(
         self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str | None = None,
     ) -> tuple[UnitMapping, str] | None:
@@ -418,9 +439,15 @@ class WikiIngestGraph:
         )
         existing_candidates: list[str] = []
         try:
+            retrieval, topic_inv = self._draft_wiki_snapshot(run_id)
             query_hint = f"{unit.heading_path} {Path(unit.source_path).stem}".strip()
-            search_res = UnifiedRetrieval(self.workspace_root, mode="wiki").search(
-                query_hint, limit=3, scope="wiki", lexical_only=True,
+            search_res = retrieval.search(
+                query_hint,
+                limit=3,
+                scope="wiki",
+                lexical_only=True,
+                max_scan_files=48,
+                inventory=topic_inv,
             )
             for cand in search_res.candidates:
                 if cand.path.startswith("wiki/") and not cand.path.startswith("wiki/_meta/"):
@@ -950,6 +977,11 @@ class WikiIngestGraph:
         pending = [u for u in (lg.get("planned_units") or []) if str(u["unitId"]) not in completed]
         if not pending or self.controls.requested(lg["run_id"]):
             return "reconcile_conflicts"
+        # Prime the shared wiki-only snapshot once on the coordinator thread before worker fan-out.
+        try:
+            self._draft_wiki_snapshot(lg["run_id"])
+        except Exception:
+            pass
         return [
             Send(
                 "draft_unit",
@@ -1535,6 +1567,7 @@ class WikiIngestGraph:
         finally:
             with self._slot_lock:
                 self._slot_pools.pop(rid)
+                self._run_wiki_snapshots.pop(rid, None)
 
     def start_stream(
         self,
