@@ -1,0 +1,13 @@
+# Optional. Copy to intelligence/policies/lessons.yaml to surface path-scoped verified lessons.
+metadata:
+  status: Active
+  purpose: Path-scoped verified lessons surfaced only when matching paths are touched.
+
+lessons:
+  - id: verify-target-hash-before-merge
+    scope: domain
+    paths: ["src/merge.py", "src/sync/"]
+    rule: "Re-verify the target file hash before writing merged output and preserve external edits on conflict."
+    verified_by: "tests/test_merge.py"
+    source_note: "wiki/analyses/merge-conflict-postmortem.md"
+    status: active

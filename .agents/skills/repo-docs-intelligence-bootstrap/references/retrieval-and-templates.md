@@ -119,6 +119,7 @@ The root AGENTS template routes Fast Path and Full Gate work. Use the
 - [assets/intelligence/handler.template.yaml](../assets/intelligence/handler.template.yaml)
 - [assets/intelligence/policy.template.yaml](../assets/intelligence/policy.template.yaml)
 - [assets/intelligence/harness.template.yaml](../assets/intelligence/harness.template.yaml) provides opt-in checks and benchmark thresholds for `gate`. Copy it to `intelligence/policies/harness.yaml` and adapt it to the project.
+- [assets/intelligence/lessons.template.yaml](../assets/intelligence/lessons.template.yaml) provides optional path-scoped verified lessons surfaced by `orient --paths`, `impact`, and `review-packet`. Copy it to `intelligence/policies/lessons.yaml` and adapt it to the project.
 - [assets/intelligence/capabilities.template.yaml](../assets/intelligence/capabilities.template.yaml)
 - [assets/intelligence/schema.template.sql](../assets/intelligence/schema.template.sql)
 

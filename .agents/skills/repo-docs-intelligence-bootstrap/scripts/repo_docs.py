@@ -96,6 +96,7 @@ SCRIPTS = Path(__file__).resolve().parent
 CHANGED_LIST = "state/repo-docs-changed.txt"
 DEFAULT_RECEIPT = "state/repo_docs_finalize.json"
 DEFAULT_HARNESS = "intelligence/policies/harness.yaml"
+DEFAULT_LESSONS = "intelligence/policies/lessons.yaml"
 DEFAULT_DATABASE = "state/repo_docs_index.sqlite"
 REDACTED = "[REDACTED]"
 TRUNCATION_MARK = "\n...[truncated]...\n"
@@ -679,6 +680,10 @@ def impact_data(root, changed):
 def impact(root, args):
     files = changed_files(root, args.changed_files)
     data = impact_data(root, files)
+    diagnostics = {}
+    matched_lessons = matched_lessons_for_paths(root, files, diagnostics)
+    if matched_lessons is not None:
+        data["matched_lessons"] = matched_lessons
     if args.write_changed_list is not None:
         destination = state_path(root, args.write_changed_list)
         atomic_write(destination, "".join(f"{path}\n" for path in files))
@@ -694,7 +699,7 @@ def impact(root, args):
         ]
     if data.get("impacted_features"):
         actions.insert(0, action("repo_docs.py verify --impacted", "Run checks for affected features.", "[L]"))
-    return "ok", data, {}, actions
+    return "ok", data, diagnostics, actions
 
 
 READING_ORDER = (
@@ -914,6 +919,12 @@ def orient(root, args):
         "retrieval": orient_retrieval(root, args.task, args.search_limit, diagnostics),
         "target_paths_context": target_context(root, args.paths or (), entries, validator),
     }
+    if args.paths:
+        matched_lessons = matched_lessons_for_paths(
+            root, [item["path"] for item in data["target_paths_context"]], diagnostics
+        )
+        if matched_lessons is not None:
+            data["matched_lessons"] = matched_lessons
     next_actions = []
     for path in reading_order:
         absolute_path = str(root / path)
@@ -975,6 +986,7 @@ def trim_orient(envelope, max_chars, compact=False):
         (data, "active_adrs"),
         (data["retrieval"], "results"),
         (data, "active_plans"),
+        (data, "matched_lessons"),
         (data["intelligence_summary"], "files"),
         (envelope, "next_actions"),
         (data, "target_paths_context"),
@@ -982,7 +994,7 @@ def trim_orient(envelope, max_chars, compact=False):
         (data, "entrypoints"),
         (data, "reading_order"),
     ):
-        if trim_prefix(container, key):
+        if key in container and trim_prefix(container, key):
             return
     if not fits():
         envelope["data"] = {}
@@ -1626,8 +1638,101 @@ def verification_digest(payload):
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def verification_evidence(root):
-    """Summarize a complete, unmodified local verification record."""
+def read_lessons(root):
+    """Read and validate optional intelligence/policies/lessons.yaml."""
+    path = in_repo(root, root / DEFAULT_LESSONS)
+    if path is None or not path.is_file():
+        return None, None
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+        data = load_sibling("repo_docs_yaml").parse_simple_yaml(raw)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("Lessons root must be a mapping.")
+        unknown = data.keys() - {"metadata", "lessons"}
+        if unknown:
+            raise ValueError(f"Unknown lessons sections: {', '.join(sorted(unknown))}.")
+        entries = data.get("lessons", [])
+        if entries is None:
+            raise ValueError("lessons section must not be null.")
+        if not isinstance(entries, list):
+            raise ValueError("lessons must be a list of mappings.")
+        allowed = {"id", "scope", "paths", "rule", "verified_by", "source_note", "status"}
+        parsed = []
+        seen_ids = set()
+        for index, entry in enumerate(entries, 1):
+            where = f"lessons[{index}]"
+            if not isinstance(entry, dict) or entry.keys() - allowed:
+                raise ValueError(f"{where} must use supported lesson fields.")
+            lesson_id = entry.get("id")
+            rule = entry.get("rule")
+            if not isinstance(lesson_id, str) or not lesson_id.strip():
+                raise ValueError(f"{where}.id must be a non-empty string.")
+            if lesson_id.strip().casefold() in seen_ids:
+                raise ValueError(f"{where}.id duplicates '{lesson_id.strip()}'.")
+            seen_ids.add(lesson_id.strip().casefold())
+            if not isinstance(rule, str) or not rule.strip():
+                raise ValueError(f"{where}.rule must be a non-empty string.")
+            raw_paths = entry.get("paths")
+            if not isinstance(raw_paths, list) or not raw_paths or any(
+                not isinstance(value, str) or not value.strip() for value in raw_paths
+            ):
+                raise ValueError(f"{where}.paths must be a non-empty list of non-empty strings.")
+            norm_paths = [posixpath.normpath(value.strip().replace("\\", "/")) for value in raw_paths]
+            scope = entry.get("scope", "domain")
+            if scope not in ("invariant", "domain"):
+                raise ValueError(f"{where}.scope must be 'invariant' or 'domain'.")
+            status = entry.get("status", "active")
+            if status not in ("active", "retired"):
+                raise ValueError(f"{where}.status must be 'active' or 'retired'.")
+            item = {
+                "id": lesson_id.strip(),
+                "scope": scope,
+                "paths": norm_paths,
+                "rule": rule.strip(),
+                "status": status,
+            }
+            for optional in ("verified_by", "source_note"):
+                if optional in entry and entry[optional] is not None:
+                    if not isinstance(entry[optional], str) or not entry[optional].strip():
+                        raise ValueError(f"{where}.{optional} must be a non-empty string.")
+                    item[optional] = entry[optional].strip()
+            parsed.append(item)
+        return parsed, None
+    except (OSError, ValueError) as exc:
+        return None, f"Invalid lessons YAML: {exc}"
+
+
+def matched_lessons_for_paths(root, target_paths, diagnostics):
+    """Return active lessons whose paths match target_paths, or None if lessons.yaml is absent/invalid."""
+    entries, warning = read_lessons(root)
+    if warning:
+        diagnostics["lessons_warning"] = warning
+        return None
+    if entries is None:
+        return None
+    normalized = [
+        posixpath.normpath(path.strip().replace("\\", "/"))
+        for path in target_paths if isinstance(path, str) and path.strip()
+    ]
+    if not normalized:
+        return []
+    matched = []
+    for entry in entries:
+        if entry["status"] != "active":
+            continue
+        if any(
+            prefix == "." or path_prefix_matches(target, prefix) or path_prefix_matches(prefix, target)
+            for prefix in entry["paths"] for target in normalized
+        ):
+            record = {key: value for key, value in entry.items() if key != "status"}
+            matched.append(scrub_secrets(record))
+    return matched
+
+
+def read_verification_record(root):
+    """Return the complete, unmodified local verification record or None."""
     try:
         validator = load_sibling("validate_repo_docs_intelligence")
         path = state_path(root, validator.VERIFICATION_PATH)
@@ -1637,20 +1742,30 @@ def verification_evidence(root):
         if payload["status"] not in ("ok", "gate_blocked") or payload["mode"] not in ("impacted", "feature", "all"):
             return None
         if not isinstance(payload["changed_files"], list) or not all(
-            isinstance(path, str) for path in payload["changed_files"]
+            isinstance(item, str) for item in payload["changed_files"]
         ):
             return None
         if datetime.fromisoformat(payload["recorded_at"]).tzinfo is None:
             return None
         checks = payload["checks"]
         if not isinstance(checks, list) or not checks or any(
-            check.get("status") not in ("passed", "failed", "timed_out") for check in checks
+            not isinstance(check, dict) or check.get("status") not in ("passed", "failed", "timed_out")
+            for check in checks
         ):
             return None
         if payload["evidence_digest"] != verification_digest(payload):
             return None
     except (CliError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
         return None
+    return payload
+
+
+def verification_evidence(root):
+    """Summarize a complete, unmodified local verification record."""
+    payload = read_verification_record(root)
+    if payload is None:
+        return None
+    checks = payload["checks"]
     passed = sum(check["status"] == "passed" for check in checks)
     return {
         "status": payload["status"],
@@ -1696,7 +1811,8 @@ def verify(root, args):
     files = changed_files(root, args.changed_files) if args.changed_files or mode == "impacted" else []
     data = {
         "mode": mode, "changed_files": files, "verified": False,
-        "verification_status": "not_run", "selected_checks": [], "checks": [], "blockers": [],
+        "verification_status": "not_run", "selected_checks": [], "checks": [],
+        "regressed_checks": [], "blockers": [],
     }
     diagnostics = {}
     try:
@@ -1737,7 +1853,26 @@ def verify(root, args):
         return "ok", data, diagnostics, []
 
     destination = verification_destination(root, args)
+    prior_record = read_verification_record(root)
+    prior_status = (
+        {
+            check["name"]: check["status"]
+            for check in prior_record["checks"]
+            if isinstance(check.get("name"), str)
+        }
+        if prior_record is not None else {}
+    )
     data["checks"] = [run_harness_check(root, section, check) for section, check in selected]
+    data["regressed_checks"] = [
+        {
+            "name": check["name"],
+            "previous_status": "passed",
+            "current_status": check["status"],
+            "code": check.get("code"),
+        }
+        for check in data["checks"]
+        if prior_status.get(check["name"]) == "passed" and check["status"] != "passed"
+    ]
     data["blockers"] = harness_blockers(data["checks"], source="verify")
     status = "gate_blocked" if data["blockers"] else "ok"
     data["verified"] = not data["blockers"]
@@ -2091,6 +2226,94 @@ def continuation_prompt(state, retry_context):
     return " ".join(parts)
 
 
+def extract_verified_lessons(state):
+    """Extract evidence-backed lessons from resolved blockers and successful human steers."""
+    history = state.get("history", [])
+    audit_log = state.get("audit_log", [])
+    steers_by_round = {}
+    for entry in audit_log:
+        if entry.get("event") == "steer" and entry.get("origin") == "human" and entry.get("note"):
+            steers_by_round[entry.get("round")] = entry["note"]
+
+    lessons = []
+    seen_fps = set()
+    used_steer_keys = set()
+
+    for index, entry in enumerate(history):
+        fp = entry.get("blocker_fingerprint")
+        if not fp or fp in seen_fps:
+            continue
+        resolved_round = None
+        for later in history[index + 1:]:
+            if later.get("blocker_fingerprint") != fp:
+                resolved_round = later.get("round")
+                break
+        if resolved_round is None:
+            continue
+        seen_fps.add(fp)
+        steer_note = None
+        for step_round in range(entry.get("round", 0), resolved_round):
+            if step_round in steers_by_round:
+                steer_note = steers_by_round[step_round]
+                used_steer_keys.add((resolved_round, steer_note))
+                break
+        feature_ids = [item for item in entry.get("feature_ids", []) if isinstance(item, str)]
+        blockers = [item for item in entry.get("blockers", []) if isinstance(item, dict)]
+        scope = "domain" if feature_ids else "invariant"
+        suggested_target = (
+            "intelligence/policies/lessons.yaml" if scope == "domain"
+            else "intelligence/policies/harness.yaml"
+        )
+        if blockers:
+            first = blockers[0]
+            code = first.get("code") or first.get("source") or "blocker"
+            msg = first.get("message") or ""
+            summary = f"{code}: {msg}" if msg else str(code)
+        else:
+            summary = f"Resolved blocker {fp}"
+        lessons.append(scrub_secrets({
+            "scope": scope,
+            "blocker_fingerprint": fp,
+            "resolved_at_round": resolved_round,
+            "summary": output_tail(summary, 200),
+            "steer_note": steer_note,
+            "feature_ids": feature_ids,
+            "suggested_target": suggested_target,
+        }))
+
+    for steer_round, note in sorted(steers_by_round.items(), key=lambda pair: pair[0] if isinstance(pair[0], int) else -1):
+        if not isinstance(steer_round, int):
+            continue
+        resolved_round = None
+        for later in history:
+            if later.get("round", 0) > steer_round and later.get("status") == "ok":
+                resolved_round = later["round"]
+                break
+        if resolved_round is None or (resolved_round, note) in used_steer_keys:
+            continue
+        prior_features = []
+        for earlier in reversed(history):
+            if earlier.get("round", 0) <= steer_round and earlier.get("feature_ids"):
+                prior_features = [item for item in earlier["feature_ids"] if isinstance(item, str)]
+                break
+        scope = "domain" if prior_features else "invariant"
+        suggested_target = (
+            "intelligence/policies/lessons.yaml" if scope == "domain"
+            else "intelligence/policies/harness.yaml"
+        )
+        lessons.append(scrub_secrets({
+            "scope": scope,
+            "blocker_fingerprint": None,
+            "resolved_at_round": resolved_round,
+            "summary": output_tail(f"Human guidance resolved session: {note}", 200),
+            "steer_note": note,
+            "feature_ids": prior_features,
+            "suggested_target": suggested_target,
+        }))
+
+    return lessons
+
+
 def loop_result(state, elapsed=None):
     if state is None:
         return {"present": False, "loop_state": "inactive"}
@@ -2099,6 +2322,7 @@ def loop_result(state, elapsed=None):
         **state, "present": True, "elapsed_seconds": elapsed,
         "remaining_rounds": max(0, state["max_rounds"] - state["round"]),
         "remaining_seconds": max(0.0, state["time_budget_seconds"] - elapsed),
+        "verified_lessons": extract_verified_lessons(state),
     }
 
 
@@ -2231,11 +2455,25 @@ def loop_step(root, args, path, state):
         loop_state=phase, blocker_fingerprint=fingerprint,
         consecutive_repeats=repeats, continuation=continuation,
     )
-    state["history"].append({
+    history_entry = {
         "round": state["round"], "status": status, "blocker_fingerprint": fingerprint,
         "consecutive_repeats": repeats, "origin": "synthetic",
         "continuation_allowed": continuation["allowed"], "reason": reason,
-    })
+    }
+    if status != "ok":
+        history_entry["blockers"] = [
+            {
+                "source": item["source"],
+                "code": item["code"],
+                "name": item.get("name"),
+                "message": output_tail(item.get("message", ""), 160),
+            }
+            for item in retry_context.get("blockers", [])[:3]
+        ]
+        history_entry["feature_ids"] = [
+            item["id"] for item in retry_context.get("feature_invariants", [])[:5]
+        ]
+    state["history"].append(history_entry)
     append_loop_audit(state, "step", "synthetic", audit_decision, reason, blocker_fingerprint=fingerprint)
     write_loop_state(root, path, state)
     return status, loop_result(state, elapsed), diagnostics, loop_actions(phase)
@@ -2401,6 +2639,86 @@ def harness_summary(root):
             "failed_count": len(checks) - passed}
 
 
+def build_completeness_gaps(root, paths, impact):
+    """Deterministically detect missing doc surfaces, unverified features, and untouched test signals."""
+    changed_set = set(paths)
+    missing_doc_surfaces = []
+    for surface in impact.get("required_doc_surfaces", []):
+        if surface.endswith("/"):
+            if not any(path.startswith(surface) for path in paths):
+                missing_doc_surfaces.append(surface)
+        elif surface not in changed_set:
+            missing_doc_surfaces.append(surface)
+
+    record = read_verification_record(root)
+    try:
+        configured = configured_harness(root, None, "feature") or []
+    except (OSError, ValueError):
+        configured = []
+    configured_by_name = {check["name"]: check for _, check in configured}
+    record_changed = set(record.get("changed_files", [])) if record is not None else set()
+
+    unverified_features = []
+    untouched_test_signals = []
+    validator = load_sibling("validate_repo_docs_intelligence")
+    non_test_paths = [
+        path for path in paths
+        if not (validator.is_test_path(path) or (Path(path).parts and Path(path).parts[0] in TEST_DIRECTORIES))
+    ]
+
+    for feature in impact.get("impacted_features", []):
+        if record is None:
+            unverified_features.append({
+                "id": feature["id"], "name": feature["name"], "reason": "no_verification_record",
+            })
+        else:
+            feature_labels = {feature["id"].casefold(), feature["name"].casefold()}
+            covered_by_all = record["mode"] == "all" and record["status"] == "ok"
+            covered_by_check = False
+            for check in record["checks"]:
+                if check.get("status") != "passed":
+                    continue
+                cfg = configured_by_name.get(check.get("name"), {})
+                check_labels = feature_check_labels(cfg)
+                if isinstance(check.get("name"), str) and check["name"].strip():
+                    check_labels.add(check["name"].strip().casefold())
+                if (check_labels & feature_labels) or (
+                    cfg and check_affected_paths(cfg, feature.get("owners", []))
+                ):
+                    covered_by_check = True
+                    break
+            if not (covered_by_all or covered_by_check):
+                unverified_features.append({
+                    "id": feature["id"], "name": feature["name"], "reason": "check_not_passed",
+                })
+            elif record["mode"] != "all":
+                feature_changed = [path for path in paths if feature_matches_paths(feature, [path])]
+                if feature_changed and not set(feature_changed).issubset(record_changed):
+                    unverified_features.append({
+                        "id": feature["id"], "name": feature["name"], "reason": "stale_for_changed_files",
+                    })
+
+        if feature_matches_paths(feature, non_test_paths):
+            expected_tests = sorted({
+                path
+                for command in feature.get("verify_commands", [])
+                for path in verification_command_paths(command, validator)
+                if validator.is_test_path(path) or (Path(path).parts and Path(path).parts[0] in TEST_DIRECTORIES)
+            })
+            if expected_tests and not any(path in changed_set for path in expected_tests):
+                untouched_test_signals.append({
+                    "id": feature["id"],
+                    "name": feature["name"],
+                    "expected_test_paths": expected_tests,
+                })
+
+    return {
+        "missing_doc_surfaces": missing_doc_surfaces,
+        "unverified_features": unverified_features,
+        "untouched_test_signals": untouched_test_signals,
+    }
+
+
 def review_packet(root, args):
     explicit = args.changed_files is not None
     if explicit:
@@ -2445,6 +2763,7 @@ def review_packet(root, args):
         },
         "verification_evidence": verification_evidence(root),
         "harness_summary": harness_summary(root),
+        "completeness_gaps": build_completeness_gaps(root, paths, impact),
         "diff_scope": "unstaged_tracked",
         "diff_coverage": {
             "unstaged_files": unstaged_files,
@@ -2455,6 +2774,9 @@ def review_packet(root, args):
         "diff_truncated": len(excerpt) > end,
         "packet_digest": f"sha256:{digest}",
     }
+    matched_lessons = matched_lessons_for_paths(root, paths, diagnostics)
+    if matched_lessons is not None:
+        data["matched_lessons"] = matched_lessons
     return "ok", data, diagnostics, []
 
 

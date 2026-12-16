@@ -78,19 +78,26 @@ and `audit_log` and reset `consecutive_repeats`, `blocker_fingerprint`, and
 extend budgets as needed. The state returns to `running` when both budgets
 allow another round. An exhausted budget keeps it `stuck` (6) with
 `continuation.reason="budget_still_exhausted"`. Inspect state and remaining
-budgets with `loop status`. Older state files missing the audit log and
-synthetic turn count load with an empty log and a zero count. Clear the
-saved session with `loop reset`.
+budgets with `loop status`. `loop` outputs also include `verified_lessons`,
+extracted deterministically from blockers resolved in later rounds or human
+`steer` guidance followed by a passing round, classified as `invariant`
+(promote to `intelligence/policies/harness.yaml`) or `domain` (promote to
+`intelligence/policies/lessons.yaml`). The CLI never auto-edits canonical
+policy files. Older state files missing the audit log, synthetic turn count,
+or history blocker summaries load cleanly. Clear the saved session with
+`loop reset`.
 
 A round that passes within its budget returns `ready_to_finalize`. Use
 `review-packet` for a separate reviewer, then run `gate --finalize` after
 review and the last edit. The packet includes impact, feature invariants,
-available check summaries, and a bounded Git patch. It masks recognized
-secret patterns and makes no filesystem writes. By default, the change
-inventory considers staged, unstaged, and untracked paths. The Git patch and
-statistics show unstaged tracked changes. An explicit `--changed-files` list
-selects the impact scope while the patch and statistics still cover the
-repository. If Git cannot supply the diff, the packet reports it in diagnostics.
+available check summaries, `completeness_gaps` (`missing_doc_surfaces`,
+`unverified_features`, and `untouched_test_signals`), and a bounded Git patch.
+It masks recognized secret patterns and makes no filesystem writes. By default,
+the change inventory considers staged, unstaged, and untracked paths. The Git
+patch and statistics show unstaged tracked changes. An explicit
+`--changed-files` list selects the impact scope while the patch and statistics
+still cover the repository. If Git cannot supply the diff, the packet reports
+it in diagnostics.
 
 ### Optional project harness
 
@@ -139,11 +146,24 @@ feature_checks:
 
 Select checks with `verify --impacted`, `verify --feature <name>`, or
 `verify --all`. Markdown commands are operator guidance. `verify` runs
-selected harness commands and stores their results in
+selected harness commands, compares them against the prior valid
+`state/repo_docs_verification.json` to report newly broken checks in
+`regressed_checks`, and stores the updated results in
 `state/repo_docs_verification.json`. A dry run or an empty selection leaves
-the last evidence record in place. The gate shows a summary if the saved
-record passes integrity checks. The evidence digest checks the stored record,
-and the gate determines completion from its own check and validator results.
+the last evidence record in place and reports `regressed_checks: []`. The gate
+shows a summary if the saved record passes integrity checks. The evidence
+digest checks the stored record, and the gate determines completion from its
+own check and validator results.
+
+### Optional dormant lessons policy
+
+Adapt the [lessons template](../assets/intelligence/lessons.template.yaml) to
+`intelligence/policies/lessons.yaml` when verified lessons should surface only
+for matching paths. When the file is absent, read-only commands omit
+`matched_lessons` with zero context overhead. When present, `orient --paths`,
+`impact`, and `review-packet` return only `status: active` entries whose
+`paths` match the target or changed paths. Invalid YAML records
+`diagnostics.lessons_warning` without failing read-only commands.
 
 ### Finalization inputs and outputs
 
