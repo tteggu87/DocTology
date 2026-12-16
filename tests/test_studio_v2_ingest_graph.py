@@ -162,9 +162,10 @@ class TestStudioV2IngestGraph(unittest.TestCase):
         self.assertEqual(len(drafts), 3)
         whole, = [req for req in drafts if "Source: raw/note.md" in req[1]]
         self.assertIn("complete source document", whole[0])
-        self.assertNotIn("Document Position:", whole[1])
+        self.assertIn("Unit Position: 1/1\n", whole[1])
+        self.assertNotIn("Document Outline:", whole[1])
         for index, body in enumerate((first, second), 1):
-            system, prompt = next(req for req in drafts if f"Document Position: chunk {index}/2" in req[1])
+            system, prompt = next(req for req in drafts if f"Unit Position: {index}/2\n" in req[1])
             self.assertIn("Document Outline:\nBudget\nCosts\n", prompt)
             self.assertIn("Default Target: wiki/sources/plan.md", prompt)
             self.assertIn(f"--- UNIT CONTENT ---\n{body}\n--- END UNIT ---", prompt)
@@ -290,7 +291,7 @@ class TestStudioV2IngestGraph(unittest.TestCase):
                 user_text = req.messages[-1].content
                 if "semantic merge worker" in req.messages[0].content:
                     return "{}"
-                self.assertIn("Document Position: chunk 2/2", user_text)
+                self.assertIn("Unit Position: 2/2\n", user_text)
                 self.assertIn("Document Outline:\n첫 섹션\n둘째 섹션", user_text)
                 for u in units:
                     if u.unit_id in user_text:

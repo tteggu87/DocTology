@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-15
+last_updated: 2026-12-16
 superseded_by: N/A
 ---
 
@@ -21,7 +21,7 @@ and a redacted diff. Bootstrap provides a small root router for new repositories
 and a workflow snippet when preserving an existing `AGENTS.md`. See the
 [design](plans/2026-12-15-repo-docs-pstack-cli-and-slim-agents.md).
 
-## Changed
+## Repo Docs CLI rollout files
 
 - `.agents/skills/repo-docs-intelligence-bootstrap/SKILL.md`
 - `.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md`
@@ -60,6 +60,22 @@ and a workflow snippet when preserving an existing `AGENTS.md`. See the
 - `tests/test_studio_v2_raw_refresh.py`
 - `wiki/_meta/log.md`
 
+## Changed
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `studio/core/llm.py`
+- `studio/graphs/ingest_graph.py`
+- `studio/graphs/state.py`
+- `studio/web/ingest.js`
+- `tests/test_studio_v2_incremental.py`
+- `tests/test_studio_v2_ingest_cancel.py`
+- `tests/test_studio_v2_ingest_graph.py`
+- `tests/test_studio_v2_prompt_cache.py`
+- `wiki/_meta/log.md`
+
 ## Checked Not Changed
 
 The [distribution entrypoint](../scripts/manage_skills.py) installs three
@@ -77,6 +93,10 @@ The full gear checks the skills inventory, Repo Docs tests, Studio v2 smoke test
 offline lexical recall, and repository documentation. Receipt verification
 compares the exact final change list and file contents. See the
 [verification workflow](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+
+## Studio v2 ingest prompt cache
+
+The [regression tests](../tests/test_studio_v2_prompt_cache.py) use simulated upstream responses to check shared prompt prefixes, dispatch order, endpoint fallback, usage accounting and checkpoint resume.
 
 ## Studio v2 raw Outlook search
 

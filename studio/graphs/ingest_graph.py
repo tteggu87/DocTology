@@ -40,7 +40,7 @@ from studio.core.gates import (
     verify_ingest_gates,
 )
 from studio.core.incremental import manifest_units, reusable_units
-from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
+from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest, merge_usage_summary
 from studio.core.meta_sync import sync_wiki_meta
 from studio.core.retrieval import DocumentInventory, UnifiedRetrieval, is_outlook_path
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
@@ -52,6 +52,27 @@ from studio.graphs.state import GraphEvent, IngestState, InterruptRequest, UnitM
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9가-힣_-]+")
+_DRAFT_SYSTEM_PROMPT = (
+    "You are a DocTology wiki ingest worker. Transform the provided raw source unit into a clean "
+    "Markdown wiki draft or explicitly omit it with a concrete reason.\n"
+    "Respond with a JSON object:\n"
+    '{"action": "project"|"omit", "target_path": "wiki/...", "reason": "...", "markdown": "# Title\\n..."}\n'
+    "Rules:\n"
+    "- If action is 'project', target_path MUST start with 'wiki/' and end with '.md', "
+    "and markdown MUST start with an H1 heading (# ...).\n"
+    "- If action is 'omit', reason MUST be non-empty.\n"
+    "- Preserve factual fidelity to the source unit.\n"
+    "- If Source Kind is outlook_email, target_path MUST start with 'wiki/outlook/'. "
+    "Otherwise, keep target_path outside 'wiki/outlook/'.\n"
+    "- For Document Mode: single, synthesize the complete source document into a coherent wiki page.\n"
+    "- For Document Mode: chunk, preceding and following chunks are drafted separately and merged later. "
+    "Never treat missing earlier or later context as truncation or incompleteness. "
+    "Never omit substantive content for that reason. Use the outline only for orientation.\n"
+    "- For Document Mode: chunk, do not invent per-part filenames like *-part1.md or *-part2.md. "
+    "Keep target_path aligned with Default Target or an existing topic page unless a clearly distinct "
+    "standalone concept page is warranted. Do not put mechanical (part k/n) or (section k/n) "
+    "labels in Markdown headings."
+)
 
 
 def _slugify(text: str) -> str:
@@ -191,6 +212,20 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _combine_llm_usage(acc: dict[str, Any], usage: dict[str, Any]) -> dict[str, Any]:
+    """Sum already normalized responses returned by parallel draft workers."""
+    if not usage:
+        return acc
+    totals = {
+        key: acc.get(key, 0) + value
+        for key, value in usage.items()
+        if key != "cacheHitRate"
+    }
+    prompt_tokens = totals["promptTokens"]
+    totals["cacheHitRate"] = round(totals["cachedTokens"] / prompt_tokens, 4) if prompt_tokens else 0.0
+    return totals
+
+
 class _IngestLGState(TypedDict, total=False):
     """Pointer-only LangGraph state for WikiIngestGraph (no raw document bodies)."""
 
@@ -212,6 +247,7 @@ class _IngestLGState(TypedDict, total=False):
     unit_mappings: list[dict[str, Any]]
     draft_results: Annotated[list[dict[str, Any]], operator.add]
     draft_errors: Annotated[list[str], operator.add]
+    llm_usage: Annotated[dict[str, Any], _combine_llm_usage]
     draft_manifest: dict[str, str]
     base_target_hashes: dict[str, str]
     conflicts: list[dict[str, Any]]
@@ -292,10 +328,12 @@ class WikiIngestGraph:
         incremental: bool = False,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
+        self._workspace_hash = hashlib.sha256(str(self.workspace_root).encode("utf-8")).hexdigest()[:12]
         self.llm = llm
         self.store = store
         self.mode = mode
         self.skills = skills
+        self._draft_system_prompt: str | None = None
         self.max_unit_bytes = max(64, int(max_unit_bytes))
         self.parallelism = max(1, min(8, int(parallelism)))
         self._slot_pools: dict[str, queue.Queue[int]] = {}
@@ -401,6 +439,7 @@ class WikiIngestGraph:
             max_retries=int(lg.get("max_retries") or 2),
             gate_errors=list(lg.get("gate_errors") or []),
             warnings=list(lg.get("warnings") or []),
+            llm_usage=dict(lg.get("llm_usage") or {}),
         )
 
     def _checkpoint_store(self, state: IngestState) -> None:
@@ -419,6 +458,12 @@ class WikiIngestGraph:
             return f"Follow the llm-wiki-loop contract:\n{doc.content}\n\n"
         except (KeyError, ValueError, FileNotFoundError):
             return ""
+
+    def _draft_prompt(self) -> str:
+        with self._slot_lock:
+            if self._draft_system_prompt is None:
+                self._draft_system_prompt = self._skill_prompt_prefix() + _DRAFT_SYSTEM_PROMPT
+            return self._draft_system_prompt
 
     def _draft_wiki_snapshot(self, run_id: str) -> tuple[UnifiedRetrieval, DocumentInventory]:
         """Share a single non-meta wiki inventory across parallel draft workers within a run."""
@@ -455,6 +500,7 @@ class WikiIngestGraph:
     def _draft_single_unit(
         self, run_id: str, model: str, unit: SourceUnit, reasoning_effort: str | None = None,
         unit_index: int = 1, total_source_units: int = 1, document_outline: list[str] | None = None,
+        *, llm_usage: dict[str, Any] | None = None,
     ) -> tuple[UnitMapping, str] | None:
         """Read a verified byte range and its preceding structure for an isolated draft."""
         unit_text, context = read_unit_with_context(self.workspace_root, unit)
@@ -473,43 +519,18 @@ class WikiIngestGraph:
         else:
             default_target = f"wiki/sources/{_slugify(Path(unit.source_path).stem)}.md"
 
-        email_rule = (
-            "\n- Because this source is an Outlook email, target_path MUST start with 'wiki/outlook/'."
-            if is_outlook_source
-            else "\n- Do NOT place non-email documents under 'wiki/outlook/'."
-        )
-        document_hint = ""
-        document_rule = "\n- This is the complete source document. Synthesize it into a coherent wiki page."
+        source_kind = "outlook_email" if is_outlook_source else "document"
+        document_mode = "single"
+        outline_block = ""
+        cache_scope = f"{source_kind}:{Path(norm_source).parent.as_posix()}"
         if total_source_units > 1:
+            document_mode = "chunk"
+            cache_scope = unit.source_path
             if document_outline is None:
                 document_outline = self._document_outline(run_id, unit)
             outline = "\n".join(document_outline[:30])[:1500] or "(no headings)"
-            document_hint = (
-                f"Document Position: chunk {unit_index}/{total_source_units}\n"
-                f"Document Outline:\n{outline}\n"
-            )
-            document_rule = (
-                "\n- This is one chunk of a larger document. Preceding and following chunks are drafted "
-                "separately and merged later."
-                "\n- Never treat missing earlier or later context as truncation or incompleteness. "
-                "Never omit substantive content for that reason. Use the outline only for orientation."
-                "\n- Do not invent per-part filenames like *-part1.md or *-part2.md. Keep target_path aligned "
-                "with Default Target or an existing topic page unless a clearly distinct standalone concept page is warranted."
-                "\n- Do not put mechanical (part k/n) or (section k/n) labels in Markdown headings."
-            )
-        system_prompt = (
-            self._skill_prompt_prefix()
-            + "You are a DocTology wiki ingest worker. Transform the provided raw source unit into a clean "
-            "Markdown wiki draft or explicitly omit it with a concrete reason.\n"
-            "Respond with a JSON object:\n"
-            '{"action": "project"|"omit", "target_path": "wiki/...", "reason": "...", "markdown": "# Title\\n..."}\n'
-            "Rules:\n"
-            "- If action is 'project', target_path MUST start with 'wiki/' and end with '.md', and markdown MUST start with an H1 heading (# ...).\n"
-            "- If action is 'omit', reason MUST be non-empty.\n"
-            "- Preserve factual fidelity to the source unit."
-            + email_rule
-            + document_rule
-        )
+            outline_block = f"Document Outline:\n{outline}\n"
+        scope_hash = hashlib.sha256(cache_scope.encode("utf-8")).hexdigest()[:12]
         existing_candidates: list[str] = []
         try:
             retrieval, topic_inv = self._draft_wiki_snapshot(run_id)
@@ -548,12 +569,15 @@ class WikiIngestGraph:
         )
 
         user_prompt = (
+            f"Source Kind: {source_kind}\n"
+            f"Document Mode: {document_mode}\n"
             f"Source: {unit.source_path}\n"
+            f"Default Target: {default_target}\n"
+            f"{outline_block}{existing_block}"
+            f"Unit Position: {unit_index}/{total_source_units}\n"
             f"Unit ID: {unit.unit_id}\n"
             f"Heading Path: {unit.heading_path}\n"
-            f"Default Target: {default_target}\n"
-            f"{document_hint}"
-            f"{existing_block}\n{structural_hint}"
+            f"{structural_hint}"
             f"--- UNIT CONTENT ---\n{unit_text}\n--- END UNIT ---"
         )
         if self.controls.requested(run_id):
@@ -562,17 +586,20 @@ class WikiIngestGraph:
             response = self.llm.complete(
                 LLMRequest(
                     messages=[
-                        LLMMessage(role="system", content=system_prompt),
+                        LLMMessage(role="system", content=self._draft_prompt()),
                         LLMMessage(role="user", content=user_prompt),
                     ],
                     model=model,
                     reasoning_effort=reasoning_effort,
                     temperature=0.0,
                     cancel_check=lambda: self.controls.requested(run_id),
+                    prompt_cache_key=f"doctology:ingest:draft:{self._workspace_hash}:{scope_hash}",
                 )
             )
         except LLMCancelledError:
             return None
+        if llm_usage is not None:
+            llm_usage.update(merge_usage_summary(llm_usage, response.usage))
         parsed = _parse_json_object(response.content)
         action = "project"
         target_path = default_target
@@ -635,6 +662,7 @@ class WikiIngestGraph:
         existing_text: str = "",
         model: str = "",
         reasoning_effort: str | None = None,
+        llm_usage: dict[str, Any] | None = None,
     ) -> str:
         draft_texts: list[str] = []
         for mapping in mappings:
@@ -707,8 +735,11 @@ class WikiIngestGraph:
                         reasoning_effort=reasoning_effort,
                         temperature=0.0,
                         cancel_check=lambda: self.controls.requested(run_id),
+                        prompt_cache_key=f"doctology:ingest:merge:{self._workspace_hash}",
                     )
                 )
+                if llm_usage is not None:
+                    llm_usage.update(merge_usage_summary(llm_usage, resp.usage))
                 parsed = _parse_json_object(resp.content)
                 if isinstance(parsed, dict):
                     candidate = str(parsed.get("merged_markdown") or "").strip()
@@ -834,8 +865,10 @@ class WikiIngestGraph:
                 model=state.model,
                 reasoning_effort=state.reasoning_effort,
                 temperature=0.0,
+                prompt_cache_key=f"doctology:ingest:repair:{self._workspace_hash}",
             )
         )
+        state.llm_usage = merge_usage_summary(state.llm_usage, response.usage)
         parsed = _parse_json_object(response.content)
         if not parsed:
             return repaired_targets
@@ -907,7 +940,7 @@ class WikiIngestGraph:
             "runId": lg["run_id"], "completedUnits": len(completed),
             "totalUnits": len(lg.get("planned_units") or []),
         }))
-        return update
+        return {**update, "llm_usage": Overwrite(lg.get("llm_usage") or {})}
 
     def _node_preflight_and_plan(self, lg: _IngestLGState) -> dict[str, Any]:
         t0 = time.monotonic()
@@ -998,6 +1031,7 @@ class WikiIngestGraph:
                 "metaUpdates": [],
                 "skippedSources": skipped_sources,
                 "receipts": [],
+                "llmUsage": lg.get("llm_usage") or {},
             }))
         return update
 
@@ -1087,6 +1121,11 @@ class WikiIngestGraph:
         except Exception:
             pass
         positions = _unit_positions(planned)
+        pending.sort(key=lambda unit: (
+            Path(unit["sourcePath"]).parent.as_posix(),
+            unit["sourcePath"],
+            positions[unit["unitId"]]["unit_index"],
+        ))
         return [
             Send(
                 "draft_unit",
@@ -1122,6 +1161,7 @@ class WikiIngestGraph:
         started = {"runId": run_id, "unitId": unit.unit_id, "sourcePath": unit.source_path,
                    "rawPath": unit.source_path, "title": _unit_title(unit.source_path, unit.heading_path),
                    **lane}
+        llm_usage: dict[str, Any] = {}
         try:
             self._emit(GraphEvent("unit_started", started))
             draft = self._draft_single_unit(
@@ -1129,6 +1169,7 @@ class WikiIngestGraph:
                 unit_index=payload.get("unit_index", 1),
                 total_source_units=payload.get("total_source_units", 1),
                 document_outline=payload.get("document_outline"),
+                llm_usage=llm_usage,
             )
             if draft is None:
                 return {"draft_results": [], "draft_errors": []}
@@ -1137,10 +1178,10 @@ class WikiIngestGraph:
             event = unit_drafted_event(run_id, result, unit.heading_path)
             event.data.update(lane, durationMs=_elapsed_ms(t0))
             self._emit(event)
-            return {"draft_results": [result], "draft_errors": []}
+            return {"draft_results": [result], "draft_errors": [], "llm_usage": llm_usage}
         except Exception as exc:
             self._emit(GraphEvent("unit_failed", {**started, "durationMs": _elapsed_ms(t0), "error": str(exc)}))
-            return {"draft_results": [], "draft_errors": [f"draft_worker_failed: {exc}"]}
+            return {"draft_results": [], "draft_errors": [f"draft_worker_failed: {exc}"], "llm_usage": llm_usage}
         finally:
             if pool is not None:
                 pool.put_nowait(slot)
@@ -1148,6 +1189,8 @@ class WikiIngestGraph:
     def _node_reconcile_conflicts(self, lg: _IngestLGState) -> dict[str, Any]:
         t0 = time.monotonic()
         run_id = lg["run_id"]
+        # Fold any collision redrafts and merges into a local copy for this serial node.
+        lg = {**lg, "llm_usage": dict(lg.get("llm_usage") or {})}
         self._emit(GraphEvent("node_start", {"node": "reconcile_conflicts", "runId": run_id}))
         draft_errors = list(lg.get("draft_errors") or [])
         by_uid = {m["unitId"]: m for m in lg.get("unit_mappings") or []}
@@ -1170,6 +1213,7 @@ class WikiIngestGraph:
                     break
                 for uid in collisions:
                     result = self._node_draft_unit({**lg, "unit": plans[uid], **positions[uid]})
+                    lg["llm_usage"] = _combine_llm_usage(lg["llm_usage"], result.get("llm_usage") or {})
                     if not result["draft_results"] and self.controls.requested(run_id):
                         return self._cancelled(lg, by_uid)
                     if result["draft_errors"]:
@@ -1184,7 +1228,7 @@ class WikiIngestGraph:
             self._emit(GraphEvent("node_end", {"node": "reconcile_conflicts", "runId": run_id,
                                                "status": "failed", "durationMs": _elapsed_ms(t0)}))
             self._emit(GraphEvent("error", {"runId": run_id, "errors": draft_errors}))
-            return {"status": "failed", "gate_errors": draft_errors}
+            return {"status": "failed", "gate_errors": draft_errors, "llm_usage": Overwrite(lg["llm_usage"])}
 
         ordered_mappings: list[dict[str, Any]] = []
         completed_ids: list[str] = []
@@ -1228,6 +1272,7 @@ class WikiIngestGraph:
                     existing_text=existing_text,
                     model=model,
                     reasoning_effort=reasoning_effort,
+                    llm_usage=lg["llm_usage"],
                 )
             except LLMCancelledError:
                 return self._cancelled(lg, by_uid)
@@ -1269,7 +1314,7 @@ class WikiIngestGraph:
                 },
             )
         )
-        return update
+        return {**update, "llm_usage": Overwrite(lg["llm_usage"])}
 
     @staticmethod
     def _route_after_reconcile(lg: _IngestLGState) -> str:
@@ -1373,7 +1418,7 @@ class WikiIngestGraph:
             "repairAttempts": state.repair_attempts, "gateErrors": state.gate_errors,
             "status": state.status, "durationMs": _elapsed_ms(t0),
         }))
-        return update
+        return {**update, "llm_usage": Overwrite(state.llm_usage)}
 
     @contextmanager
     def _writer_transaction(self, state: IngestState) -> Iterator[_ApplyWrites]:
@@ -1598,6 +1643,7 @@ class WikiIngestGraph:
                             "diffSummary": state.diff_summary,
                             "metaUpdates": state.meta_updates,
                             "receipts": state.coverage_receipts,
+                            "llmUsage": state.llm_usage,
                         },
                     )
                 )
@@ -1741,7 +1787,9 @@ class WikiIngestGraph:
             "current_node": "preflight_and_plan",
         }
         with self.controls.claim(rid):
-            yield from self._stream_run(initial, self._to_ingest_state(initial), effective_parallelism)
+            yield from self._stream_run(
+                {**initial, "llm_usage": Overwrite({})}, self._to_ingest_state(initial), effective_parallelism,
+            )
 
     def start(
         self,
@@ -1864,6 +1912,8 @@ class WikiIngestGraph:
             "repair_attempts": state.repair_attempts,
             "gate_errors": list(state.gate_errors),
             "warnings": list(state.warnings),
+            # The prior LangGraph checkpoint may already hold these calls.
+            "llm_usage": Overwrite(dict(state.llm_usage)),
             "status": "running",
             "current_node": state.current_node,
         }

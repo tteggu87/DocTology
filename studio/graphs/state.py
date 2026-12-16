@@ -171,6 +171,7 @@ class IngestState:
     status: str = "pending"
     warnings: list[str] = field(default_factory=list)
     reasoning_effort: str | None = None
+    llm_usage: dict[str, Any] = field(default_factory=dict)
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -208,6 +209,7 @@ class IngestState:
             "current_node": self.current_node,
             "status": self.status,
             "warnings": list(self.warnings),
+            "llm_usage": dict(self.llm_usage),
         }
 
     @classmethod
@@ -246,5 +248,6 @@ class IngestState:
             current_node=str(data.get("current_node") or "preflight_and_plan"),
             status=str(data.get("status") or "pending"),
             warnings=list(data.get("warnings") or []),
+            llm_usage=dict(data.get("llm_usage") or {}),
         )
 

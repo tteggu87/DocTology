@@ -1,11 +1,13 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-15
+last_updated: 2026-12-16
 superseded_by: N/A
 ---
 
 # Modules
+
+- [LLM client](../../studio/core/llm.py) owns URL-scoped cache key fallback and token usage normalization. [Ingest](../../studio/graphs/ingest_graph.py) accumulates usage in the [run state](../../studio/graphs/state.py), which the [completion summary](../../studio/web/ingest.js) reads.
 
 - [Studio intake](../../studio/api/intake.py) and [retrieval refresh](../../studio/core/retrieval_refresh.py) call the bundled [raw FTS builder](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py). [Vector search](../../studio/core/vector_search.py) tracks validated raw paths before ranking cuts the candidate list. [Unified retrieval](../../studio/core/retrieval.py) uses that coverage for fusion and checks the FTS coverage of raw paths skipped by the body scan.
 

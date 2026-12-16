@@ -1,11 +1,13 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-15
+last_updated: 2026-12-16
 superseded_by: N/A
 ---
 
 # High-impact symbols
+
+- [`WikiIngestGraph._route_fan_out_drafts`](../../studio/graphs/ingest_graph.py) orders pending units by folder, source and original chunk index. [`OpenAICompatibleClient._open_with_retry`](../../studio/core/llm.py) owns rejection detection and cache key fallback for the request's configured base URL.
 
 - [`WikiBootstrapBinding.refresh_raw_fts_index`](../../studio/core/retrieval.py) rebuilds the derived raw FTS index after intake or reindexing. [`UnifiedRetrieval.search`](../../studio/core/retrieval.py) uses validated raw vector paths before the top-k cutoff and reports gaps when a capped scan omits raw paths without either index.
 

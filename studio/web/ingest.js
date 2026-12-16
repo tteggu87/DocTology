@@ -58,6 +58,17 @@ export function createIngestController({
       const parts = [`위키 ${run.written_targets?.length || 0}개 검증`];
       if (skipped) parts.push(`원문 ${skipped}개 건너뜀`);
       if (quarantine) parts.push(`대상 ${quarantine}개 격리`);
+      const usage = run.llm_usage;
+      if (usage?.cachedTokens > 0) {
+        const cached = usage.cachedTokens.toLocaleString("ko-KR");
+        if (usage.promptTokens >= usage.cachedTokens) {
+          const rate = Math.round(usage.cacheHitRate * 100);
+          const prompt = usage.promptTokens.toLocaleString("ko-KR");
+          parts.push(`캐시 히트 ${rate}% (${cached} / ${prompt} 토큰)`);
+        } else {
+          parts.push(`캐시 히트 ${cached} 토큰`);
+        }
+      }
       return parts.join(" · ");
     }
     if (run.status === "interrupted") return "위키 반영 전 검토 대기";

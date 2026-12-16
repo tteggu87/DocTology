@@ -92,6 +92,6 @@ class IncrementalDraftsTest(unittest.TestCase):
         result = self.ingest(review=True)
         self.assertCountEqual(self.calls, ["A", "B"])
         for index, key in enumerate(("A", "B"), 1):
-            self.assertIn(f"Document Position: chunk {index}/2", self.prompts[key])
+            self.assertIn(f"Unit Position: {index}/2\n", self.prompts[key])
             self.assertIn("Document Outline:\nA\nB\n", self.prompts[key])
         self.assertFalse(any(m.get("reusedFromRunId") for m in result.unit_mappings))

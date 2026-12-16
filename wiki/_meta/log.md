@@ -7,6 +7,8 @@ updated: 2026-12-16
 
 # Maintenance log
 
+- 2026-12-16 — Studio v2 대량 위키화의 공통 프롬프트를 고정하고 초안을 폴더·문서·청크 순으로 디스패치한다. 캐시 키를 거부한 엔드포인트에는 키 없이 재시도하고, 보고된 캐시 토큰은 실행 기록과 완료 요약에 반영한다. [현재 동작](../../docs/CURRENT_STATE.md#studio-v2-experiment).
+
 - 2026-12-16 — Studio v2에서 위키화 전 Outlook 원문을 검색할 수 있도록 저장 직후 [원문 FTS를 증분 갱신](../../studio/core/retrieval_refresh.py)하고, 벡터 색인 복구 실패를 저장 결과에 표시한다. 한국어 조사·접두사·복합어 검색과 원문 벡터 범위에 따른 어휘 순위 보정을 추가했다. 본문 검색 한도를 넘긴 원문이 두 색인에 모두 빠지면 채팅에 범위 제한을 표시한다. [Studio v2 검색 안내](../../studio/README.md).
 
 - 2026-12-16 — Studio v2에서 위키화하지 않은 `raw/outlook/` 원문 이메일이 검색되지 않는 현상의 코드 원인 5가지(`raw_index.sqlite` 미생성 및 400개 스캔 절단, `_refresh_after_intake`의 `extra_index` 스킵·무음 실패, 이메일 헤더 보일러플레이트 IDF 희석과 `vector_backbone` `0.01` 강등, 한국어 조사·접두사 FTS 미매칭, 첫 토큰 윈도우 절단)와 4점 근본 패치 설계를 로컬 분석 문서(`wiki/analyses/2026-12-16-studio-v2-raw-email-search-root-cause-and-fix.md`, [검색 코어](../../studio/core/retrieval.py))로 위키화하고 [메모리 인덱스](index.md)와 [분석 목록](../analyses/README.md)에 연결했다. 기준선은 `test_studio_v2_*.py` 453건 통과, `bench_studio_v2.py` `recallAtK=0.93333`.

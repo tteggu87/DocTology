@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime as dt
@@ -29,6 +30,7 @@ _DEFAULT_REMOTE_MAX_RPM = 45.0
 _DEFAULT_REMOTE_MAX_TPM = 450_000
 _MAX_RETRY_WAIT_SECONDS = 65.0
 _MAX_COOLDOWN_SECONDS = 300.0
+_MAX_EXACT_JSON_INTEGER = (1 << 53) - 1
 _RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
 
@@ -52,6 +54,7 @@ class LLMRequest:
     reasoning_effort: str | None = None  # None inherits the default model's setting; "" omits controls.
     cancel_check: Callable[[], bool] | None = None
     status_callback: Callable[[dict[str, Any]], None] | None = None
+    prompt_cache_key: str = ""
 
 
 def _emit_status(callback: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
@@ -68,6 +71,43 @@ class LLMResponse:
     content: str
     model: str
     usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _first_token_count(*values: Any, default: int = 0) -> int:
+    for value in values:
+        if type(value) is int and 0 <= value <= _MAX_EXACT_JSON_INTEGER:
+            return value
+    return default
+
+
+def extract_usage_summary(usage: Mapping[str, Any] | None) -> dict[str, int]:
+    """Normalize provider usage without treating malformed counters as tokens."""
+    usage = usage if isinstance(usage, Mapping) else {}
+    details = usage.get("prompt_tokens_details")
+    nested_cached = details.get("cached_tokens") if isinstance(details, Mapping) else None
+    prompt = _first_token_count(usage.get("prompt_tokens"), usage.get("input_tokens"))
+    completion = _first_token_count(usage.get("completion_tokens"), usage.get("output_tokens"))
+    return {
+        "promptTokens": prompt,
+        "cachedTokens": _first_token_count(nested_cached, usage.get("cache_read_input_tokens")),
+        "cacheCreationTokens": _first_token_count(usage.get("cache_creation_input_tokens")),
+        "completionTokens": completion,
+        "totalTokens": _first_token_count(usage.get("total_tokens"), default=prompt + completion),
+    }
+
+
+def merge_usage_summary(acc: dict[str, Any], usage: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return the accumulated token counts after one provider response."""
+    merged = {
+        key: acc.get(key, 0) + value
+        for key, value in extract_usage_summary(usage).items()
+    }
+    prompt = merged["promptTokens"]
+    return {
+        "calls": acc.get("calls", 0) + 1,
+        **merged,
+        "cacheHitRate": round(merged["cachedTokens"] / prompt, 4) if prompt > 0 else 0.0,
+    }
 
 
 @runtime_checkable
@@ -182,6 +222,45 @@ def _provider_error(exc: HTTPError, request: Request) -> RuntimeError:
         if controls.intersection(json.loads(request.data)):
             message += " · API 설정에서 추론 요청 형식을 확인하거나 추론을 기본값으로 변경해 보세요."
     return RuntimeError(message)
+
+
+def _rejects_prompt_cache_key(exc: HTTPError) -> bool:
+    try:
+        body = exc.read(64 * 1024).decode("utf-8", errors="replace") if exc.fp is not None else ""
+    except (OSError, HTTPException, ValueError):
+        return False
+    try:
+        diagnostic = json.loads(body)
+    except ValueError:
+        if body.lstrip().startswith(("{", "[")):
+            return False
+        diagnostic = body
+    except RecursionError:
+        return False
+
+    # Validation responses can echo the entire request in an input/body field.
+    # Inspect diagnostic fields only so an unrelated 400 does not disable caching.
+    pending = [diagnostic]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str) and "prompt_cache_key" in item.lower():
+            return True
+        if isinstance(item, list):
+            pending.extend(item)
+        if isinstance(item, dict):
+            pending.extend(item.get(key) for key in ("error", "errors", "detail", "message", "msg", "param", "loc", "code"))
+    return False
+
+
+def _without_prompt_cache_key(request: Request) -> Request:
+    payload = json.loads(request.data)
+    del payload["prompt_cache_key"]
+    retry = Request(request.full_url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers=request.headers, method=request.get_method())
+    authorization = request.unredirected_hdrs.get("Authorization")
+    if authorization:
+        retry.add_unredirected_header("Authorization", authorization)
+    return retry
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -630,6 +709,7 @@ class OpenAICompatibleClient:
         max_retries_transient: int = 3,
     ) -> None:
         self._lock = threading.Lock()
+        self._unsupported_cache_key_urls: set[str] = set()
         self._api_key = ""
         self._ocr_api_key = ""
         self.ocr_mode = "off"
@@ -788,7 +868,8 @@ class OpenAICompatibleClient:
                 urlparse(ocr_url).hostname != "api.openai.com" or ocr_key or using_main)),
         }
 
-    def _snapshot_request(self, request: LLMRequest, *, stream: bool) -> tuple[Request, _RateLimiter, int]:
+    def _snapshot_request(self, request: LLMRequest, *, stream: bool) -> tuple[Request, _RateLimiter, int, str, bool]:
+        cache_key = request.prompt_cache_key.strip()[:64]
         with self._lock:
             config = {
                 "baseUrl": self.base_url,
@@ -799,6 +880,7 @@ class OpenAICompatibleClient:
             }
             limiter = self._limiter
             generation = self._config_generation
+            send_cache_key = bool(cache_key) and self.base_url not in self._unsupported_cache_key_urls
         model = (request.model or config["defaultModel"]).strip()
         if not model:
             raise ValueError("LLM model must be specified")
@@ -808,6 +890,8 @@ class OpenAICompatibleClient:
             "max_tokens": request.max_tokens,
             "stream": stream,
         }
+        if send_cache_key:
+            payload["prompt_cache_key"] = cache_key
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
         use_default = model == config["defaultModel"]
         effort = request.reasoning_effort
@@ -826,10 +910,10 @@ class OpenAICompatibleClient:
         req = Request(_provider_endpoint(config["baseUrl"], "/chat/completions"), data=data, headers=headers, method="POST")
         if config["apiKey"]:
             req.add_unredirected_header("Authorization", f"Bearer {config['apiKey']}")
-        return req, limiter, generation
+        return req, limiter, generation, config["baseUrl"], send_cache_key
 
     def _build_request(self, request: LLMRequest, *, stream: bool) -> Request:
-        req, _, _ = self._snapshot_request(request, stream=stream)
+        req, *_ = self._snapshot_request(request, stream=stream)
         return req
 
     def _is_generation_stale(self, generation: int) -> bool:
@@ -837,9 +921,9 @@ class OpenAICompatibleClient:
             return self._config_generation != generation
 
     def _open_with_retry(self, request: LLMRequest, *, stream: bool) -> tuple[Any, Request, _RateLimiter, int]:
-        http_req, limiter, generation = self._snapshot_request(request, stream=stream)
+        http_req, limiter, generation, base_url, sent_cache_key = self._snapshot_request(request, stream=stream)
         est_tokens = _estimate_request_tokens(request)
-        base_url = http_req.full_url
+        endpoint = http_req.full_url
         rate_limit_attempts = 0
         transient_attempts = 0
 
@@ -857,20 +941,38 @@ class OpenAICompatibleClient:
 
         while True:
             res_id = limiter.acquire(
-                base_url,
+                endpoint,
                 est_tokens,
                 request.cancel_check,
                 abort_check=abort_check,
                 on_wait=on_limiter_wait if request.status_callback is not None else None,
             )
             try:
+                if sent_cache_key:
+                    with self._lock:
+                        omit_cache_key = base_url in self._unsupported_cache_key_urls
+                    if omit_cache_key:
+                        http_req = _without_prompt_cache_key(http_req)
+                        sent_cache_key = False
+                if request.cancel_check is not None and request.cancel_check():
+                    limiter.release(res_id)
+                    raise LLMCancelledError("LLM request cancelled")
+                if abort_check():
+                    limiter.release(res_id)
+                    raise RuntimeError("LLM configuration changed while request was waiting")
                 resp = urlopen(http_req, timeout=self.timeout)
                 return resp, http_req, limiter, res_id
             except HTTPError as exc:
+                if sent_cache_key and exc.code in (400, 422) and _rejects_prompt_cache_key(exc):
+                    limiter.release(res_id)
+                    exc.close()
+                    with self._lock:
+                        self._unsupported_cache_key_urls.add(base_url)
+                    continue
                 if exc.code == 429:
                     retry_after = _parse_retry_after(exc.headers)
                     limiter.release(res_id)
-                    delay = limiter.record_rate_limit(base_url, rate_limit_attempts, retry_after)
+                    delay = limiter.record_rate_limit(endpoint, rate_limit_attempts, retry_after)
                     if (
                         rate_limit_attempts < self.max_retries_429
                         and (retry_after is None or retry_after <= _MAX_RETRY_WAIT_SECONDS)
@@ -940,7 +1042,12 @@ class OpenAICompatibleClient:
 
     def last_stream_meta(self) -> dict[str, Any]:
         info = getattr(self._stream_meta, "info", None)
-        return dict(info) if isinstance(info, dict) else {"finishReason": None, "sawReasoning": False}
+        if not isinstance(info, dict):
+            return {"finishReason": None, "sawReasoning": False}
+        summary = dict(info)
+        if "usage" in summary:
+            summary["usage"] = dict(summary["usage"])
+        return summary
 
     def complete(self, request: LLMRequest) -> LLMResponse:
         resp, http_req, limiter, res_id = self._open_with_retry(request, stream=False)
@@ -951,11 +1058,12 @@ class OpenAICompatibleClient:
         except (OSError, HTTPException, ValueError) as exc:
             # Keep the window entry because the upstream provider already accepted the request.
             raise RuntimeError(f"LLM response error: {exc}") from None
+        raw_usage = raw.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, Mapping) else {}
+        total_tokens = _first_token_count(usage.get("total_tokens"))
         choices = raw.get("choices") or []
         if not choices:
-            usage = dict(raw.get("usage") or {})
-            total_tokens = usage.get("total_tokens")
-            settled = int(total_tokens) if isinstance(total_tokens, int) and total_tokens > 0 else max(64, prompt_est)
+            settled = total_tokens or max(64, prompt_est)
             limiter.record_success(res_id, settled)
             raise RuntimeError("LLM response contained no choices")
         choice = choices[0] if isinstance(choices[0], dict) else {}
@@ -966,10 +1074,8 @@ class OpenAICompatibleClient:
             content = alt_text
             block_reasoning += alt_reasoning
         reasoning_chars = block_reasoning + _reasoning_field_chars(message)
-        usage = dict(raw.get("usage") or {})
-        total_tokens = usage.get("total_tokens")
-        if isinstance(total_tokens, int) and total_tokens > 0:
-            settled = int(total_tokens)
+        if total_tokens:
+            settled = total_tokens
         else:
             settled = max(64, prompt_est + max(1, int((len(content) + reasoning_chars) / 2.0)))
         limiter.record_success(res_id, settled)
@@ -980,7 +1086,8 @@ class OpenAICompatibleClient:
         )
 
     def stream(self, request: LLMRequest) -> Iterator[str]:
-        self._stream_meta.info = {"finishReason": None, "sawReasoning": False}
+        stream_meta: dict[str, Any] = {"finishReason": None, "sawReasoning": False}
+        self._stream_meta.info = stream_meta
         resp, _http_req, limiter, res_id = self._open_with_retry(request, stream=True)
         prompt_est = _estimate_prompt_tokens(request)
         streamed_chars = 0
@@ -992,17 +1099,23 @@ class OpenAICompatibleClient:
         headers = getattr(resp, "headers", None)
         content_type = str(headers.get("Content-Type") or "").lower() if headers is not None else ""
 
+        def _consume_usage(usage: Any) -> None:
+            nonlocal reported_tokens
+            if isinstance(usage, Mapping):
+                stream_meta["usage"] = extract_usage_summary(usage)
+                total_tokens = _first_token_count(usage.get("total_tokens"))
+                if total_tokens:
+                    reported_tokens = total_tokens
+
         def _consume_json_body(raw_text: str) -> str:
-            nonlocal reported_tokens, finish_reason, saw_reasoning, reasoning_chars
+            nonlocal finish_reason, saw_reasoning, reasoning_chars
             try:
                 raw = json.loads(raw_text)
             except ValueError:
                 return ""
             if not isinstance(raw, dict):
                 return ""
-            usage = raw.get("usage")
-            if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
-                reported_tokens = int(usage["total_tokens"])
+            _consume_usage(raw.get("usage"))
             choices = raw.get("choices")
             if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                 choice = choices[0]
@@ -1059,9 +1172,7 @@ class OpenAICompatibleClient:
                             continue
                         if not isinstance(chunk, dict):
                             continue
-                        usage = chunk.get("usage")
-                        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
-                            reported_tokens = int(usage["total_tokens"])
+                        _consume_usage(chunk.get("usage"))
                         choices = chunk.get("choices") or []
                         if not choices or not isinstance(choices[0], dict):
                             continue
@@ -1097,7 +1208,8 @@ class OpenAICompatibleClient:
                             streamed_chars += len(text)
                             yield text
         finally:
-            self._stream_meta.info = {"finishReason": finish_reason, "sawReasoning": saw_reasoning}
+            stream_meta.update(finishReason=finish_reason, sawReasoning=saw_reasoning)
+            self._stream_meta.info = stream_meta
             if reported_tokens is not None and reported_tokens > 0:
                 settled = reported_tokens
             else:

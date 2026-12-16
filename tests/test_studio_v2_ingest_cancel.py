@@ -216,7 +216,7 @@ class IngestCancelTests(unittest.TestCase):
         self.assertEqual(resumed.status, "certified", resumed.gate_errors)
         self.assertEqual(len(prompts), 3)
         for index, prompt in enumerate(prompts, 1):
-            self.assertIn(f"Document Position: chunk {index}/3", prompt)
+            self.assertIn(f"Unit Position: {index}/3\n", prompt)
             self.assertIn("Document Outline:\n0\n1\n2\n", prompt)
         self.assertEqual(len(merges), 1)
         self.assertEqual(resumed.conflicts, [])
