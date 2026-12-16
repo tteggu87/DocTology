@@ -191,5 +191,154 @@ class OutlookRawRefreshTests(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), "keep")
 
 
+    def test_outlook_extra_vectors_start_at_body_and_preserve_byte_hashes(self):
+        import argparse
+        from contextlib import closing
+        import hashlib
+        import struct
+        from unittest import mock
+        from studio.core.extra_index import _email_body_start_char, extra_blocks, refresh_extra
+        from studio.core.retrieval import WikiBootstrapBinding
+
+        self.write("wiki/concepts/guide.md", "# Guide\n\nPrimary wiki note.\n")
+        body_line = "본문 핵심 안건: 워크숍 예산 승인 요청드립니다."
+        self.start_outlook([body_line])
+        report = self.post("export")
+        email_rel = report["exportedPaths"][0]
+        email_text = (self.root / email_rel).read_text(encoding="utf-8")
+        email_bytes = email_text.encode("utf-8")
+
+        plain_rel = "raw/notes/plain.md"
+        self.write(plain_rel, "# 일반 메모\n\n헤더가 없는 일반 원문입니다.\n")
+        empty_email_rel = "raw/outlook/empty.md"
+        self.write(
+            empty_email_rel,
+            '---\nsource: "outlook"\n---\n\n# 빈 메일\n\n| 항목 | 내용 |\n| --- | --- |\n| 보낸 사람 | A |\n\n## 본문\n\n(본문 없음)\n',
+        )
+        self.assertGreater(_email_body_start_char(email_rel, email_text), 0)
+        self.assertEqual(_email_body_start_char(plain_rel, (self.root / plain_rel).read_text(encoding="utf-8")), 0)
+        self.assertEqual(
+            _email_body_start_char(empty_email_rel, (self.root / empty_email_rel).read_text(encoding="utf-8")), 0
+        )
+
+        import shutil
+        schema_rel = Path("templates/llm-wiki-three-layer/sqlite_operational.schema.sql")
+        (self.root / schema_rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path.cwd() / schema_rel, self.root / schema_rel)
+        mod = WikiBootstrapBinding._load_module(self.root)
+        self.assertIsNotNone(mod)
+        mod.indexer.rebuild(self.root, mod.indexer.DEFAULT_CHUNK_THRESHOLD)
+
+        class _FakeEncoder:
+            padding = None
+            truncation = None
+
+            def no_truncation(self):
+                self.truncation = None
+
+            def no_padding(self):
+                self.padding = None
+
+            def encode(self, s):
+                class _Enc:
+                    def __init__(self, value):
+                        parts = []
+                        pos = 0
+                        for word in value.split():
+                            start = value.find(word, pos)
+                            end = start + len(word)
+                            parts.append((start, end))
+                            pos = end
+                        self.ids = list(range(len(parts)))
+                        self.offsets = parts
+
+                return _Enc(s)
+
+        vocab_file = self.root / "state" / "fake_vocab.json"
+        vocab_file.parent.mkdir(parents=True, exist_ok=True)
+        vocab_file.write_bytes(b"{}")
+
+        class _FakeProvider:
+            model_identity = "fake-model"
+            tokenizer_identity = "fake-vocab-v1"
+            preprocessing_identity = "fake-pre"
+            tokenizer_path = str(vocab_file)
+            document_prefix = ""
+            max_sequence_length = 64
+            _fixed_width = None
+            batch_size = 8
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def close(self):
+                return None
+
+            def verify_artifacts(self, before_use=True):
+                return None
+
+            def embed_query(self, value):
+                return [1.0, 0.0, 0.0, 0.0]
+
+            def embed_documents(self, texts):
+                return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        fake_provider = _FakeProvider()
+        fake_cfg = argparse.Namespace(model_path=str(vocab_file), tokenizer_path=str(vocab_file))
+        with (
+            mock.patch.object(mod, "resolve_onnx_config", return_value=fake_cfg),
+            mock.patch.object(mod, "provider_from_config", return_value=fake_provider),
+            mock.patch("studio.core.passage_index._unrestricted", return_value=_FakeEncoder()),
+            mock.patch("studio.core.extra_index.disabled", return_value=False),
+        ):
+            with closing(sqlite3.connect(self.root / "state/wiki_index.sqlite")) as conn, conn:
+                chunk_id, chunk_hash = conn.execute("SELECT id, content_hash FROM chunks LIMIT 1").fetchone()
+                vec = struct.pack("<4f", 1.0, 0.0, 0.0, 0.0)
+                conn.execute(
+                    "INSERT OR REPLACE INTO chunk_embeddings "
+                    "(chunk_id, chunk_hash, model_identity, tokenizer_identity, preprocessing_identity, "
+                    "dimensions, vector, vector_fingerprint, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (chunk_id, chunk_hash, "fake-model", fake_provider.tokenizer_identity, "fake-pre", 4,
+                     vec, hashlib.sha256(vec).hexdigest(), "2026-12-16T00:00:00Z"),
+                )
+            info = refresh_extra(self.root, overflow=False)
+            self.assertEqual(info["status"], "ready")
+
+            with closing(sqlite3.connect(self.extra)) as db:
+                row = db.execute(
+                    "SELECT start, stop, text_hash FROM passages WHERE chunk_id=?", (email_rel,)
+                ).fetchone()
+                plain_row = db.execute(
+                    "SELECT start, stop FROM passages WHERE chunk_id=?", (plain_rel,)
+                ).fetchone()
+                empty_row = db.execute(
+                    "SELECT start, stop FROM passages WHERE chunk_id=?", (empty_email_rel,)
+                ).fetchone()
+
+            self.assertIsNotNone(row)
+            start, stop, text_hash = row
+            self.assertGreater(start, 0)
+            sliced = email_bytes[start:stop]
+            self.assertEqual(hashlib.sha256(sliced).hexdigest(), text_hash)
+            sliced_text = sliced.decode("utf-8")
+            self.assertTrue(sliced_text.startswith(body_line))
+            self.assertNotIn("| 보낸 사람 |", sliced_text)
+            self.assertEqual(plain_row[0], 0)
+            self.assertEqual(empty_row[0], 0)
+
+            with closing(mod.open_current_index(self.root)) as conn:
+                rows = [
+                    r for blk in extra_blocks(conn, fake_provider, 4, 32, "all")
+                    for r in blk if r["path"] == email_rel
+                ]
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]["passage_hash"])
+            self.assertEqual(rows[0]["byte_start"], start)
+            self.assertEqual(rows[0]["byte_end"], stop)
+
+
 if __name__ == "__main__":
     unittest.main()

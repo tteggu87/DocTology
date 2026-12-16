@@ -7,6 +7,7 @@ import hashlib
 from contextlib import closing
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 
@@ -58,15 +59,42 @@ def _stamp(path):
     return "/".join(str(x) for x in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
 
 
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
+_OUTLOOK_SOURCE_RE = re.compile(r'(?m)^source:\s*"?outlook"?\s*$')
+_EMAIL_BODY_HEADING_RE = re.compile(r"(?m)^##[ \t]+본문[ \t]*\r?\n")
+
+
+def _email_body_start_char(relative: str, text: str) -> int:
+    """Start Outlook email embeddings at the actual body while preserving source byte offsets."""
+    fm = _FRONTMATTER_RE.match(text)
+    if not fm:
+        return 0
+    if not (relative.startswith("raw/outlook/") or _OUTLOOK_SOURCE_RE.search(fm.group(1))):
+        return 0
+    heading = _EMAIL_BODY_HEADING_RE.search(text, fm.end())
+    if not heading:
+        return 0
+    idx = heading.end()
+    while idx < len(text) and text[idx] in " \t\r\n":
+        idx += 1
+    if idx >= len(text):
+        return 0
+    remaining = text[idx:].strip()
+    if not remaining or remaining == "(본문 없음)":
+        return 0
+    return idx
+
+
 def _source_rows(engine, items, dimensions, snapshot):
     for relative, text in items:
         digest = _hash(text.encode())
         snapshot[relative] = (digest, _stamp(engine.workspace_root / relative))
-        yield dict(id=relative, content_hash=digest, content=text, dimensions=dimensions)
+        start_char = _email_body_start_char(relative, text)
+        yield dict(id=relative, content_hash=digest, content=text, dimensions=dimensions, start_char=start_char)
 
 
 def _key(provider, overflow):
-    return f"extra-v1:{int(overflow)}:{_identity(provider)}"
+    return f"extra-v2:{int(overflow)}:{_identity(provider)}"
 
 
 def refresh_extra(root: Path, *, overflow: bool | None = None, on_progress=None) -> dict:
@@ -206,6 +234,7 @@ def extra_blocks(conn, provider, dimensions, block_size, scope, *, allowed_paths
         if digest != meta["manifest"]:
             raise ValueError("Corrupt source manifest")
         checked = {}
+        seen_first: set[str] = set()
         block = []
         for row in _checked_rows(db, meta):
             rel = row["chunk_id"]
@@ -217,7 +246,8 @@ def extra_blocks(conn, provider, dimensions, block_size, scope, *, allowed_paths
                 checked[rel] = docs[rel][0] if _current(engine, inv, rel, docs[rel]) else None
             if checked[rel] != row["chunk_hash"]:
                 continue
-            first = row["start"] == 0
+            first = rel not in seen_first
+            seen_first.add(rel)
             block.append(dict(page_id=("studio", rel), path=rel, title=inv[rel].stem,
                               chunk_id=rel, chunk_index=row["start"], byte_start=row["start"],
                               byte_end=row["stop"], passage_hash=None if first else row["text_hash"],

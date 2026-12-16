@@ -91,15 +91,21 @@ def _existing(db, path, identity, dimensions):
         db.execute("DELETE FROM spans")
 
 
-def _plan(text, tokenizer, prefix, limit, *, include_first=False):
+def _plan(text, tokenizer, prefix, limit, *, include_first=False, start_char=0):
     """Produce byte positions relative to a chunk so moving it does not break reuse."""
-    previous_start = byte_start = 0
-    for j, window in enumerate(token_windows(text, tokenizer, prefix, limit)):
+    if not 0 <= start_char < len(text):
+        start_char = 0
+    previous_start = start_char
+    byte_start = len(text[:start_char].encode()) if start_char else 0
+    body = text[start_char:] if start_char else text
+    for j, window in enumerate(token_windows(body, tokenizer, prefix, limit)):
         if not j and not include_first:
             continue  # Already represented by the primary vector.
-        byte_start += len(text[previous_start:window.start].encode())
-        previous_start = window.start
-        part = text[window.start:window.end].encode()
+        window_start = start_char + window.start
+        window_end = start_char + window.end
+        byte_start += len(text[previous_start:window_start].encode())
+        previous_start = window_start
+        part = text[window_start:window_end].encode()
         yield byte_start, byte_start + len(part), _hash(part), window.tokens
 
 
@@ -194,8 +200,9 @@ def _write_windows(db, provider, mod, previous, rows, dimensions, identity, coho
             raise ValueError("Corrupt canonical chunk")
         known = db.execute("SELECT start,stop,hash,tokens FROM spans WHERE parent=? ORDER BY start",
                            (row["content_hash"],)).fetchall()
+        start_char = row.get("start_char", 0) if isinstance(row, dict) else 0
         plan = known or _plan(row["content"], tokenizer, provider.document_prefix, limit,
-                              include_first=include_first)
+                              include_first=include_first, start_char=start_char)
         for number, (start, stop, key, tokens) in enumerate(plan):
             part = raw[start:stop]
             if _hash(part) != key or stop > len(raw) or not 0 < tokens <= limit:
