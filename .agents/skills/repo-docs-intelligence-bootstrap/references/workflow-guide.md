@@ -452,6 +452,20 @@ Use the [root template](../assets/AGENTS.template.md) when creating or refreshin
 docs portal, repo map, this guide, and CLI help. Bootstrap preserves an existing
 root file and reports an optional three-line `agents_workflow_snippet`.
 
+`bootstrap_repo_docs.py` never writes outside `--repo-root`. If you want
+consistent Repo Docs routing across repositories without repeating per-repo
+setup, copy this pure snippet into your user-level `~/.claude/CLAUDE.md` or
+`~/.codex/AGENTS.md` (or ask your agent to append it):
+
+```markdown
+## Repo Docs Workflow
+- **Fast path** (single-file or local fix preserving contracts): skip Repo Docs scaffolding and run focused tests.
+- **Full path** (multi-file, structural, entrypoint, or contract change):
+  1. Before editing: if `repo_docs.py` is available, run `orient --paths` to inspect structure and `matched_lessons`.
+  2. After editing: run `impact` and `verify --impacted` (use `loop` on repeated failures).
+  3. Before done: inspect `review-packet` (`completeness_gaps`), then run `gate --finalize` and `gate --verify-finalized`.
+```
+
 Reserve nested `AGENTS.md` for independent operating roots with their own build,
 test, deployment, or safety boundary. Route `docs/`, `wiki/`, and
 `intelligence/` from the root to the relevant docs and contracts. Each
