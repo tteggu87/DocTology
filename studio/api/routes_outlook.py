@@ -63,8 +63,8 @@ def handle_outlook_post(handler: Any, app: "StudioServerApp", route: str) -> boo
             handler._send_json({"error": "days must be a non-negative integer or null"}, code=400)
             return True
         limit = body.get("limit", 100)
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
-            handler._send_json({"error": "limit must be between 1 and 500"}, code=400)
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            handler._send_json({"error": "limit must be a positive integer or null"}, code=400)
             return True
         try:
             subfolders = _bool_option(body, "subfolders", default=False)

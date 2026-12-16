@@ -734,7 +734,7 @@ class OutlookMailService:
         since_days: int | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
         include_subfolders: bool = False,
         existing_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
@@ -745,6 +745,8 @@ class OutlookMailService:
             raise ValueError("since_days must be >= 0")
         if since is not None and since_days is not None:
             raise ValueError("Specify either since_days or since, not both")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
 
         cutoff_since = _normalize_dt(since)
         if since_days is not None:

@@ -67,9 +67,12 @@ export function createOutlookController({
     $("email-ocr-checkbox").disabled = busy;
     $("email-export-btn").disabled = busy || !available || !selectedCount;
     $("email-export-wiki-btn").disabled = busy || !available || !selectedCount;
-    $("email-selected-count").textContent = exportedCount
-      ? `${selectedCount}통 선택 · 이미 저장됨 ${exportedCount}통`
-      : `${selectedCount}통 선택`;
+    const totalCount = state.emailMessages.length;
+    $("email-selected-count").textContent = !totalCount
+      ? "0통 선택"
+      : exportedCount
+      ? `${selectedCount}통 선택 · 이미 저장됨 ${exportedCount}통 · 전체 ${totalCount}통`
+      : `${selectedCount}통 선택 · 전체 ${totalCount}통`;
   }
 
   function renderEmailFolderOptions() {
@@ -114,6 +117,7 @@ export function createOutlookController({
       updateEmailControls();
       return;
     }
+    const frag = document.createDocumentFragment();
     for (const msg of state.emailMessages) {
       const row = element("div", null, "email-row");
       const left = element("label", null, "email-row-left");
@@ -148,8 +152,9 @@ export function createOutlookController({
         right.append(actionButton("열기", () => openDocument(relPath), "btn-sm"));
       }
       row.append(left, right);
-      host.append(row);
+      frag.append(row);
     }
+    host.append(frag);
     updateEmailControls();
   }
 
@@ -197,7 +202,8 @@ export function createOutlookController({
     try {
       const rawDays = $("email-days-select").value;
       const days = rawDays === "all" ? null : Number(rawDays);
-      const limit = Number($("email-limit-select").value || 100);
+      const rawLimit = $("email-limit-select").value;
+      const limit = rawLimit === "all" ? null : Number(rawLimit || 100);
       const subfolders = $("email-subfolders-checkbox").checked;
       const res = await apiPost("/api/v2/outlook/messages", { folder, days, limit, subfolders });
       if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
@@ -342,7 +348,8 @@ export function createOutlookController({
     try {
       const rawDays = $("email-days-select").value;
       const days = rawDays === "all" ? null : Number(rawDays);
-      const limit = Number($("email-limit-select").value || 100);
+      const rawLimit = $("email-limit-select").value;
+      const limit = rawLimit === "all" ? null : Number(rawLimit || 100);
       const subfolders = $("email-subfolders-checkbox").checked;
       const saveImages = $("email-save-images-checkbox").checked;
       const enableOcr = $("email-ocr-checkbox").checked;

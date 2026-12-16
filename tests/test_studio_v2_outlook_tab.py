@@ -259,6 +259,96 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             self.assertEqual((done_payload["exported"], done_payload["imagesSaved"]), (2, 1))
             self.assertEqual(len(done_payload["exportedPaths"]), 2)
 
+    def test_outlook_unlimited_messages_fetches_past_500_and_exports_tail(self) -> None:
+        now = datetime.now(timezone.utc)
+        total_items = 505
+        items = [
+            _FakeMailItem(
+                entry_id=f"BULK-{i:04d}",
+                store_id="STORE-BULK",
+                subject=f"대량 메일 #{i}",
+                received=now - timedelta(minutes=i),
+                text_body=f"본문 {i}",
+            )
+            for i in range(total_items)
+        ]
+        inbox = _FakeFolder("받은 편지함", store_id="STORE-BULK", items=items)
+        stores = [_FakeFolder("user@company.com", store_id="STORE-BULK", subfolders=[inbox])]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            com = _FakePythonCom()
+            app = StudioServerApp(
+                workspace_root=root,
+                mode="wiki",
+                llm=CallableLLMClient(lambda _: "ok"),
+                outlook_factory=lambda: OutlookMailService(
+                    coinitialize=True,
+                    app_factory=lambda: _FakeOutlookApp(stores),
+                    pythoncom_module=com,
+                ),
+            )
+            self.addCleanup(app.close)
+            server = create_server(app, port=0)
+            self.addCleanup(server.server_close)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            base = f"http://127.0.0.1:{server.server_port}"
+
+            with urlopen(base, timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertIn('<option value="all">무제한 (전체)</option>', html)
+
+            # Invalid limits are rejected.
+            for bad_limit in (0, -1, True, "500"):
+                code, _ = self._post(
+                    f"{base}/api/v2/outlook/messages",
+                    app.token,
+                    {
+                        "folder": "user@company.com/받은 편지함",
+                        "days": None,
+                        "limit": bad_limit,
+                        "expectedRoot": str(app.workspace_root),
+                    },
+                )
+                self.assertEqual(code, 400)
+
+            # limit=null fetches all 505 messages past the previous 500 cap.
+            code, body = self._post(
+                f"{base}/api/v2/outlook/messages",
+                app.token,
+                {
+                    "folder": "user@company.com/받은 편지함",
+                    "days": None,
+                    "limit": None,
+                    "expectedRoot": str(app.workspace_root),
+                },
+            )
+            self.assertEqual(code, 200)
+            msgs = body["messages"]
+            self.assertEqual(len(msgs), total_items)
+            tail_keys = [m["dedupKey"] for m in msgs[500:]]
+            self.assertEqual(len(tail_keys), 5)
+
+            # Exporting only the 5 messages beyond 500 with limit=null succeeds.
+            code, exp = self._post(
+                f"{base}/api/v2/outlook/export",
+                app.token,
+                {
+                    "folder": "user@company.com/받은 편지함",
+                    "days": None,
+                    "limit": None,
+                    "dedupKeys": tail_keys,
+                    "saveImages": False,
+                    "enableOcr": False,
+                    "expectedRoot": str(app.workspace_root),
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual((exp["exported"], exp["skipped"], exp["failed"]), (5, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
