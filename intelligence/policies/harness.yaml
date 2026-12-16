@@ -7,12 +7,12 @@ fast_checks:
     cmd: "{python} scripts/manage_skills.py check"
     timeout_seconds: 30
   - name: repo docs cli and distribution
-    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_distribution.py"
+    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_harness_extensions.py tests/test_distribution.py"
     timeout_seconds: 60
 
 full_checks:
   - name: repo docs full suite
-    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_bootstrap.py tests/test_repo_docs_dogfood.py tests/test_repo_docs_intelligence_validator.py tests/test_repo_docs_retrieval.py tests/test_distribution.py"
+    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_harness_extensions.py tests/test_repo_docs_bootstrap.py tests/test_repo_docs_dogfood.py tests/test_repo_docs_intelligence_validator.py tests/test_repo_docs_retrieval.py tests/test_distribution.py"
     timeout_seconds: 120
   - name: studio v2 e2e smoke
     cmd: "{python} -m unittest tests/test_studio_v2_e2e_smoke.py"
@@ -30,7 +30,7 @@ feature_checks:
   - name: repo-docs-harness
     feature: Repo Docs Agent Harness
     paths: [".agents/skills/repo-docs-intelligence-bootstrap/", "scripts/manage_skills.py", "intelligence/policies/harness.yaml", "docs/FEATURES.md"]
-    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_intelligence_validator.py"
+    cmd: "{python} -m unittest tests/test_repo_docs_cli.py tests/test_repo_docs_harness_extensions.py tests/test_repo_docs_intelligence_validator.py"
     timeout_seconds: 120
   - name: studio-v2-e2e
     feature: 위키 생성·낙관적 병합·메타 동기화

@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,10 +9,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI_PATH = ROOT / ".agents" / "skills" / "repo-docs-intelligence-bootstrap" / "scripts" / "repo_docs.py"
-SPEC = importlib.util.spec_from_file_location("repo_docs_ext_target", CLI_PATH)
-assert SPEC is not None and SPEC.loader is not None
-repo_docs = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(repo_docs)
 
 
 class RepoDocsHarnessExtensionTests(unittest.TestCase):
@@ -126,6 +119,11 @@ class RepoDocsHarnessExtensionTests(unittest.TestCase):
         )
         self.assertEqual(packet_stale["completeness_gaps"]["untouched_test_signals"], [])
 
+        # Explicit feature verification without --changed-files must not false-trigger stale_for_changed_files.
+        self.run_cli("verify", "--feature", "intake")
+        packet_feature_verified = self.run_cli("review-packet", "--changed-files", "state/changed2.txt")["data"]
+        self.assertEqual(packet_feature_verified["completeness_gaps"]["unverified_features"], [])
+
     def test_loop_extracts_verified_lessons_and_supports_legacy_state(self) -> None:
         self.run_cli("bootstrap", "--retrieval", "off")
         self.write("state/gate_ok.txt", "no\n")
@@ -173,6 +171,25 @@ class RepoDocsHarnessExtensionTests(unittest.TestCase):
         self.assertEqual(len(status["verified_lessons"]), 1)
         self.assertEqual(status["verified_lessons"][0]["scope"], "invariant")
         self.assertEqual(status["verified_lessons"][0]["suggested_target"], "intelligence/policies/harness.yaml")
+
+        # Recurring active blocker (fp_A -> fp_B -> fp_A) must NOT emit fp_A as a resolved lesson.
+        recurring = json.loads(loop_file.read_text(encoding="utf-8"))
+        recurring["round"] = 3
+        recurring["loop_state"] = "running"
+        recurring["blocker_fingerprint"] = "sha256:aaa"
+        recurring["consecutive_repeats"] = 1
+        recurring["history"] = [
+            {"round": 1, "status": "gate_blocked", "blocker_fingerprint": "sha256:aaa", "consecutive_repeats": 1, "origin": "synthetic", "continuation_allowed": True, "reason": "retry_blockers"},
+            {"round": 2, "status": "gate_blocked", "blocker_fingerprint": "sha256:bbb", "consecutive_repeats": 1, "origin": "synthetic", "continuation_allowed": True, "reason": "retry_blockers"},
+            {"round": 3, "status": "gate_blocked", "blocker_fingerprint": "sha256:aaa", "consecutive_repeats": 1, "origin": "synthetic", "continuation_allowed": True, "reason": "retry_blockers"},
+        ]
+        recurring["audit_log"] = []
+        loop_file.write_text(json.dumps(recurring), encoding="utf-8")
+        recurring_status = self.run_cli("loop", "status")["data"]
+        self.assertEqual(
+            [item["blocker_fingerprint"] for item in recurring_status["verified_lessons"]],
+            ["sha256:bbb"],
+        )
 
     def test_optional_dormant_lessons_yaml_matching_and_warning(self) -> None:
         self.run_cli("bootstrap", "--retrieval", "off")
@@ -222,6 +239,17 @@ class RepoDocsHarnessExtensionTests(unittest.TestCase):
         self.assertNotIn("matched_lessons", orient_bad["data"])
         self.assertIn("lessons_warning", orient_bad["diagnostics"])
         self.assertIn("scope", orient_bad["diagnostics"]["lessons_warning"])
+
+        # Escaping or absolute paths in lessons.yaml are rejected with a non-blocking warning.
+        for bad_path in ("../outside.py", "/etc/passwd"):
+            self.write(
+                "intelligence/policies/lessons.yaml",
+                f"lessons:\n  - id: escape\n    paths: [\"{bad_path}\"]\n    rule: \"reject\"\n",
+            )
+            res = self.run_cli("orient", "--paths", "src/merge/engine.py")
+            self.assertNotIn("matched_lessons", res["data"])
+            self.assertIn("lessons_warning", res["diagnostics"])
+            self.assertIn("inside the repository", res["diagnostics"]["lessons_warning"])
 
 
 if __name__ == "__main__":

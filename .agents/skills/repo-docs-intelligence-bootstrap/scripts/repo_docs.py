@@ -1679,7 +1679,13 @@ def read_lessons(root):
                 not isinstance(value, str) or not value.strip() for value in raw_paths
             ):
                 raise ValueError(f"{where}.paths must be a non-empty list of non-empty strings.")
-            norm_paths = [posixpath.normpath(value.strip().replace("\\", "/")) for value in raw_paths]
+            norm_paths = []
+            for value in raw_paths:
+                cleaned = value.strip().replace("\\", "/")
+                norm = posixpath.normpath(cleaned)
+                if cleaned.startswith("/") or norm == ".." or norm.startswith("../"):
+                    raise ValueError(f"{where}.paths must stay inside the repository: '{value}'.")
+                norm_paths.append(norm)
             scope = entry.get("scope", "domain")
             if scope not in ("invariant", "domain"):
                 raise ValueError(f"{where}.scope must be 'invariant' or 'domain'.")
@@ -2239,9 +2245,10 @@ def extract_verified_lessons(state):
     seen_fps = set()
     used_steer_keys = set()
 
+    active_fp = state.get("blocker_fingerprint")
     for index, entry in enumerate(history):
         fp = entry.get("blocker_fingerprint")
-        if not fp or fp in seen_fps:
+        if not fp or fp in seen_fps or fp == active_fp:
             continue
         resolved_round = None
         for later in history[index + 1:]:
@@ -2691,7 +2698,7 @@ def build_completeness_gaps(root, paths, impact):
                 unverified_features.append({
                     "id": feature["id"], "name": feature["name"], "reason": "check_not_passed",
                 })
-            elif record["mode"] != "all":
+            elif record["mode"] == "impacted" or bool(record_changed):
                 feature_changed = [path for path in paths if feature_matches_paths(feature, [path])]
                 if feature_changed and not set(feature_changed).issubset(record_changed):
                     unverified_features.append({

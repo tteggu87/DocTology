@@ -2,7 +2,7 @@
 title: Repo Docs CLI 회귀 대조(regressed_checks)·누락 검토(completeness_gaps)·검증 교훈(verified_lessons / lessons.yaml) 확장 계획
 type: implementation-plan
 plan_id: PLAN-2026-12-16-REPO-DOCS-HARNESS
-status: active
+status: completed
 last_updated: 2026-12-16
 decision_refs: []
 evidence_refs: []
@@ -74,13 +74,9 @@ evidence_refs: []
 
 ## Stages
 
-1. **문서화 (완료 예정)**: 본 구현 계획 작성 및 `docs/plans/README.md` 등록.
-2. **CLI 및 템플릿 구현 (Codex 워커)**: `repo_docs.py`에 `regressed_checks`, `completeness_gaps`, `verified_lessons`, 선택적 `lessons.yaml` 휴면 매칭 구현 및 `assets/intelligence/lessons.template.yaml`, `references/` 문서 갱신.
-3. **회귀 테스트 및 검증**: `tests/test_repo_docs_cli.py`, `tests/test_distribution.py` 확장 후 `manage_skills.py check`, `unittest` 전체 스위트, Repo Docs 검증 통과 확인.
-
-## Current Next Action
-
-Codex 워커(`run_codex_task`)에 본 계획의 Stage 2~3 구현 및 테스트를 위임하고 결과를 검토한다.
+1. **문서화 (완료)**: 본 구현 계획 작성 및 `docs/plans/README.md` 등록.
+2. **CLI 및 템플릿 구현 (완료)**: `repo_docs.py`에 `regressed_checks`, `completeness_gaps`, `verified_lessons`, 선택적 `lessons.yaml` 휴면 매칭 구현 및 `assets/intelligence/lessons.template.yaml`, `references/` 문서 갱신.
+3. **회귀 테스트 및 검증 (완료)**: `tests/test_repo_docs_harness_extensions.py` 및 `tests/test_distribution.py` 확장, `intelligence/policies/harness.yaml` 등록 후 `manage_skills.py check`, `unittest` 전체 스위트, Repo Docs 검증 통과 확인.
 
 ## Verification
 
