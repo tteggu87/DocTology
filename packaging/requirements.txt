@@ -5,6 +5,6 @@ setuptools==84.2.1
 numpy
 onnx
 onnxruntime
-tokenizers
+tokenizers<1
 Pillow
 PyYAML
