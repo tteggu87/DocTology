@@ -2240,6 +2240,7 @@ async function bootstrap() {
   $("runs-section").classList.toggle("hidden", !hasIngest);
   $("onnx-settings-btn").hidden = state.mode !== "wiki";
   $("status-onnx-settings-btn").hidden = $("onnx-settings-btn").hidden;
+  $("refresh-fts-btn").hidden = state.mode !== "wiki";
   $("chat-scope-bar").hidden = state.mode !== "wiki";
   syncSourceScopeChips();
   intakeController.setIntakeBusy(false);
@@ -2614,6 +2615,26 @@ $("retrieval-badge").addEventListener("click", () => {
   refreshDiagnostics();
 });
 $("refresh-status-btn").addEventListener("click", refreshDiagnostics);
+$("refresh-fts-btn").addEventListener("click", async () => {
+  const btn = $("refresh-fts-btn");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = "색인 갱신 중…";
+  try {
+    const res = await apiPost("/api/v2/retrieval/refresh-fts", { expectedRoot: state.workspaceRoot });
+    if (!res.ok || res.body.status === "error") {
+      throw new Error(res.body?.error || res.body?.rawIndexRefresh?.error || `HTTP ${res.status}`);
+    }
+    showToast("원문·위키 키워드(FTS) 색인을 갱신했습니다.");
+    await refreshDiagnostics();
+  } catch (err) {
+    showToast("키워드 색인 갱신 실패 · " + err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
 $("status-onnx-settings-btn").addEventListener("click", () => {
   $("status-dialog").close();
   openOnnxSettings();

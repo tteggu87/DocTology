@@ -78,6 +78,10 @@ body {
 .brand svg { width: 27px; height: 32px; }
 .brand strong { font-size: var(--heading); font-weight: 760; letter-spacing: -.065em; }
 .brand span { font-size: var(--control); color: var(--muted); margin-left: 2px; }
+.brand .brand-credit {
+  font-size: var(--meta); color: var(--slate); font-weight: 600;
+  margin-left: 6px; padding-left: 8px; border-left: 1px solid var(--wire);
+}
 .brand:hover strong { color: var(--blue); }
 .workspace-identity, .topbar-right { display: flex; align-items: center; gap: 12px; font-size: var(--meta); }
 .workspace-identity { border-left: 1px solid var(--wire); padding-left: 20px; overflow: hidden; }
@@ -203,6 +207,8 @@ body {
 .empty-state h1 { margin-bottom: 8px; }
 .workspace-summary { color: var(--muted); font-size: var(--reading); max-width: 65ch; }
 .suggestions { display: grid; margin-top: 22px; }
+.opening-credit { margin: 8px 0 0; font-size: var(--meta); color: var(--slate); }
+.opening-credit strong { color: var(--ink); font-weight: 680; }
 .workbench .suggestion {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left;
   border-top: 1px solid var(--rule); padding: 11px 4px; font-size: var(--control); color: var(--slate);

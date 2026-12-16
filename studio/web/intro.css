@@ -145,8 +145,19 @@
   letter-spacing: -0.035em;
   word-break: keep-all;
 }
+.intro-credit {
+  margin: 8px 16px 0;
+  color: #5c666d;
+  text-align: center;
+  font: 500 13.5px/1.45 var(--font-sans, system-ui, sans-serif);
+  letter-spacing: -0.015em;
+}
+.intro-credit strong {
+  color: var(--ink);
+  font-weight: 700;
+}
 .intro-actions { margin-top: 18px; }
-.is-playing .intro-tagline { animation: intro-caption 520ms var(--ease) 1360ms backwards; }
+.is-playing .intro-tagline, .is-playing .intro-credit { animation: intro-caption 520ms var(--ease) 1360ms backwards; }
 .is-playing .intro-actions { animation: intro-caption 420ms var(--ease) 140ms backwards; }
 .intro-enter {
   display: inline-flex;
@@ -182,7 +193,7 @@
 }
 @media (max-height: 420px) {
   .intro-truss-spacer { height: 21vh; }
-  .intro-tagline, .intro-actions { margin-top: 8px; }
+  .intro-tagline, .intro-credit, .intro-actions { margin-top: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .studio-intro { display: none; }

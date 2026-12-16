@@ -293,7 +293,42 @@ def save_onnx_config(workspace_root: Path, payload: dict[str, Any]) -> dict[str,
                 else:
                     catalog.unlink(missing_ok=True)
             raise
+    if "disabled" in actions and payload.get("disabled") is True:
+        # Ensure raw keyword FTS is fresh immediately when switching to keyword-only mode.
+        try:
+            WikiBootstrapBinding.refresh_raw_fts_index(workspace_root)
+        except Exception:
+            pass
     return load_onnx_config_state(workspace_root)
+
+
+def refresh_lexical_fts(workspace_root: Path) -> dict[str, Any]:
+    """Rebuild lexical SQLite FTS indexes (raw + wiki) without requiring ONNX embeddings."""
+    root = Path(workspace_root).resolve()
+    raw_refresh = WikiBootstrapBinding.refresh_raw_fts_index(root)
+    wiki_refresh: dict[str, Any] = {"status": "skipped", "reason": "sqlite_not_configured"}
+    schema = root / _SCHEMA
+    if not _linked(schema) and schema.is_file():
+        mod = WikiBootstrapBinding._load_module(root)
+        if mod is None:
+            wiki_refresh = {"status": "error", "error": "retrieval_binding_unavailable"}
+        else:
+            try:
+                pages, chunks, _ = mod.indexer.rebuild(root, mod.indexer.DEFAULT_CHUNK_THRESHOLD)
+                wiki_refresh = {
+                    "status": "refreshed",
+                    "pages": pages,
+                    "chunks": chunks,
+                    "dbPath": "state/wiki_index.sqlite",
+                }
+            except Exception as exc:
+                wiki_refresh = {"status": "error", "error": str(exc)}
+    ok = raw_refresh.get("status") != "error" and wiki_refresh.get("status") != "error"
+    return {
+        "status": "refreshed" if ok else "error",
+        "rawIndexRefresh": raw_refresh,
+        "wikiIndexRefresh": wiki_refresh,
+    }
 
 
 def clear_onnx_config(workspace_root: Path) -> dict[str, Any]:

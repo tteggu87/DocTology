@@ -835,9 +835,9 @@ class UnifiedRetrieval:
 
     @staticmethod
     def _probe_raw_compounds(conn, terms, hits, direct, inv, allowed_paths, source_label, limit):
-        """Try substrings for Korean words that lack enough token matches."""
-        bases = list(dict.fromkeys(particle_base(term) for term in terms))
-        compounds = [term for term in bases if re.fullmatch(r"[가-힣]{2,}", term)][:12]
+        """Try substrings for Korean and attached alphanumeric terms lacking token matches."""
+        bases = list(dict.fromkeys(particle_base(term).casefold() for term in terms))
+        compounds = [term for term in bases if re.fullmatch(r"[가-힣0-9a-z]{2,}", term)][:12]
         if not compounds:
             return
         allowed = " AND studio_path_allowed(d.path)" if allowed_paths is not None else ""
@@ -856,7 +856,7 @@ class UnifiedRetrieval:
                 compounds = [term for term in compounds if conn.execute(present, (f'"{term}"*',)).fetchone() is None]
                 if not compounds:
                     return
-            where = " OR ".join("instr(f.content, ?) > 0" for _ in compounds)
+            where = " OR ".join("instr(lower(f.content), ?) > 0" for _ in compounds)
             for (rel,) in conn.execute(
                 f"""SELECT DISTINCT d.path FROM raw_chunk_fts f
                     JOIN raw_chunks c ON c.rowid = f.rowid
@@ -1088,6 +1088,7 @@ class UnifiedRetrieval:
         doc_snippets: dict[str, str] = {}
         doc_chars: dict[str, int] = {}
         adjacency: dict[str, set[str]] = {}
+        live_sqlite_hits: set[str] = set()
         scanned_count = 0
         t_scan = time.perf_counter()
 
@@ -1137,6 +1138,7 @@ class UnifiedRetrieval:
                         translation /= 1.0 + len(norm_body) / 14000.0
                     score += translation
                 if rel in sqlite_hits and score > 0:
+                    live_sqlite_hits.add(rel)
                     score += 5.0
                 for term in sorted(local.codes):
                     if span := identifier_span(term, text):
@@ -1163,6 +1165,7 @@ class UnifiedRetrieval:
                         doc_freq[term] = doc_freq.get(term, 0) + 1
                         lexical_term_matches.setdefault(rel, set()).add(term)
                 if rel in sqlite_hits and score > 0:
+                    live_sqlite_hits.add(rel)
                     score += 5.0
 
             if precise and rel not in named and rel not in precise.code_paths:
@@ -1236,6 +1239,12 @@ class UnifiedRetrieval:
                     path=path, title=doc_titles[path], score=score, lexical_score=score,
                     source=sqlite_hits.get(path, "lexical_scan"), snippet=doc_snippets[path],
                 )
+            for path, source_label in sqlite_hits.items():
+                if path in live_sqlite_hits and path not in lexical_candidates and path in doc_titles:
+                    lexical_candidates[path] = RankedCandidate(
+                        path=path, title=doc_titles[path], score=5.0, lexical_score=5.0,
+                        source=source_label, snippet=doc_snippets.get(path, ""),
+                    )
         exact_code = bool(local and local.code_hits)
         term_matches = local.tf if local else lexical_term_matches
         outcome = rank_sleek_v3(

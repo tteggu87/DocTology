@@ -16,6 +16,7 @@
     </div>
     <div class="intro-truss-spacer" aria-hidden="true"></div>
     <p class="intro-tagline">흩어진 원문에서 지식 그래프가 자라는 로컬 작업실</p>
+    <p class="intro-credit">만든 사람 · <strong>황성환</strong></p>
     <div class="intro-actions">
       <button id="intro-enter" class="intro-enter" type="button">작업실 열기 <span aria-hidden="true">→</span></button>
     </div>
@@ -39,7 +40,7 @@
   <header class="topbar">
     <button id="brand-replay" class="brand" type="button" aria-label="DocTology Studio 시작 화면 다시 보기" title="시작 화면 다시 보기">
       <svg viewBox="0 0 64 72" aria-hidden="true"><use href="#studio-mark"/></svg>
-      <strong>doctology</strong><span>Studio</span>
+      <strong>doctology</strong><span>Studio</span><span class="brand-credit">만든 사람 황성환</span>
     </button>
     <div class="workspace-identity">
       <span id="mode-badge">위키</span><span id="workspace-root" class="workspace-path">연결 확인 중</span>
@@ -119,6 +120,7 @@
             </div>
             <h1>문서에서 답을 찾으세요</h1>
             <p class="workspace-summary"></p>
+            <p class="opening-credit">만든 사람 · <strong>황성환</strong></p>
             <div class="suggestions" aria-label="문서 기반 추천 질문"></div>
           </div>
         </template>
@@ -530,6 +532,7 @@
       <button id="copy-diag-btn" type="button" title="현재 상태·오류 진단 스냅샷 복사">진단 복사</button>
       <button id="status-llm-settings-btn" type="button" aria-haspopup="dialog" aria-controls="llm-settings-dialog">API 설정</button>
       <button id="status-onnx-settings-btn" type="button" aria-haspopup="dialog" aria-controls="onnx-settings-dialog" hidden>ONNX 설정</button>
+      <button id="refresh-fts-btn" type="button" title="ONNX 없이 위키·원문 키워드(FTS) 색인을 다시 만듭니다" hidden>키워드 색인 갱신</button>
       <button id="refresh-status-btn" type="button">상태 다시 확인</button>
     </footer>
   </dialog>

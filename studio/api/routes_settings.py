@@ -9,6 +9,7 @@ from studio.core.onnx_config import (
     get_onnx_reindex_status,
     load_onnx_config_state,
     rebuild_onnx_vectors,
+    refresh_lexical_fts,
     save_onnx_config,
     scan_onnx_folder,
 )
@@ -80,6 +81,23 @@ def handle_settings_get(handler: Any, app: "StudioServerApp", route: str) -> boo
 
 
 def handle_settings_post(handler: Any, app: "StudioServerApp", route: str) -> bool:
+    if route == "/api/v2/retrieval/refresh-fts":
+        if app.mode != "wiki":
+            handler.close_connection = True
+            handler._send_json({"error": "FTS refresh requires wiki mode"}, code=403)
+            return True
+        body = handler._read_json_body()
+        if body is None:
+            return True
+        if body.get("expectedRoot") is None:
+            handler._send_json({"error": "expectedRoot is required"}, code=400)
+            return True
+        try:
+            handler._send_json(refresh_lexical_fts(app.workspace_root))
+        except (OSError, ValueError) as exc:
+            handler._send_json({"error": str(exc)}, code=400)
+        return True
+
     if route in {"/api/v2/onnx/config", "/api/v2/onnx/reindex", "/api/v2/onnx/scan-folder"}:
         if app.mode != "wiki":
             handler.close_connection = True
