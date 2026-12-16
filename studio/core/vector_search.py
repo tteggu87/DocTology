@@ -106,6 +106,7 @@ def _merge_block(previous: list[dict], rows: list[sqlite3.Row], scores, query: l
 def semantic_batch(
     conn: sqlite3.Connection, queries: list[str], provider, limit: int, mod, *,
     scope: str = "all", allowed_paths: Collection[str] | None = None,
+    covered_raw_paths: set[str] | None = None,
 ) -> dict[str, list[dict]]:
     """Share one checked vector scan across unique questions in the caller's snapshot."""
     # Singleton inference preserves the live prefix, padding and query embedding.
@@ -117,6 +118,7 @@ def semantic_batch(
     if count == 0 or scope == "raw":
         hits = _include_passages(
             conn, provider, mod, vectors, {q: [] for q in vectors}, limit, scope, allowed_paths=allowed_paths,
+            covered_raw_paths=covered_raw_paths,
         )
         if not count and not any(hits.values()):
             raise mod.SemanticLaneUnavailable("no current vectors match this search scope")
@@ -138,7 +140,8 @@ def semantic_batch(
                                  limit, provider.preprocessing_identity, **options)
             for q, vector in vectors.items()
         }
-        return _include_passages(conn, provider, mod, vectors, results, limit, scope, allowed_paths=allowed_paths)
+        return _include_passages(conn, provider, mod, vectors, results, limit, scope, allowed_paths=allowed_paths,
+                                 covered_raw_paths=covered_raw_paths)
 
     normalized = {q: mod.normalize_vector(vector) for q, vector in vectors.items()}
     dimensions = len(next(iter(normalized.values())))
@@ -177,11 +180,13 @@ def semantic_batch(
         raise mod.SemanticLaneUnavailable("no current vectors match the model, tokenizer, and query dimensions")
     if covered != count:
         raise mod.SemanticLaneUnavailable(f"semantic vector cohort is incomplete ({covered}/{count} chunks)")
-    return _include_passages(conn, provider, mod, vectors, results, limit, scope, allowed_paths=allowed_paths)
+    return _include_passages(conn, provider, mod, vectors, results, limit, scope, allowed_paths=allowed_paths,
+                             covered_raw_paths=covered_raw_paths)
 
 
 def _include_passages(
     conn, provider, mod, vectors, primary, limit, scope, *, allowed_paths: Collection[str] | None = None,
+    covered_raw_paths: set[str] | None = None,
 ):
     """Validate each optional index in isolation before using its candidates."""
     if limit <= 0:
@@ -194,6 +199,7 @@ def _include_passages(
     unavailable = []
     for name, blocks in sources:
         merged = None
+        covered = set()
         try:
             for rows in blocks:
                 import numpy as np
@@ -213,12 +219,16 @@ def _include_passages(
                         merged[q] = _merge_block(
                             merged[q], group, scores, query, tolerance, limit, mod, allowed_paths=allowed_paths,
                         )
+                if name == "extra" and covered_raw_paths is not None:
+                    covered.update(row["path"] for row in rows if row["path"].startswith("raw/"))
         except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError, ImportError,
                 sqlite3.Error, mod.SemanticLaneUnavailable):
             unavailable.append(name)
             continue
         if merged is not None:
             primary = merged
+            if covered_raw_paths is not None:
+                covered_raw_paths.update(covered)
     if unavailable and not any(primary.values()):
         raise mod.SemanticLaneUnavailable("No valid vectors in the requested scope")
     for hits in primary.values():
@@ -230,6 +240,7 @@ def _include_passages(
 
 def semantic_candidates(
     conn: sqlite3.Connection, args: argparse.Namespace, config, mod, *, allowed_paths: Collection[str] | None = None,
+    covered_raw_paths: set[str] | None = None,
 ) -> list[dict]:
     """Live search over the binding's current index, using one provider per call."""
     with closing(mod.provider_from_config(config)) as provider:
@@ -240,6 +251,7 @@ def semantic_candidates(
             return semantic_batch(
                 conn, [args.query], provider, args.limit, mod,
                 scope=getattr(args, "scope", "all"), allowed_paths=allowed_paths,
+                covered_raw_paths=covered_raw_paths,
             )[args.query]
         finally:
             conn.execute("RELEASE studio_semantic")

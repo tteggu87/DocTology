@@ -5,7 +5,7 @@ export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.npm-
 if [ -n "${WIKI_STUDIO_PYTHON:-}" ]; then
   CANDIDATES=("$WIKI_STUDIO_PYTHON")
 else
-  CANDIDATES=(python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python)
+  CANDIDATES=(python3 "$HOME/.local/bin/python3" /opt/homebrew/bin/python3 /usr/local/bin/python3 python)
 fi
 for PYTHON in "${CANDIDATES[@]}"; do
   if "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then

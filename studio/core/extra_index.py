@@ -99,7 +99,7 @@ def refresh_extra(root: Path, *, overflow: bool | None = None, on_progress=None)
                                 (provider.model_identity, provider.tokenizer_identity,
                                  provider.preprocessing_identity)).fetchone()
             if not dims and mod.count_semantic_chunks(conn):
-                raise ValueError("Rebuild the primary ONNX index first")
+                raise mod.IndexStateError("Rebuild the primary ONNX index first")
             dimensions = dims[0] if dims else len(provider.embed_query("index"))
             snapshot = {}
             fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=".extra-vectors-")

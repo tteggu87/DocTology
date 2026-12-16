@@ -122,7 +122,7 @@ def _evaluate(graph: WikiChatGraph, questions: list[dict], limit: int, *, observ
         # The evaluated read set is exactly the top K. Do not credit off-list link expansion.
         state.budget.max_docs = len(paths)
         _, excerpts, _ = graph.read_and_expand(
-            state, hints={c.path: c.passage or c.snippet for c in result.candidates}, inventory=current,
+            state, hints={c.path: c.read_hint for c in result.candidates}, inventory=current,
         )
         times.append((perf_counter() - start) * 1000)
         sizes.append(state.budget.used_chars)

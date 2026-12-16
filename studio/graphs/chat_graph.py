@@ -16,10 +16,10 @@ from studio.core.citations import CitationIndex, answer_links, normalize_citatio
 from studio.core.evidence_check import assess_evidence
 from studio.core.extractors import extraction_issues
 from studio.core.llm import LLMCancelledError, LLMClient, LLMMessage, LLMRequest
-from studio.core.passage_windows import PassageRef
 from studio.core.reasoning import reasoning_profile
 from studio.core.retrieval import (
     DocumentInventory,
+    ReadHint,
     ReadReceipt,
     UnifiedRetrieval,
     is_full_source_scope,
@@ -374,7 +374,7 @@ class WikiChatGraph:
         state: ChatState,
         *,
         history: list[dict] | None = None,
-        hints: dict[str, str | PassageRef] | None = None,
+        hints: dict[str, ReadHint] | None = None,
         inventory: DocumentInventory | None = None,
         source_scope: dict[str, bool] | None = None,
         full_inventory: DocumentInventory | None = None,
@@ -400,7 +400,11 @@ class WikiChatGraph:
         ret_scope = "wiki" if not scope_cfg["raw"] else ("raw" if not scope_cfg["wiki"] else "all")
         result = self.retrieval.search(state.query, limit=8, scope=ret_scope, inventory=inv)
         state.warnings.extend(result.warnings)
-        if result.metadata.get("scanLimited") and (state.intent == "overview" or not result.metadata.get("onnxUsed")):
+        if result.metadata.get("scanLimited") and (
+            state.intent == "overview"
+            or not result.metadata.get("onnxUsed")
+            or result.metadata.get("semanticCoverageIncomplete")
+        ):
             count = result.metadata.get("scanCount")
             scope = f"{len(inv):,}개 중 {count:,}개 문서" if isinstance(count, int) else "일부 문서"
             state.warnings.append(f"본문 검색 범위 제한 · {scope}의 본문만 직접 검색했습니다.")
@@ -410,8 +414,8 @@ class WikiChatGraph:
             for label in result.metadata.get("candidateSources", {}).get(cand.path, [cand.source]):
                 if label not in labels:
                     labels.append(label)
-            if hints is not None and (cand.passage or cand.snippet):
-                hints.setdefault(cand.path, cand.passage or cand.snippet)
+            if hints is not None and cand.read_hint:
+                hints.setdefault(cand.path, cand.read_hint)
         if state.intent == "overview":
             seeds = [p for p in ("wiki/_meta/index.md", "README.md", "README.ko.md", "AGENTS.md") if p in inv]
             merged: list[str] = list(seeds)
@@ -462,7 +466,7 @@ class WikiChatGraph:
 
         meta = getattr(result, "metadata", None) or {}
         for key in ("onnxUsed", "passageHits", "searchProfile", "searchProfileLabel",
-                    "scanLimited", "scanCount", "scanTotal", "scanLimit"):
+                    "scanLimited", "scanCount", "scanTotal", "scanLimit", "semanticCoverageIncomplete"):
             if key in meta:
                 state.retrieval_usage[key] = meta[key]
         if meta.get("fusionMode"):
@@ -505,7 +509,7 @@ class WikiChatGraph:
         state: ChatState,
         *,
         cancel_event: threading.Event | None = None,
-        hints: dict[str, str | PassageRef] | None = None,
+        hints: dict[str, ReadHint] | None = None,
         inventory: DocumentInventory | None = None,
         emit: Callable[[GraphEvent], None] | None = None,
     ) -> tuple[ChatState, dict[str, ReadReceipt], list[GraphEvent]]:

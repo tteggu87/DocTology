@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Collection, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 import hashlib
@@ -21,7 +21,8 @@ import time
 from typing import Any, Callable
 import unicodedata
 
-from studio.core.query_terms import expanded_terms, identifier_span
+from studio.core.query_terms import expanded_terms, identifier_matches, identifier_span, particle_base
+from studio.core.gates import WriterLock
 from studio.core.model_preferences import disabled, preferences
 from studio.core.passage_windows import PassageRef
 from studio.core.passage_index import INDEX as PASSAGE_INDEX, passage_status
@@ -48,11 +49,14 @@ _REPO_SKILL_RETRIEVAL = (
     / "wiki_retrieval.py"
 )
 _LOADED_BOOTSTRAP_MODULES: dict[str, Any] = {}
+_BOOTSTRAP_LOAD_LOCK = threading.Lock()
+_RAW_FTS_REFRESH_LOCK = threading.Lock()
 _INDEX_SPECS = (
     ("studio_search", "studio_fts"),
     ("wiki_index", "vault_wiki_fts"),
     ("raw_index", "vault_raw_fts"),
 )
+ReadHint = str | PassageRef | tuple[str, ...]
 
 
 def _extract_raw_link_targets(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -107,6 +111,11 @@ class SearchCandidate:
     snippet: str = ""
     origin: str = "primary"
     passage: PassageRef | None = None
+    lexical_focus: tuple[str, ...] = ()
+
+    @property
+    def read_hint(self) -> ReadHint:
+        return self.lexical_focus or self.passage or self.snippet
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,11 +198,13 @@ def _snippet(text: str, terms: list[str], limit: int = 280) -> str:
 
 
 def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: bool = False,
-                    technical: bool = False, precision: bool = False) -> int:
+                    technical: bool = False, precision: bool = False, lexical_focus: tuple[str, ...] = ()) -> int:
     """Choose a character window in the current text, never in a normalized copy."""
     if len(text) <= limit:
         return 0
     terms = _extract_terms(query)
+    if not korean:
+        terms = list(dict.fromkeys(particle_base(term) for term in terms))
     # A clipped window can turn DOC-123 into a spurious DOC-12 at its edge.
     # Match codes against the complete original text to retain character offsets.
     if korean:
@@ -201,14 +212,14 @@ def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: boo
             span = identifier_span(term, text)
             if span:
                 return max(0, min(span[0] - limit // 3, len(text) - limit))
-    if precision:
+    if precision and not lexical_focus:
         center = passage_offset(text, limit, query)
         if center is not None:
             return center
     # Semantic candidates can carry a heading path instead of a literal query hit.
     anchor = _normalize(hint.rsplit(" > ", 1)[-1].strip()[:240])
     aliases = concepts(query) if technical else ()
-    best_offset, best_score = 0, (0, False, 0, 0)
+    best_offset, best_score = 0, (0, 0, False, 0, 0)
     for start in range(0, len(text), max(1, limit // 2)):
         window = _normalize(text[start : start + limit])
         matched = [t for t in terms if (term_hits(t, window) if korean else t in window)]
@@ -217,7 +228,8 @@ def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: boo
         last_hit = max((window.find(term) for term in matched), default=0)
         trailing = min(1000, limit - last_hit) if matched else 0
         translations = sum(any(w in window for w in group.split()) for group in aliases)
-        score = (len(matched) + translations, has_anchor, sum(map(len, matched)), trailing)
+        focused_matches = sum(term_hits(term, window) for term in lexical_focus)
+        score = (focused_matches, len(matched) + translations, has_anchor, sum(map(len, matched)), trailing)
         if score > best_score:
             best_offset, best_score = start, score
         if start + limit >= len(text):
@@ -226,7 +238,7 @@ def _focused_offset(text: str, limit: int, query: str, hint: str, *, korean: boo
 
 
 class WikiBootstrapBinding:
-    """One-way read-only adapter to llm-wiki-bootstrap's wiki_retrieval.py."""
+    """Adapter to the repository's bundled retrieval scripts."""
 
     @staticmethod
     def _resolve_script(workspace_root: Path) -> Path | None:
@@ -238,9 +250,22 @@ class WikiBootstrapBinding:
 
     @classmethod
     def _load_module(cls, workspace_root: Path) -> Any | None:
+        return cls._load_bundled_script(cls._resolve_script(workspace_root))
+
+    @classmethod
+    def _load_raw_module(cls, workspace_root: Path) -> Any | None:
         script = cls._resolve_script(workspace_root)
-        if script is None:
+        return cls._load_bundled_script(script.with_name("raw_retrieval.py") if script else None)
+
+    @staticmethod
+    def _load_bundled_script(script: Path | None) -> Any | None:
+        if script is None or _linked(script) or not script.is_file():
             return None
+        with _BOOTSTRAP_LOAD_LOCK:
+            return WikiBootstrapBinding._import_bundled_script(script)
+
+    @staticmethod
+    def _import_bundled_script(script: Path) -> Any | None:
         key = str(script)
         cached = _LOADED_BOOTSTRAP_MODULES.get(key)
         if cached is not None:
@@ -251,7 +276,7 @@ class WikiBootstrapBinding:
             sys.path.insert(0, scripts_dir)
             added_path = True
         try:
-            spec = importlib.util.spec_from_file_location("_doctology_wiki_retrieval_ro", script)
+            spec = importlib.util.spec_from_file_location(f"_doctology_{script.stem}", script)
             if spec is None or spec.loader is None:
                 return None
             mod = importlib.util.module_from_spec(spec)
@@ -262,10 +287,47 @@ class WikiBootstrapBinding:
             return None
         finally:
             if added_path and scripts_dir in sys.path:
-                try:
-                    sys.path.remove(scripts_dir)
-                except ValueError:
-                    pass
+                sys.path.remove(scripts_dir)
+
+    @classmethod
+    def refresh_raw_fts_index(cls, workspace_root: Path) -> dict[str, Any]:
+        """Refresh the existing raw FTS layout from workspace Markdown."""
+        try:
+            root = Path(workspace_root).resolve()
+            raw = root / "raw"
+            database = root / "state" / "raw_index.sqlite"
+            mod = cls._load_raw_module(root)
+            if mod is None:
+                return {"status": "error", "error": "raw_retrieval_binding_unavailable"}
+            with _RAW_FTS_REFRESH_LOCK:
+                if _linked(raw) or (raw.exists() and raw.resolve() != raw):
+                    raise ValueError("Unsafe raw directory")
+                paths = mod.raw_markdown_paths(root)
+                if not paths and not database.exists() and not _linked(database):
+                    return {"status": "skipped", "reason": "no_raw_documents"}
+                engine = UnifiedRetrieval(root)
+                if any(not engine._is_safe_regular_file(path, max_bytes=None) for path in paths):
+                    raise ValueError("Unsafe raw Markdown path")
+                state = database.parent
+                if _linked(state) or (state.exists() and (not state.is_dir() or state.resolve() != state)):
+                    raise ValueError("Unsafe retrieval state directory")
+                for path in (state / "retrieval.lock", database, *(database.with_name(database.name + suffix)
+                                         for suffix in ("-wal", "-shm", "-journal"))):
+                    if _linked(path) or (path.exists() and
+                                         (not path.is_file() or path.stat().st_nlink != 1)):
+                        raise ValueError("Unsafe raw FTS index")
+                # The bundled builder takes the shared retrieval lock in SQLite
+                # vaults. Standalone raw indexing also needs serial first creation.
+                lock = nullcontext()
+                if not mod.chunker.schema_path_for(root).is_file():
+                    lock = WriterLock(root)
+                    if _linked(lock.lock_dir) or _linked(lock.lock_path):
+                        raise ValueError("Unsafe Studio writer lock")
+                with lock:
+                    result = mod.rebuild(root, database, mod.DEFAULT_CHUNK_BYTES)
+                return {"status": "refreshed", **result}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
 
     @staticmethod
     def _probe_packages() -> dict[str, bool]:
@@ -414,6 +476,7 @@ class WikiBootstrapBinding:
         scope: str = "all",
         *,
         allowed_paths: Collection[str] | None = None,
+        covered_raw_paths: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Run read-only ONNX semantic candidate retrieval when configured and current."""
         if disabled(workspace_root):
@@ -429,9 +492,12 @@ class WikiBootstrapBinding:
                 return [], None
             with closing(mod.open_current_index(workspace_root)) as conn:
                 args = argparse.Namespace(query=query, limit=max(limit * 2, 12), scope=scope)
-                rows = semantic_candidates(conn, args, config, mod, allowed_paths=allowed_paths)
+                rows = semantic_candidates(conn, args, config, mod, allowed_paths=allowed_paths,
+                                           covered_raw_paths=covered_raw_paths)
                 return list(rows or []), None
         except Exception as exc:
+            if covered_raw_paths is not None:
+                covered_raw_paths.clear()
             return [], f"ONNX 의미 검색 폴백: {exc}"
 
 
@@ -704,6 +770,7 @@ class UnifiedRetrieval:
         warnings: list[str] = []
         if not terms:
             return hits, warnings
+        terms = list(dict.fromkeys([*terms, *(particle_base(term) for term in terms)]))
 
         for name, source_label in _INDEX_SPECS:
             db_path = self.workspace_root / "state" / f"{name}.sqlite"
@@ -727,11 +794,19 @@ class UnifiedRetrieval:
                 lookup = _fts_query(conn, restrict_paths=allowed_paths is not None)
                 if lookup:
                     table, sql = lookup
-                    # The generated unicode61 indexes also admit short Korean words.
-                    match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
-                    for (rel,) in conn.execute(sql, (match_expr, limit * 3)):
-                        if rel in inv:
-                            hits.setdefault(rel, source_label)
+                    prefix = table in {"raw_chunk_fts", "chunk_fts"}
+                    match_expr = " OR ".join(
+                        '"' + term.replace('"', '""') + '"' + (
+                            "*" if prefix and len(term) >= 2 and identifier_matches(term, "") is None else ""
+                        )
+                        for term in terms
+                    )
+                    direct = dict.fromkeys(rel for (rel,) in conn.execute(sql, (match_expr, limit * 3)) if rel in inv)
+                    # Preserve FTS rank when putting candidates ahead of the scan cap.
+                    for rel in direct:
+                        hits.setdefault(rel, source_label)
+                    if table == "raw_chunk_fts":
+                        self._probe_raw_compounds(conn, terms, hits, direct, inv, allowed_paths, source_label, limit)
                     # Studio's trigram index cannot MATCH one- or two-character queries.
                     short = [term for term in terms if len(term) < 3]
                     if table == "document_fts" and short:
@@ -758,6 +833,44 @@ class UnifiedRetrieval:
                 conn.close()
         return hits, warnings
 
+    @staticmethod
+    def _probe_raw_compounds(conn, terms, hits, direct, inv, allowed_paths, source_label, limit):
+        """Try substrings for Korean words that lack enough token matches."""
+        bases = list(dict.fromkeys(particle_base(term) for term in terms))
+        compounds = [term for term in bases if re.fullmatch(r"[가-힣]{2,}", term)][:12]
+        if not compounds:
+            return
+        allowed = " AND studio_path_allowed(d.path)" if allowed_paths is not None else ""
+        conn.create_function("studio_raw_unmatched", 1, lambda path: path in inv and path not in direct)
+        # LIMIT bounds the returned paths. A VM budget also bounds work when
+        # a large index contains few or no matching compounds in the scope.
+        budget = iter(range(512))
+        conn.set_progress_handler(lambda: int(next(budget, None) is None), 1000)
+        try:
+            if len(direct) >= limit:
+                # A common word can fill the pool while a different word has no token match.
+                present = f"""SELECT 1 FROM raw_chunk_fts
+                              JOIN raw_chunks c ON c.rowid = raw_chunk_fts.rowid
+                              JOIN raw_documents d ON d.id = c.document_id
+                              WHERE raw_chunk_fts MATCH ?{allowed} LIMIT 1"""
+                compounds = [term for term in compounds if conn.execute(present, (f'"{term}"*',)).fetchone() is None]
+                if not compounds:
+                    return
+            where = " OR ".join("instr(f.content, ?) > 0" for _ in compounds)
+            for (rel,) in conn.execute(
+                f"""SELECT DISTINCT d.path FROM raw_chunk_fts f
+                    JOIN raw_chunks c ON c.rowid = f.rowid
+                    JOIN raw_documents d ON d.id = c.document_id
+                    WHERE studio_raw_unmatched(d.path){allowed} AND ({where}) LIMIT ?""",
+                (*compounds, max(1, limit - len(direct))),
+            ):
+                hits.setdefault(rel, source_label)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
+                raise
+        finally:
+            conn.set_progress_handler(None, 0)
+
     def _probe_semantic_candidates(
         self,
         query: str,
@@ -768,6 +881,7 @@ class UnifiedRetrieval:
         extra_hits: set[str] | None = None,
         *,
         allowed_paths: Collection[str] | None = None,
+        covered_raw_paths: set[str] | None = None,
     ) -> tuple[dict[str, RankedCandidate], list[str]]:
         if not query.strip() or disabled(self.workspace_root):
             return {}, []
@@ -785,6 +899,7 @@ class UnifiedRetrieval:
         else:
             raw_rows, warn = WikiBootstrapBinding.query_semantic(
                 self.workspace_root, query, limit, scope, allowed_paths=allowed_paths,
+                covered_raw_paths=covered_raw_paths,
             )
             if warn:
                 warnings.append(warn)
@@ -796,6 +911,10 @@ class UnifiedRetrieval:
             warnings.append("원문·추가 위키 벡터 색인을 확인할 수 없습니다. 재임베딩이 필요합니다.")
         rows = ((str(row.get("path") or "").replace("\\", "/").lstrip("/"), row) for row in raw_rows)
         admitted = ((rel, row) for rel, row in rows if rel in inv and (allowed_paths is None or rel in allowed_paths))
+        if self._semantic_search_fn is not None and covered_raw_paths is not None:
+            # A callback does not expose the cohort, only the rows it returned.
+            admitted = list(admitted)
+            covered_raw_paths.update(rel for rel, _ in admitted if rel.startswith("raw/"))
         if self._semantic_search_fn is not None and allowed_paths is not None:
             admitted = islice(admitted, probe_limit)
         for rel, row in admitted:
@@ -852,7 +971,8 @@ class UnifiedRetrieval:
             if scope != "all":
                 inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
-            return SearchResult(candidates=[], limited=False, warnings=[], metadata={**trace, "onnxUsed": False})
+            return SearchResult(candidates=[], limited=False, warnings=[],
+                                metadata={**trace, "onnxUsed": False, "semanticCoverageIncomplete": False})
         filtered_subset = inventory is not None and not getattr(inventory, "_full_workspace", False)
         allowed_paths = frozenset(inv.keys()) if filtered_subset else None
         # Precision uses field scoring when the whole inventory cannot be scanned.
@@ -861,6 +981,8 @@ class UnifiedRetrieval:
         use_fields = profile["id"] == "ko_precision" and len(inv) > max_scan_files
         mixed = profile["id"] == "ko_mixed"
         extra_hits: set[str] = set()
+        raw_paths = {rel for rel in inv if rel.startswith("raw/")}
+        covered_raw_paths: set[str] = set()
         passages: dict[str, PassageRef] = {}
         t_onnx = time.perf_counter()
         if lexical_only:
@@ -870,6 +992,7 @@ class UnifiedRetrieval:
             semantic_hits, sem_warnings = self._probe_semantic_candidates(
                 query, inv, max(limit, 20) if use_fields or mixed else limit, passages,
                 "wiki" if self.mode == "project" else scope, extra_hits, allowed_paths=allowed_paths,
+                covered_raw_paths=covered_raw_paths if raw_paths else None,
             )
             onnx_active = bool(query.strip()) and not disabled(self.workspace_root) and (
                 bool(semantic_hits)
@@ -907,14 +1030,17 @@ class UnifiedRetrieval:
             terms = list(dict.fromkeys([*re.findall(r"[a-z][a-z0-9_+-]+", _normalize(query)),
                                         *(term for term in terms if len(term) > 1)]))[:16] or terms
         local = LocalScores(terms) if terms and profile["id"] != "baseline" else None
-        lookup = expanded_terms(terms) if local else terms
+        baseline_terms = {term: particle_base(term) for term in terms} if not local else {}
+        lookup = expanded_terms(terms) if local else list(dict.fromkeys([*terms, *baseline_terms.values()]))
         if groups:
             lookup = list(dict.fromkeys([*lookup, *(word for group in groups for word in group.split())]))
         if precise:
             lookup = list(dict.fromkeys(w for g in precise.groups for w in g.variants))[:70]
         probe_limit = max(limit, 55) if precise else max(limit, 24) if groups else limit
         t_fts = time.perf_counter()
-        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit, allowed_paths=allowed_paths)
+        sqlite_paths = frozenset(inv) if scope != "all" and allowed_paths is None else allowed_paths
+        sqlite_hits, warnings = self._probe_sqlite_candidates(lookup, inv, scope, probe_limit,
+                                                             allowed_paths=sqlite_paths)
         fts_ms = max(0, int(round((time.perf_counter() - t_fts) * 1000)))
         warnings.extend(sem_warnings)
 
@@ -930,7 +1056,7 @@ class UnifiedRetrieval:
         elif len(inv) > max_scan_files and terms:
             # Even in index-less baseline mode, filename/stem matches must enter
             # the capped scan window ahead of unrelated alphabetical prefixes.
-            norm_terms = [t.casefold() for t in terms if len(t) >= 2]
+            norm_terms = set(particle_base(term) for term in terms if len(term) >= 2)
             scored_anchors: list[tuple[int, int, str]] = []
             for rel, path in inv.items():
                 stem_cf = path.stem.casefold()
@@ -949,8 +1075,14 @@ class UnifiedRetrieval:
         ordered_paths = priority + [rel for rel in inv if rel not in priority_set]
         scan_limited = limited = len(ordered_paths) > max_scan_files
         scan_paths = ordered_paths[:max_scan_files]
+        missing_raw_vectors = raw_paths - covered_raw_paths
+        unscanned_raw = missing_raw_vectors.difference(scan_paths) if scan_limited else set()
+        coverage_incomplete = bool(unscanned_raw) and not self._index_status(
+            "raw_index", inv, required_raw_paths=unscanned_raw,
+        )["fts"]
 
         lexical_candidates: dict[str, RankedCandidate] = {}
+        lexical_term_matches: dict[str, set[str]] = {}
         doc_freq: dict[str, int] = {t: 0 for t in terms}
         doc_titles: dict[str, str] = {}
         doc_snippets: dict[str, str] = {}
@@ -1014,23 +1146,22 @@ class UnifiedRetrieval:
                         break
             else:
                 score = 0.0
-                for term in terms:
-                    in_doc = False
-                    if term in norm_title:
-                        score += 60.0
-                        in_doc = True
-                    if term in norm_path:
-                        score += 40.0
-                        in_doc = True
-                    if term in norm_headings:
-                        score += 25.0
-                        in_doc = True
-                    count = norm_body.count(term)
-                    if count > 0:
-                        score += min(count, 5) * 5.0
-                        in_doc = True
-                    if in_doc:
+                for term, base in baseline_terms.items():
+                    matched_score = 0.0
+                    for field_text, weight in ((norm_title, 60.0), (norm_path, 40.0), (norm_headings, 25.0)):
+                        if term in field_text:
+                            matched_score += weight
+                        elif base in field_text:
+                            # A stripped particle can expose a generic noun in a title.
+                            matched_score += weight * .1
+                    count = min(norm_body.count(term), 5)
+                    matched_score += count * 5.0
+                    if base != term:
+                        matched_score += (min(norm_body.count(base), 5) - count) * 2.5
+                    if matched_score:
+                        score += matched_score
                         doc_freq[term] = doc_freq.get(term, 0) + 1
+                        lexical_term_matches.setdefault(rel, set()).add(term)
                 if rel in sqlite_hits and score > 0:
                     score += 5.0
 
@@ -1062,7 +1193,8 @@ class UnifiedRetrieval:
         }
         # Local full-text scanning is separate from SQL/vector candidate discovery
         # and from the much smaller LLM excerpt budget.
-        trace.update(scanCount=scanned_count, scanTotal=len(ordered_paths), scanLimit=max_scan_files)
+        trace.update(scanCount=scanned_count, scanTotal=len(ordered_paths), scanLimit=max_scan_files,
+                     semanticCoverageIncomplete=coverage_incomplete)
         if not terms:
             t_rank = time.perf_counter()
             ranked_list = sorted(lexical_candidates.values(), key=lambda item: (-item.score, item.path))
@@ -1105,6 +1237,7 @@ class UnifiedRetrieval:
                     source=sqlite_hits.get(path, "lexical_scan"), snippet=doc_snippets[path],
                 )
         exact_code = bool(local and local.code_hits)
+        term_matches = local.tf if local else lexical_term_matches
         outcome = rank_sleek_v3(
             query=query,
             terms=terms,
@@ -1122,6 +1255,8 @@ class UnifiedRetrieval:
             lexical_weight=.75 if exact_code else policy.lexical_weight,
             ppr_min_confidence=policy.bridge_ratio,
             scr_floor_ratio=policy.anchor_floor,
+            raw_vector_coverage_incomplete=bool(missing_raw_vectors),
+            lexical_term_matches=term_matches,
         )
         rank_ms = max(0, int(round((time.perf_counter() - t_rank) * 1000)))
         channel_timings["fusion"] = {
@@ -1148,6 +1283,8 @@ class UnifiedRetrieval:
                 snippet=c.snippet,
                 origin=c.origin,
                 passage=passages.get(c.path),
+                lexical_focus=tuple(t for t in outcome.rare_terms if t in term_matches.get(c.path, ()))
+                if c.path.startswith("raw/") else (),
             )
             for c in outcome.candidates
         ]
@@ -1166,6 +1303,7 @@ class UnifiedRetrieval:
             "fusionMode": outcome.fusion_mode,
             "rerank": self.rerank,
             "meanNormIdf": round(outcome.mean_norm_idf, 4),
+            "maxNormIdf": round(outcome.max_norm_idf, 4),
             "onnxUsed": bool(semantic_hits),
             "pprQualified": outcome.ppr_qualified,
             "pprConfidenceRatio": round(outcome.ppr_confidence_ratio, 4),
@@ -1228,7 +1366,7 @@ class UnifiedRetrieval:
 
     def read_document(
         self, relative_path: str, *, offset: int = 0, limit: int = 10000,
-        focus_query: str = "", focus_hint: str | PassageRef = "",
+        focus_query: str = "", focus_hint: ReadHint = "",
         inventory: DocumentInventory | None = None,
         resolve_links: bool = True,
     ) -> ReadReceipt:
@@ -1249,9 +1387,10 @@ class UnifiedRetrieval:
         if not safe_offset and (focus_query or focus_hint):
             profile = self.search_profile()["id"]
             passage = focus_hint if isinstance(focus_hint, PassageRef) else None
-            safe_offset = _focused_offset(text, safe_limit, focus_query, "" if passage else focus_hint,
+            safe_offset = _focused_offset(text, safe_limit, focus_query, focus_hint if isinstance(focus_hint, str) else "",
                                           korean=profile != "baseline", technical=profile in ("ko_technical", "ko_precision", "ko_mixed"),
-                                          precision=profile in ("ko_precision", "ko_mixed"))
+                                          precision=profile in ("ko_precision", "ko_mixed"),
+                                          lexical_focus=focus_hint if isinstance(focus_hint, tuple) else ())
             if passage and len(text) > safe_limit:
                 center = passage.center(raw)
                 if center is not None:
@@ -1334,6 +1473,7 @@ class UnifiedRetrieval:
         *,
         digest_cache: dict[Path, str] | None = None,
         health_out: dict[str, Any] | None = None,
+        required_raw_paths: Collection[str] | None = None,
     ) -> dict[str, Any]:
         db_path = self.workspace_root / "state" / f"{name}.sqlite"
         record = {"name": name, "state": "missing", "fts": False, "rows": 0}
@@ -1365,13 +1505,18 @@ class UnifiedRetrieval:
                     indexed = {row[0]: row[1:] for row in conn.execute(sql)}
                     record["rows"] = len(indexed)
                     live = {}
-                    for path, file in inv.items():
-                        if path.startswith("raw/"):
-                            stat_info = file.stat()
-                            live[path] = (stat_info.st_size, stat_info.st_mtime_ns)
-                            if _WINDOWS:
-                                live[path] += (self._document_digest(file, digest_cache),)
+                    paths = required_raw_paths if required_raw_paths is not None else (
+                        path for path in inv if path.startswith("raw/")
+                    )
+                    for path in paths:
+                        file = inv[path]
+                        stat_info = file.stat()
+                        live[path] = (stat_info.st_size, stat_info.st_mtime_ns)
+                        if _WINDOWS:
+                            live[path] += (self._document_digest(file, digest_cache),)
                     chunks = conn.execute("SELECT count(*) FROM raw_chunks").fetchone()[0]
+                    if required_raw_paths is not None:
+                        indexed = {path: indexed.get(path) for path in live}
                     current = live == indexed and fts_rows == chunks
                 elif table == "document_fts" and "stamp" in {
                     row[1] for row in conn.execute("PRAGMA table_info(documents)")

@@ -2,10 +2,14 @@
 title: DocTology maintenance log
 type: meta
 status: active
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Maintenance log
+
+- 2026-12-16 — Studio v2에서 위키화 전 Outlook 원문을 검색할 수 있도록 저장 직후 [원문 FTS를 증분 갱신](../../studio/core/retrieval_refresh.py)하고, 벡터 색인 복구 실패를 저장 결과에 표시한다. 한국어 조사·접두사·복합어 검색과 원문 벡터 범위에 따른 어휘 순위 보정을 추가했다. 본문 검색 한도를 넘긴 원문이 두 색인에 모두 빠지면 채팅에 범위 제한을 표시한다. [Studio v2 검색 안내](../../studio/README.md).
+
+- 2026-12-16 — Studio v2에서 위키화하지 않은 `raw/outlook/` 원문 이메일이 검색되지 않는 현상의 코드 원인 5가지(`raw_index.sqlite` 미생성 및 400개 스캔 절단, `_refresh_after_intake`의 `extra_index` 스킵·무음 실패, 이메일 헤더 보일러플레이트 IDF 희석과 `vector_backbone` `0.01` 강등, 한국어 조사·접두사 FTS 미매칭, 첫 토큰 윈도우 절단)와 4점 근본 패치 설계를 로컬 분석 문서(`wiki/analyses/2026-12-16-studio-v2-raw-email-search-root-cause-and-fix.md`, [검색 코어](../../studio/core/retrieval.py))로 위키화하고 [메모리 인덱스](index.md)와 [분석 목록](../analyses/README.md)에 연결했다. 기준선은 `test_studio_v2_*.py` 453건 통과, `bench_studio_v2.py` `recallAtK=0.93333`.
 
 - 2026-12-15 — [Repo Docs CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)의 명령을 작업 흐름별로 묶고 [기능 검증 지도](../../docs/FEATURES.md)를 변경 영향과 드리프트에 연결했다. 기능별 검증 증거와 읽기 전용 리뷰 패킷을 추가했다. 루프의 `turn.end` 결정, 입력 대기 시 라운드·합성 턴 보존, 마스킹 후 출력 앞뒤 보존, 사람의 `loop steer` 기록과 예산 연장, 기존 상태 파일 로드를 회귀 테스트에 포함했다. 부트스트랩은 기존 `AGENTS.md`를 보존하면 워크플로 스니펫을 결과에 담는다. 작업 전 읽기 경로는 `AGENTS.md` → [문서 포털](../../docs/README.md) → [현재 상태](../../docs/CURRENT_STATE.md) → [메모리 인덱스](index.md) → [저장소 맵](../../docs/repo-map/README.md)이었다. [변경과 검증 범위](../../docs/IMPACT_SUMMARY.md).
 
@@ -294,3 +298,5 @@ updated: 2026-12-15
 - 2026-12-15 — Repo Docs Batch C에서 [AGENTS 템플릿](../../.agents/skills/repo-docs-intelligence-bootstrap/assets/AGENTS.template.md)을 줄이고 프로젝트 테스트·린트·벤치마크를 문서 검증과 함께 배치했다. 백분율 상한 버그를 Fast path로 검증하는 Eval 13과 코드·테스트를 기준으로 오래된 설정값을 정정하는 Eval 14를 추가했다. 표준 ADR은 `docs/adr/` 디렉터리가 있을 때 집계한다. [평가 목록](../../.agents/skills/repo-docs-intelligence-bootstrap/evals/evals.json), [현재 상태](../../docs/CURRENT_STATE.md), [영향 요약](../../docs/IMPACT_SUMMARY.md).
 
 - 2026-12-15 — Repo Docs 영수증 검증을 읽기 전용으로 전환하고, 하네스 설정·타임아웃·출력 마스킹과 파일 경계를 강화했다. 진입점 및 Markdown 링크 드리프트, ADR 상태 필터, SQLite 조회, 설치 롤백의 회귀 검사를 보강했다. 작업 전 읽기 경로는 `AGENTS.md` → [문서 포털](../../docs/README.md) → [현재 상태](../../docs/CURRENT_STATE.md) → [저장소 맵](../../docs/repo-map/README.md) → [메모리 인덱스](index.md)였다. [변경 및 검증 범위](../../docs/IMPACT_SUMMARY.md).
+
+- 2026-12-16 — macOS 위키 실행기가 PATH에서 지원 버전을 찾지 못하면 Homebrew보다 먼저 `~/.local/bin/python3`를 확인하도록 했다. [실행 안내](../../dashboard/README.md#더블클릭으로-실행).

@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- [Studio intake](../../studio/api/intake.py) and [retrieval refresh](../../studio/core/retrieval_refresh.py) call the bundled [raw FTS builder](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py). [Vector search](../../studio/core/vector_search.py) tracks validated raw paths before ranking cuts the candidate list. [Unified retrieval](../../studio/core/retrieval.py) uses that coverage for fusion and checks the FTS coverage of raw paths skipped by the body scan.
+
 - [LLM client](../../studio/core/llm.py) resolves inherited and dedicated OCR credentials and accounts for multimodal prompts. [Server](../../studio/api/server.py) selects [Vision OCR](../../studio/core/vision_ocr.py) or [local OCR](../../studio/core/local_ocr.py) for [intake](../../studio/api/intake.py) and [Outlook export](../../studio/api/routes_outlook.py). [Extractors](../../studio/core/extractors.py) include the engine in image and PDF versions and scope downstream freshness checks to the HTTP request. [Safe file operations](../../studio/core/safe_files.py) pin intake and OCR cache directories and bound regular-file reads. [Integration tests](../../tests/test_studio_v2_vision_ocr.py) cover the API, cache, document board and email paths.
 
 - [Source units](../../studio/core/units.py) supplies the 64 KiB whole-document policy, greedy section packing, UTF-8 boundaries, structural context pointers and fenced-code-aware outline. [Source impact](../../studio/core/impact.py) uses the same byte limit. [Ingest](../../studio/graphs/ingest_graph.py) preserves source-relative positions through resume and collision redrafts, keeps outlines out of checkpoints, and synthesizes drafts per target. Only multiple sources sharing a target produce a conflict.

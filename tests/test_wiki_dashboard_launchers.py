@@ -211,6 +211,29 @@ class LauncherContractTests(unittest.TestCase):
                              [str(runtime / "wiki_dashboard.py"), "--open-browser", "--auto-port", "--port", "5500", "한글 값"])
 
     @unittest.skipUnless(os.name == "posix", "macOS shell launcher contract")
+    def test_command_uses_user_python_when_path_python_is_too_old(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            path_bin = home / "path-bin"
+            user_bin = home / ".local" / "bin"
+            path_bin.mkdir()
+            user_bin.mkdir(parents=True)
+            for executable, script in (
+                (path_bin / "python3", "#!/bin/sh\nexit 1\n"),
+                (user_bin / "python3", "#!/bin/sh\n[ \"$1\" = '-c' ] || printf '%s\\n' 'Started user Python'\n"),
+            ):
+                executable.write_text(script, encoding="utf-8")
+                executable.chmod(0o700)
+
+            result = subprocess.run(
+                ["/bin/bash", str(RUNTIME / "start_dashboard.command")],
+                env={"HOME": str(home), "PATH": f"{path_bin}:/usr/bin:/bin"},
+                text=True, capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Started user Python", result.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "macOS shell launcher contract")
     def test_missing_python_override_exits_one_without_tty_pause(self):
         result = subprocess.run(["/bin/bash", str(RUNTIME / "start_dashboard.command")], cwd=tempfile.gettempdir(),
                                 env=os.environ | {"WIKI_STUDIO_PYTHON": "/definitely/missing/python"},

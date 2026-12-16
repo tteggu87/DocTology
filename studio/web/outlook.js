@@ -227,8 +227,11 @@ export function createOutlookController({
     const card = $("email-result-card");
     card.classList.remove("hidden");
     const badge = $("email-result-badge");
-    badge.className = result.failed > 0 ? "badge badge-warn" : "badge badge-success";
-    badge.textContent = result.failed > 0 ? "일부 실패" : "저장 완료";
+    const rawIndexFailed = result.rawIndexRefresh?.status === "error";
+    const vectorIndexFailed = result.vectorRefresh?.status === "error";
+    const indexWarning = rawIndexFailed || vectorIndexFailed;
+    badge.className = result.failed > 0 || indexWarning ? "badge badge-warn" : "badge badge-success";
+    badge.textContent = result.failed > 0 ? "일부 실패" : indexWarning ? "저장 완료 · 검색 색인 경고" : "저장 완료";
 
     const meta = $("email-result-meta");
     clearElement(meta);
@@ -257,12 +260,14 @@ export function createOutlookController({
     const errList = $("email-result-errors");
     clearElement(errList);
     const errs = result.errors || [];
-    if (errs.length || result.indexError) {
+    if (errs.length || result.indexError || indexWarning) {
       errList.classList.remove("hidden");
       for (const item of errs) {
         errList.append(element("li", `${item.subject || item.entryId || item.folder || "메일"} · ${item.error}`));
       }
       if (result.indexError) errList.append(element("li", `인덱스 저장 실패 · ${result.indexError}`));
+      if (rawIndexFailed) errList.append(element("li", "원문 검색 색인을 갱신하지 못했습니다."));
+      if (vectorIndexFailed) errList.append(element("li", "벡터 검색 색인을 갱신하지 못했습니다."));
     } else {
       errList.classList.add("hidden");
     }
@@ -387,7 +392,11 @@ export function createOutlookController({
       state.emailSelected.clear();
       renderEmailMessageList();
       await Promise.allSettled([refreshFiles(), refreshRawBoard()]);
-      showToast(`이메일 ${result.exported || 0}통 저장 완료 (이미지 ${result.imagesSaved || 0}장)`);
+      if (result.vectorRefresh?.status === "error" || result.rawIndexRefresh?.status === "error") {
+        showToast(`이메일 ${result.exported || 0}통 저장 완료 · 검색 색인 갱신 실패`, "error");
+      } else {
+        showToast(`이메일 ${result.exported || 0}통 저장 완료 (이미지 ${result.imagesSaved || 0}장)`);
+      }
       if (openInWikiTab && exportedSet.size && !$("tab-ingest").disabled) {
         onSelectExportedForIngest(exportedSet);
         switchTab("ingest");

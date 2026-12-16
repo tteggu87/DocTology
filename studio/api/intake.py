@@ -30,6 +30,8 @@ from studio.core.extractors import (
     extraction_issues,
     parse_original_source_meta,
 )
+from studio.core.retrieval import WikiBootstrapBinding
+from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.safe_files import open_directory as _open_directory, read_regular_file as _read_intake_file
 
 _IGNORED_DIRS = frozenset({".git", "state", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})
@@ -299,15 +301,42 @@ def _record_intake(report: dict, category: str, entry: dict) -> None:
 
 
 def _refresh_after_intake(root: Path, result: dict) -> dict:
-    """Import is already committed. A failed vector update must not duplicate it on retry."""
+    """Refresh search after the import commits, preserving the saved files on failure."""
+    raw_refresh = WikiBootstrapBinding.refresh_raw_fts_index(root)
+    if raw_refresh["status"] != "skipped":
+        result["rawIndexRefresh"] = raw_refresh
+
     refresh_fn = _server_attr("refresh_extra", refresh_extra)
-    if (root / "state/wiki_index.sqlite").is_file():
-        try:
-            refreshed = refresh_fn(root)
-            if refreshed["status"] != "off":
-                result["vectorRefresh"] = refreshed
-        except Exception:
+    try:
+        # Share the same destination checks as manual reindexing.
+        from studio.core.onnx_config import _check_index_paths, _ensure_schema
+
+        if (root / "state/wiki_index.sqlite").is_file():
+            _check_index_paths(root)
+            try:
+                refreshed = refresh_fn(root)
+            except Exception as exc:
+                mod = WikiBootstrapBinding._load_module(root)
+                if mod is None or not isinstance(exc, (mod.IndexStateError, mod.indexer.RebuildError)):
+                    raise
+            else:
+                if refreshed["status"] != "off":
+                    result["vectorRefresh"] = refreshed
+                return result
+        elif not WikiBootstrapBinding.is_semantic_configured(root):
+            return result
+
+        _ensure_schema(root)
+        recovered = refresh_wiki_retrieval_index(root)
+        if "rawIndexRefresh" in recovered and raw_refresh["status"] != "refreshed":
+            result["rawIndexRefresh"] = recovered["rawIndexRefresh"]
+        extra = recovered.get("extra")
+        if recovered["status"] == "refreshed" and extra and extra["status"] in ("ready", "empty"):
+            result["vectorRefresh"] = extra
+        else:
             result["vectorRefresh"] = {"status": "error", "reason": "reindex_required"}
+    except Exception:
+        result["vectorRefresh"] = {"status": "error", "reason": "reindex_required"}
     return result
 
 

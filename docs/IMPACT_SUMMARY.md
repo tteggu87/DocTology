@@ -37,11 +37,27 @@ and a workflow snippet when preserving an existing `AGENTS.md`. See the
 - `docs/plans/README.md`
 - `docs/repo-map/ENTRYPOINTS.md`
 - `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
 - `intelligence/policies/harness.yaml`
+- `scripts/bench_studio_v2.py`
+- `studio/README.md`
+- `studio/api/intake.py`
+- `studio/core/extra_index.py`
+- `studio/core/retrieval.py`
+- `studio/core/retrieval_refresh.py`
+- `studio/core/sleek_ranking.py`
+- `studio/core/vector_search.py`
+- `studio/graphs/chat_graph.py`
+- `studio/web/outlook.js`
 - `tests/test_distribution.py`
 - `tests/test_repo_docs_bootstrap.py`
 - `tests/test_repo_docs_cli.py`
 - `tests/test_repo_docs_intelligence_validator.py`
+- `tests/test_studio_v2_ingest_v2_phase3.py`
+- `tests/test_studio_v2_raw_citations.py`
+- `tests/test_studio_v2_raw_coverage.py`
+- `tests/test_studio_v2_raw_matching.py`
+- `tests/test_studio_v2_raw_refresh.py`
 - `wiki/_meta/log.md`
 
 ## Checked Not Changed
@@ -61,6 +77,12 @@ The full gear checks the skills inventory, Repo Docs tests, Studio v2 smoke test
 offline lexical recall, and repository documentation. Receipt verification
 compares the exact final change list and file contents. See the
 [verification workflow](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+
+## Studio v2 raw Outlook search
+
+[Outlook intake fixtures](../tests/test_studio_v2_raw_refresh.py) cover 451 saved messages, late-date FTS discovery and recovery of missing or stale vector indexes. [Matching fixtures](../tests/test_studio_v2_raw_matching.py) exercise Korean queries and all four source-scope cells. [Coverage fixtures](../tests/test_studio_v2_raw_coverage.py) use local ONNX and verify capped scans and evidence from long mail.
+
+On the [bundled 40-query benchmark](../scripts/bench_studio_v2.py) at k=5, the lexical profile reached 0.94167 recall and 0.91875 MRR, up from 0.93333 and 0.91458. Top-1 remained 0.9.
 
 ## Studio v2 Step 3 search evaluation
 

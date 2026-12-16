@@ -151,7 +151,10 @@ class TestWikiIngestGraphV2Phase3(unittest.TestCase):
 
         state = graph.start(["raw/plain.md"], autonomous=True)
         self.assertEqual(state.status, "certified")
-        self.assertEqual(state.retrieval_refresh, {"status": "skipped", "reason": "sqlite_not_configured"})
+        self.assertEqual(state.retrieval_refresh["status"], "skipped")
+        self.assertEqual(state.retrieval_refresh["reason"], "sqlite_not_configured")
+        self.assertEqual(state.retrieval_refresh["rawIndexRefresh"]["status"], "refreshed")
+        self.assertTrue((root / "state" / "raw_index.sqlite").is_file())
         self.assertFalse((root / "state" / "wiki_index.sqlite").exists())
 
     def test_refresh_error_is_non_blocking_and_preserves_certification(self) -> None:

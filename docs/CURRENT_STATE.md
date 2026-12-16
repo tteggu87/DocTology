@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: true
-last_updated: 2026-12-15
+last_updated: 2026-12-16
 superseded_by: N/A
 ---
 
@@ -11,6 +11,8 @@ The [feature verification map](FEATURES.md) connects eight user workflows to
 their entrypoints, code, checks, and failure or restart behavior.
 
 ## Studio v2 experiment
+
+Studio v2 [intake](../studio/api/intake.py) and [retrieval refresh](../studio/core/retrieval_refresh.py) update `state/raw_index.sqlite` incrementally, admitting Outlook Markdown that the 400-file fallback scan would miss. When ONNX is configured, intake retries secondary vector refresh after rebuilding a missing or stale primary index and reports any remaining errors with the save result. [Retrieval](../studio/core/retrieval.py) handles Korean particles, Unicode FTS prefixes, and bounded raw compound matching. Incomplete raw vector coverage or rare matching terms preserve lexical ranking, and chat warns when the scan leaves raw documents outside both current vector and raw FTS coverage. See the [raw Outlook search checks](IMPACT_SUMMARY.md#studio-v2-raw-outlook-search).
 
 Studio v2 supports [Vision LLM OCR](../studio/core/vision_ocr.py) and explicit local Tesseract in [API settings](../studio/README.md#이미지-ocr-설정). OCR defaults to off with the legacy `STUDIO_OCR=1` opt-in. Image intake, missing PDF text layers and opt-in Outlook exports use the selected engine. A different OCR endpoint receives the main key only with explicit consent. Matching endpoint and key share the main rate limiter. Wiki mode caches transcriptions by engine and image hash. Changing the endpoint or model invalidates affected extraction versions. See the [plan and verification](plans/2026-12-15-studio-v2-vision-llm-ocr.md).
 
@@ -368,6 +370,8 @@ The dashboard entrypoint composes an injected document catalog, passive folder h
 ## Desktop launchers
 
 Repository-root `Wiki-Studio.command` (macOS) and `Wiki-Studio.bat` (Windows) forward to `runtime/start_dashboard.command` and `runtime/start_dashboard.bat`. They check Python 3.11+, start the existing localhost server in unconnected example mode, and request the default browser. An occupied port selects the next available port without stopping any service; each port retains separate browser-local history. No installation, workspace creation, or model request is part of default startup. The direct Python CLI keeps its original defaults; `--open-browser` and `--auto-port` are explicit opt-ins. See [desktop startup](../dashboard/README.md#더블클릭으로-실행) and [launcher verification](evidence/2026-09-06-wiki-launchers.md). macOS shell startup/shutdown was exercised; Windows remains a static-contract check, not real-desktop validation.
+
+If PATH has no eligible `python3`, the macOS Wiki Studio launcher checks `~/.local/bin/python3` before the fixed Homebrew paths so a Finder launch can use the account's Python default.
 
 ## Local folder selection
 

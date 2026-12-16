@@ -20,19 +20,22 @@ def refresh_wiki_retrieval_index(
 ) -> dict[str, Any]:
     """A missing optional model must not undo an otherwise successful wiki ingest."""
     root = Path(workspace_root).resolve()
+    raw_refresh = WikiBootstrapBinding.refresh_raw_fts_index(root)
+    raw_details = {"rawIndexRefresh": raw_refresh} if raw_refresh["status"] != "skipped" else {}
     schema = root / "templates" / "llm-wiki-three-layer" / "sqlite_operational.schema.sql"
     try:
         if schema.is_symlink() or not schema.is_file():
-            return {"status": "skipped", "reason": "sqlite_not_configured"}
+            return {"status": "skipped", "reason": "sqlite_not_configured", **raw_details}
         mod = WikiBootstrapBinding._load_module(root)
         if mod is None:
-            return {"status": "error", "error": "retrieval_binding_unavailable"}
+            return {"status": "error", "error": "retrieval_binding_unavailable", **raw_details}
         args = argparse.Namespace(chunk_threshold=mod.indexer.DEFAULT_CHUNK_THRESHOLD)
         if disabled(root):
             pages, chunks, _ = mod.indexer.rebuild(root, args.chunk_threshold)
             return {"status": "refreshed", "pages": pages, "chunks": chunks,
                     "dbPath": "state/wiki_index.sqlite", "semanticStatus": "disabled",
-                    "semanticReason": "embeddings_disabled", "embedded": 0, "reused": 0, "dimensions": 0}
+                    "semanticReason": "embeddings_disabled", "embedded": 0, "reused": 0, "dimensions": 0,
+                    **raw_details}
         planned_passages = overflow_enabled(root) if passages is None else passages
         stage_total = 3 if planned_passages else 2
 
@@ -78,7 +81,7 @@ def refresh_wiki_retrieval_index(
         else:
             info = mod.refresh_retrieval(root, args)
         if not info["retrieval_ready"]:
-            return {"status": "error", "error": "index_not_current"}
+            return {"status": "error", "error": "index_not_current", **raw_details}
         primary_done = int(info.get("embedded_chunks", 0)) + int(info.get("reused_chunks", 0))
         report("primary", 1, "기본 위키 벡터 생성 완료", primary_done, max(primary_done, int(info.get("chunks", 0))),
                embedded=int(info.get("embedded_chunks", 0)), reused=int(info.get("reused_chunks", 0)))
@@ -135,6 +138,7 @@ def refresh_wiki_retrieval_index(
             "embedded": info["embedded_chunks"],
             "reused": info["reused_chunks"],
             "dimensions": info["dimensions"],
+            **raw_details,
         }
     except Exception as exc:
-        return {"status": "error", "error": str(exc)}
+        return {"status": "error", "error": str(exc), **raw_details}

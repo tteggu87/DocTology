@@ -116,7 +116,8 @@ class RawCitationTests(unittest.TestCase):
         usage = state.retrieval_usage
         self.assertTrue(usage["scanLimited"])
         self.assertTrue(usage["onnxUsed"])
+        self.assertTrue(usage["semanticCoverageIncomplete"])
         self.assertEqual((usage["scanCount"], usage["scanTotal"], usage["scanLimit"]), (400, 402, 400))
         self.assertLessEqual(usage["readCalls"], 8)
         self.assertEqual(state.verified_citations[0]["path"], self.path)
-        self.assertFalse(any("본문 검색 범위" in msg for msg in state.warnings))
+        self.assertTrue(any("본문 검색 범위" in msg for msg in state.warnings))

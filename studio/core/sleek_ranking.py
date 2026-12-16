@@ -10,6 +10,7 @@ vaults without adding external dependencies:
 """
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 import math
 import re
@@ -17,6 +18,8 @@ import unicodedata
 
 
 DEFAULT_MEAN_IDF_THRESHOLD = 0.55
+RARE_TERM_IDF_THRESHOLD = 0.90
+_RARE_TERM_MISS_WEIGHT = 0.15
 DEFAULT_PPR_DAMPING = 0.85
 DEFAULT_PPR_ITERATIONS = 10
 DEFAULT_PPR_TOP_K_SEEDS = 8
@@ -132,6 +135,33 @@ class SleekOutcome:
     matched_anchors: list[str] = field(default_factory=list)
     missing_matched_entities: list[str] = field(default_factory=list)
     scr_swaps: int = 0
+    max_norm_idf: float = 0.0
+    rare_terms: tuple[str, ...] = ()
+
+
+def _compute_norm_idfs(
+    terms: list[str],
+    doc_freq: dict[str, int],
+    corpus_size: int,
+) -> dict[str, float]:
+    """Compute scale-invariant IDF for each observed term."""
+    if not terms or corpus_size <= 0:
+        return {}
+
+    n = max(2, int(corpus_size))
+    max_idf = math.log(1.0 + (n - 1.0 + 0.5) / 1.5)
+    if max_idf <= 0.0:
+        return {}
+
+    norm_idfs: dict[str, float] = {}
+    for term in terms:
+        df = int(doc_freq.get(term, 0))
+        if df <= 0:
+            continue
+        clamped_df = min(df, n)
+        idf = math.log(1.0 + (n - clamped_df + 0.5) / (clamped_df + 0.5))
+        norm_idfs[term] = max(0.0, min(1.0, idf / max_idf))
+    return norm_idfs
 
 
 def compute_mean_norm_idf(
@@ -141,27 +171,8 @@ def compute_mean_norm_idf(
     corpus_size: int,
 ) -> tuple[float, bool]:
     """Compute scale-invariant normalized Mean-IDF in [0.0, 1.0] and identifier flag."""
-    has_identifier = bool(_IDENTIFIER_RE.search(query))
-    if not terms or corpus_size <= 0:
-        return 0.0, has_identifier
-
-    n = max(2, int(corpus_size))
-    max_idf = math.log(1.0 + (n - 1.0 + 0.5) / 1.5)
-    if max_idf <= 0.0:
-        return 0.0, has_identifier
-
-    norm_idfs: list[float] = []
-    for term in terms:
-        df = int(doc_freq.get(term, 0))
-        if df <= 0:
-            continue
-        clamped_df = min(df, n)
-        idf = math.log(1.0 + (n - clamped_df + 0.5) / (clamped_df + 0.5))
-        norm_idfs.append(max(0.0, min(1.0, idf / max_idf)))
-
-    if not norm_idfs:
-        return 0.0, has_identifier
-    return sum(norm_idfs) / len(norm_idfs), has_identifier
+    idfs = _compute_norm_idfs(terms, doc_freq, corpus_size)
+    return sum(idfs.values()) / max(1, len(idfs)), bool(_IDENTIFIER_RE.search(query))
 
 
 def decide_fusion_mode(
@@ -170,11 +181,12 @@ def decide_fusion_mode(
     mean_norm_idf: float,
     has_identifier: bool,
     mean_idf_threshold: float = DEFAULT_MEAN_IDF_THRESHOLD,
+    preserve_lexical_matches: bool = False,
 ) -> str:
     """Mean-IDF Adaptive Gate: keep pure vector backbone on natural language queries."""
     if not has_semantic:
         return "lexical_only"
-    if has_identifier or mean_norm_idf >= mean_idf_threshold:
+    if preserve_lexical_matches or has_identifier or mean_norm_idf >= mean_idf_threshold:
         return "lexical_blend"
     return "vector_backbone"
 
@@ -435,20 +447,40 @@ def rank_sleek_v3(
     rerank: bool = False,
     lexical_weight: float = .45,
     calibrate_semantic: bool = False,
+    raw_vector_coverage_incomplete: bool = False,
+    lexical_term_matches: Mapping[str, Collection[str]] | None = None,
 ) -> SleekOutcome:
     """Run Sleek v3 (Mean-IDF Gate + Vector-Backbone + Local PPR + SCR-Lite)."""
     has_semantic = bool(semantic_candidates)
-    mean_norm_idf, has_identifier = compute_mean_norm_idf(query, terms, doc_freq, corpus_size)
+    idfs = _compute_norm_idfs(terms, doc_freq, corpus_size)
+    mean_norm_idf = sum(idfs.values()) / max(1, len(idfs))
+    max_norm_idf = max(idfs.values(), default=0.0)
+    rare_terms = {term for term, idf in idfs.items() if idf >= RARE_TERM_IDF_THRESHOLD}
+    preserve_lexical_matches = bool(lexical_candidates) and (raw_vector_coverage_incomplete or bool(rare_terms))
     fusion_mode = decide_fusion_mode(
         has_semantic=has_semantic,
         mean_norm_idf=mean_norm_idf,
-        has_identifier=has_identifier,
+        has_identifier=bool(_IDENTIFIER_RE.search(query)),
         mean_idf_threshold=mean_idf_threshold,
+        preserve_lexical_matches=preserve_lexical_matches,
     )
+    if fusion_mode == "lexical_blend" and preserve_lexical_matches and any(
+        path.startswith("raw/") for path in lexical_candidates
+    ):
+        # Let the strongest lexical match outrank candidates supported solely by vectors.
+        lexical_weight = max(lexical_weight, .55)
 
     all_paths = set(lexical_candidates.keys()) | set(semantic_candidates.keys())
     max_lex = max((c.score for c in lexical_candidates.values()), default=1.0) or 1.0
     max_sem = max((c.score for c in semantic_candidates.values()), default=1.0) or 1.0
+    rare_matches = set()
+    if fusion_mode == "lexical_blend" and rare_terms and lexical_term_matches:
+        rare_matches = {path for path in lexical_candidates
+                        if not rare_terms.isdisjoint(lexical_term_matches.get(path, ()))}
+    if any(path.startswith("raw/") for path in rare_matches):
+        max_lex = max(lexical_candidates[path].score for path in rare_matches) or 1.0
+    else:
+        rare_matches.clear()
 
     # Closely spaced cosine values otherwise award nearly the same
     # bonus to the first and last vector candidates. Retain a floor on
@@ -463,7 +495,10 @@ def rank_sleek_v3(
         sem = semantic_candidates.get(path)
         lex_raw = lex.score if lex else 0.0
         sem_raw = sem.score if sem else 0.0
-        lex_norm = (lex_raw / max_lex) if lex_raw > 0.0 else 0.0
+        lex_norm = min(1.0, lex_raw / max_lex) if lex_raw > 0.0 else 0.0
+        if rare_matches and path not in rare_matches:
+            # Matching only shared words should not swamp exact raw evidence.
+            lex_norm *= _RARE_TERM_MISS_WEIGHT
         sem_norm = (sem_raw - sem_floor) / (max_sem - sem_floor) if sem_raw > 0.0 else 0.0
 
         if fusion_mode == "vector_backbone":
@@ -565,6 +600,8 @@ def rank_sleek_v3(
         candidates=final_selected[:limit],
         fusion_mode=fusion_mode,
         mean_norm_idf=mean_norm_idf,
+        max_norm_idf=max_norm_idf,
+        rare_terms=tuple(term for term in idfs if term in rare_terms),
         ppr_qualified=ppr.qualified,
         ppr_confidence_ratio=ppr.confidence_ratio,
         ppr_bridge_path=bridge_path,
