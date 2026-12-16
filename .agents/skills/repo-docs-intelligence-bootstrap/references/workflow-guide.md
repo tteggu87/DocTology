@@ -485,9 +485,19 @@ for the exact file list and receipt verification.
 
 ### 10. Run The Validator As A Self-Check
 
-Use the CLI gate for the project harness and validator together. When running
-project checks separately, invoke the validator directly from the repository
-root. Prefer the repository-local validator when the repository carries one.
+Always prefer the CLI gate so project harness checks (`harness.yaml`), automatic
+Git changed-file discovery, and Repo Docs validation run together:
+
+```bash
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root "<path>" gate --finalize
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root "<path>" gate --verify-finalized
+```
+
+Direct validator invocation is a **fallback only** when the CLI cannot be used
+or when project harness checks are executed separately. Direct invocation does
+not run `harness.yaml` checks or refresh `state/repo_docs_harness_last.json`.
+When using the fallback, prefer the repository-local validator when the
+repository carries one:
 
 ```bash
 python -S scripts/validate_repo_docs_intelligence.py --repo-root "<path>"

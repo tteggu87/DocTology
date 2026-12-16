@@ -189,12 +189,14 @@ canonical surface first.
 
 ## Validate and report
 
-Use the CLI gate to run the harness and validator together. When running
-project checks separately, use the repository-local validator if available
-or the bundled skill validator at `"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"`.
-Pass `--repo-root` and supply a changed-file list when available. Report
-warnings and errors. If validation is unavailable, describe the cause and the
-scope of the manual check.
+Use the CLI gate to run the harness and validator together. Do not bypass the
+CLI gate for normal full-gate finalization—direct validator calls skip project
+harness checks. Only as a fallback when running project checks separately, use
+the repository-local validator if available or the bundled skill validator at
+`"<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py"` (see
+[fallback instructions](references/workflow-guide.md#10-run-the-validator-as-a-self-check)).
+Report warnings and errors. If validation is unavailable, describe the cause
+and the scope of the manual check.
 
 Validation checks Python entrypoints in `pyproject.toml` and performs lightweight
 target and documentation checks for root `package.json` `bin` and `Cargo.toml`
@@ -204,13 +206,11 @@ portal links, record IDs, statuses, supersession, implementation evidence,
 canonical decision sources, and plan next actions. Read the code and records
 to assess what the evidence supports.
 
-After the last intended change, use `gate --finalize` and
-`gate --verify-finalized`. When validating directly after separate project
-checks, pass the receipt options to the validator.
+After the last intended change, finalize and verify through the CLI gate:
 
 ```bash
-python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files "<path-list>" --finalize
-python3 -S "<SKILL_DIR>/scripts/validate_repo_docs_intelligence.py" --repo-root . --changed-files "<path-list>" --verify-finalized
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . gate --finalize
+python3 -S "<SKILL_DIR>/scripts/repo_docs.py" --repo-root . gate --verify-finalized
 ```
 
 Use a normalized, duplicate-free, newline-delimited list matching tracked and
