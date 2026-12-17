@@ -191,8 +191,8 @@ def _read_report(root: Path, relative: str, config: dict):
     ):
         return None
     received = None
-    date_hints = (_text(fields.get("received_at")), _text(fields.get("date")),
-                  target.name[:10], _text(fields.get("report_date")))
+    explicit_receipt = _text(fields.get("received_at"))
+    date_hints = (explicit_receipt, _text(fields.get("date")), target.name[:10], _text(fields.get("report_date")))
     for value in date_hints:
         received = _instant(value)
         if received:
@@ -210,12 +210,14 @@ def _read_report(root: Path, relative: str, config: dict):
     sender = _text(fields.get("from")) or _text(fields.get("sender"))
     raw_hint = _text(fields.get("department"))
     raw_department = tracker_department_hint(relative, subject, sender, raw_hint, {})
+    received_at = utc.isoformat(timespec="microseconds")
     return ({
         "source_path": relative,
         "sha256": hashlib.sha256(payload).hexdigest(),
         "report_week": _week(report_date),
         "report_date": report_date.isoformat(),
-        "received_at": utc.isoformat(timespec="microseconds"),
+        "received_at": received_at,
+        "received_at_with_time": received_at if value == explicit_receipt and len(value) > 10 else "",
         "raw_department": raw_department,
         "department": tracker_department_hint(relative, subject, sender, raw_hint, config["department_aliases"]),
         "conversation_id": _text(fields.get("conversation_id")),
@@ -634,7 +636,12 @@ def get_tracker_state(
     revision = snapshot["revision"]
     inventory = (source_inventory.get(root, revision, config, cached) if source_inventory
                  else _source_inventory(root, config, cached))
-    coverage = defaultdict(set)
+    coverage = defaultdict(dict)
+
+    def record_coverage(department, week, report_date):
+        dates = coverage[department]
+        dates[week] = max(dates.get(week, ""), report_date)
+
     available = set()
     for path, source in cached.items():
         if source["sha256"] and inventory[path]["status"] in {"processed", "changed"}:
@@ -646,18 +653,20 @@ def get_tracker_state(
             mentions[row["item_id"]].append(row)
     covered_paths = set()
     for row in snapshot["coverage"]:
-        if row["source_path"] in available:
-            coverage[row["department"]].add(row["report_week"])
-            covered_paths.add(row["source_path"])
+        path = row["source_path"]
+        if path in available:
+            record_coverage(row["department"], row["report_week"], cached[path]["report_date"])
+            covered_paths.add(path)
     for path in available:
         source = cached[path]
         if path not in covered_paths and source.get("skipped_count", 0) > 0:
             # All extracted items were quarantined; do not advance coverage as a clean empty report.
             continue
         if source["department"] and (path not in covered_paths or source["department"] != "미분류"):
-            coverage[source["department"]].add(source["report_week"])
+            record_coverage(source["department"], source["report_week"], source["report_date"])
     latest = {department: max(weeks) for department, weeks in coverage.items()}
     global_latest = max(latest.values(), default="")
+    global_latest_date = max((weeks.get(global_latest, "") for weeks in coverage.values()), default="")
     days = [date.fromisoformat(row["report_date"]) for row in inventory.values() if row["report_date"]]
     start, end = _viewport(date_from, date_to, preset, days, today)
     alibis = TrackerAlibiSearch(root, store, revision, config["source_folders"], retrieval) if include_alibi else None
@@ -703,9 +712,14 @@ def get_tracker_state(
             kpi[item_status] += 1
         if not _status_matches(status, item_status):
             continue
-        reported = sorted(week for week in coverage[reported_department] if week > _week(last))
-        due = _day(item["due_date"])
-        tail = max([_week(last), *reported, *([_week(today)] if due and due < today else [])])
+        report_dates = coverage.get(reported_department, {})
+        reported = sorted(week for week in report_dates if week > _week(last))
+        tail = None
+        if item_status == "silent_drop":
+            due = _day(item["due_date"])
+            tail = date.fromisoformat(report_dates[reported[-1]]) if reported else last
+            if due and due < today:
+                tail = max(tail, today)
         item_view = {
             **_wire(item, _ITEM_KEYS),
             **risks,
@@ -722,12 +736,18 @@ def get_tracker_state(
             "lastSeenDate": last.isoformat(),
             "startedBeforeRange": first < start,
             "missedWeeks": reported if item_status in _ALERTS else [],
-            "tailWeek": tail if item_status == "silent_drop" else "",
+            "tailWeek": _week(tail) if tail else "",
+            "tailDate": tail.isoformat() if tail else "",
             "mentions": [{**_wire(row, _REPORT_KEYS), "department": row.get("department", department),
                           "summary": row["summary"]} for row in observations],
         }
         if alibis and item_status == "silent_drop" and not deleted:
-            item_view["alibi"] = alibis.lookup(item["id"], item["title"], item["owner"], last.isoformat())
+            last_mention = observations[-1]
+            source = inventory[last_mention["source_path"]]
+            # The ledger also stores synthetic midnight values for date-only reports.
+            received_at = (source.get("received_at_with_time", "")
+                           if source["sha256"] == last_mention["source_sha256"] else "")
+            item_view["alibi"] = alibis.lookup(item["id"], item["title"], item["owner"], last.isoformat(), received_at)
         items.append(item_view)
     items.sort(key=lambda row: (row["department"], not row["pinned"], row["firstSeenWeek"], row["id"]))
     summaries = []
@@ -736,6 +756,7 @@ def get_tracker_state(
         summaries.append({
             "department": department,
             "latestWeek": latest.get(department, ""),
+            "latestDate": coverage.get(department, {}).get(latest.get(department, ""), ""),
             "deptLatestWeek": latest.get(department, ""),
             "missingCurrentWeek": bool(global_latest and latest.get(department) != global_latest),
             "counts": counts,
@@ -756,6 +777,7 @@ def get_tracker_state(
         "kpi": dict(kpi),
         "items": items,
         "globalLatestWeek": global_latest,
+        "globalLatestDate": global_latest_date,
         "unprocessedSources": sum(row["status"] in {"unprocessed", "changed"} for row in sources),
         "sources": sources,
     }

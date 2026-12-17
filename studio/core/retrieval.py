@@ -141,6 +141,7 @@ class SearchCandidate:
     origin: str = "primary"
     passage: PassageRef | None = None
     lexical_focus: tuple[str, ...] = ()
+    semantic_score: float | None = None
 
     @property
     def read_hint(self) -> ReadHint:
@@ -1323,6 +1324,7 @@ class UnifiedRetrieval:
                 passage=passages.get(c.path),
                 lexical_focus=tuple(t for t in outcome.rare_terms if t in term_matches.get(c.path, ()))
                 if c.path.startswith("raw/") else (),
+                semantic_score=semantic_hits[c.path].score if c.path in semantic_hits else None,
             )
             for c in outcome.candidates
         ]

@@ -1407,7 +1407,8 @@ body {
   border-radius: 6px; overflow-wrap: anywhere;
 }
 .tracker-risk-bucket[data-status="silent_drop"] { --bucket-edge: var(--rust); }
-.tracker-risk-bucket[data-status="copy_paste_stalled"] { --bucket-edge: var(--amber); }
+.tracker-risk-bucket[data-status="copy_paste_stalled"],
+.tracker-risk-bucket[data-status="stalled"] { --bucket-edge: var(--amber); }
 .tracker-risk-bucket[data-status="due_date_slipped"] { --bucket-edge: #b79535; }
 .tracker-risk-bucket[data-status="not_analyzed"] { --bucket-edge: var(--blue); }
 .workbench .tracker-risk-bucket h3 { padding: 10px 12px; font-size: var(--control); }

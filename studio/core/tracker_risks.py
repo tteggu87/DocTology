@@ -1,6 +1,6 @@
 """Read-only evidence checks and historical risk signals for the weekly tracker."""
 from collections import Counter, OrderedDict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import math
 from pathlib import Path, PurePosixPath
 import re
@@ -34,7 +34,8 @@ _alibi_caches = WeakKeyDictionary()
 
 def invalidate_tracker_alibis(store):
     with _cache_lock:
-        _alibi_caches.pop(store, None)
+        if (cache := _alibi_caches.pop(store, None)) is not None:
+            cache.invalidate()
 
 
 def _normalized(text):
@@ -107,41 +108,67 @@ def _in_weekly_folder(path, folders):
     return any(path == folder or path.startswith(f"{folder}/") for folder in folders)
 
 
-def _document_day(path, excerpt, file):
+def _received_instant(value):
+    if not isinstance(value, str) or len(value) <= 10:
+        return None
+    _, timestamp = _timestamp(value)
+    if not timestamp:
+        return None
+    instant = datetime.fromisoformat(timestamp)
+    return instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+
+
+def _document_date(path, excerpt, file):
     excerpt = excerpt.removeprefix("\ufeff").replace("\r\n", "\n")
     fields = {}
     if excerpt.startswith("---\n"):
         header, delimiter, _ = excerpt[4:].partition("\n---\n")
         if delimiter:
             fields = _frontmatter_fields(header)
+    received_at = _received_instant(fields.get("received_at"))
     for key in ("report_date", "reportDate", "email_date", "file_date"):
         value = fields.get(key)
         if isinstance(value, str) and (day := _timestamp(value)[0]):
-            return day
+            return day, received_at
     if day := _parse_facts(path, excerpt, "").meta.date:
-        return day
+        return day, received_at
     name = PurePosixPath(path).name
     if day := _timestamp(name[:10])[0]:
-        return day
-    return datetime.fromtimestamp(file.stat(follow_symlinks=False).st_mtime).date().isoformat()
+        return day, received_at
+    day = datetime.fromtimestamp(file.stat(follow_symlinks=False).st_mtime).date().isoformat()
+    return day, received_at
 
 
 class _AlibiCache:
     def __init__(self):
         self.lock = Lock()
         self.revisions = OrderedDict()
+        self.invalidated = False
 
-    def search(self, root, revision, item_id, last_seen, lookup):
+    def invalidate(self):
         with self.lock:
-            key = (root, revision)
-            hits = self.revisions.setdefault(key, {})
-            self.revisions.move_to_end(key)
-            if len(self.revisions) > 4:
-                self.revisions.popitem(last=False)
-            cached = hits.get(item_id)
-            if cached is None or cached[0] != last_seen:
-                cached = hits[item_id] = (last_seen, lookup())
-            return cached[1]
+            # This instance is a retired generation. Older requests still hold it.
+            self.invalidated = True
+            self.revisions.clear()
+
+    def search(self, root, revision, item_id, cutoff, lookup):
+        key = (root, revision)
+        with self.lock:
+            if (hits := self.revisions.get(key)) is not None:
+                self.revisions.move_to_end(key)
+                if (cached := hits.get(item_id)) is not None and cached[0] == cutoff:
+                    return cached[1]
+
+        result = lookup()
+
+        with self.lock:
+            if not self.invalidated:
+                hits = self.revisions.setdefault(key, {})
+                self.revisions.move_to_end(key)
+                if len(self.revisions) > 4:
+                    self.revisions.popitem(last=False)
+                hits[item_id] = (cutoff, result)
+        return result
 
 
 class TrackerAlibiSearch:
@@ -158,11 +185,11 @@ class TrackerAlibiSearch:
             if self.cache is None:
                 self.cache = _alibi_caches[store] = _AlibiCache()
 
-    def lookup(self, item_id, title, owner, last_seen):
-        return self.cache.search(str(self.root), self.revision, item_id, last_seen,
-                                 lambda: self._search(title, owner, last_seen))
+    def lookup(self, item_id, title, owner, last_seen, last_received_at=""):
+        return self.cache.search(str(self.root), self.revision, item_id, (last_seen, last_received_at),
+                                 lambda: self._search(title, owner, last_seen, _received_instant(last_received_at)))
 
-    def _search(self, title, owner, last_seen):
+    def _search(self, title, owner, last_seen, last_received_at):
         if self.inventory is None:
             paths = {
                 path: candidate for path, candidate in self.retrieval.inventory().items()
@@ -183,10 +210,11 @@ class TrackerAlibiSearch:
                 continue
             try:
                 header = self.retrieval.read_document(path, limit=8192, resolve_links=False)
-                day = _document_day(path, header.excerpt, self.inventory[path])
+                day, received_at = _document_date(path, header.excerpt, self.inventory[path])
             except (OSError, ValueError, RuntimeError):
                 continue
-            if day <= last_seen or not full_title:
+            later = received_at > last_received_at if received_at and last_received_at else day > last_seen
+            if not later or not full_title:
                 continue
             text = " ".join(_WORDS.findall(_normalized(
                 f"{candidate.title} {candidate.snippet} {header.excerpt}"
@@ -195,9 +223,7 @@ class TrackerAlibiSearch:
                 bool(terms) and sum(term in text for term in terms) * 2 > len(terms)
             )
             semantic_match = (
-                candidate.score >= _ALIBI_SEMANTIC_FLOOR
-                and ("semantic" in (candidate.source or "") or "hybrid" in (candidate.source or "")
-                     or candidate.passage is not None)
+                candidate.semantic_score is not None and candidate.semantic_score >= _ALIBI_SEMANTIC_FLOOR
             )
             if not (lexical_match or semantic_match):
                 continue

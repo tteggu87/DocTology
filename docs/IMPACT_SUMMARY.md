@@ -9,6 +9,26 @@ superseded_by: N/A
 
 ## Changed
 
+Weekly tracker regression fixes keep unapproved borderline semantic links out of the ledger and qualify follow-up evidence using raw similarity and reception times. The activity cache releases its lock during retrieval and discards writes from invalidated searches. The Action Radar counts its five risk buckets, the monthly timeline uses report dates, and a refresh removes agenda IDs absent from the returned items. [Operator guide](../studio/README.md#주간-트래커) · [Data flow](repo-map/DATA_FLOW.md) · [Regression checks](FEATURES.md)
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/DATA_FLOW.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `studio/README.md`
+- `studio/core/retrieval.py`
+- `studio/core/tracker_projection.py`
+- `studio/core/tracker_risks.py`
+- `studio/core/weekly_tracker.py`
+- `studio/web/styles.css`
+- `studio/web/tracker.js`
+- `tests/studio_tracker_frontend.mjs`
+- `tests/test_studio_v2_weekly_tracker.py`
+- `wiki/_meta/log.md`
+
+## Previous Studio v2 Weekly Action Radar and Timeline
+
 Studio v2's weekly tracker decouples parallel report extraction from local action clustering and retains original evidence lines, quarantined-item warnings, and user decisions in SQLite. The Action Radar surfaces silent drops, copy-paste stalls, due-date slip, and unreviewed actions. The Weekly Timeline tracks their source evidence and department handoffs. A read-only cross-check looks for later mail or wiki activity outside the report folders. [Operator guide](../studio/README.md#주간-트래커) · [Data flow](repo-map/DATA_FLOW.md) · [Verification commands](FEATURES.md)
 
 - `docs/CURRENT_STATE.md`

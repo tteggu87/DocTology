@@ -25,6 +25,7 @@ const RADAR_BUCKETS = [
   ["copy_paste_stalled", "🟠 복붙 헛바퀴"],
   ["due_date_slipped", "🟡 기한 연기"],
   ["not_analyzed", "🔵 미분석"],
+  ["stalled", "🟠 정체"],
 ];
 const SOURCE_STATUS = {
   unprocessed: "미동기화",
@@ -35,14 +36,15 @@ const SOURCE_STATUS = {
 };
 
 function isAttention(status) {
-  return status === "stalled" || RADAR_BUCKETS.some(([key]) => key === status);
+  return RADAR_BUCKETS.some(([key]) => key === status);
 }
 
 export function trackerView(data, filters) {
   const items = data.items.filter(item => (
     (filters.departments === null || filters.departments.includes(item.department)) &&
     Boolean(item.deletedAt) === filters.deleted &&
-    (!filters.pinned || item.pinned)
+    (!filters.pinned || item.pinned) &&
+    (filters.mode !== "radar" || isAttention(item.status))
   ));
   const kpi = { all: items.length, attention: 0, done: 0 };
   for (const item of items) {
@@ -95,7 +97,7 @@ function timelineAxis(data) {
   return { index, cells, key, cellWidth, monthly, from: data.range.from, to: data.range.to };
 }
 
-function timeline(item, axis, latestWeek, openMention) {
+function timeline(item, axis, latestKey, openMention) {
   const { index: weekIndex, key, cellWidth } = axis;
   const width = weekIndex.size * cellWidth;
   const svg = svgNode("svg", { width, height: 44, class: "tracker-timeline", "aria-label": "주차별 원문" });
@@ -103,7 +105,7 @@ function timeline(item, axis, latestWeek, openMention) {
   for (const [week, index] of weekIndex) {
     const x = index * cellWidth;
     svg.append(svgNode("line", { x1: x, x2: x, y1: 0, y2: 44, class: "tracker-gridline" }));
-    if (week === key(latestWeek)) {
+    if (week === latestKey) {
       const current = position(week);
       svg.append(svgNode("line", { x1: current, x2: current, y1: 0, y2: 44, class: "tracker-reference" }));
     }
@@ -120,8 +122,12 @@ function timeline(item, axis, latestWeek, openMention) {
       x: first - 4, y: 17, width: last - first + 8, height: 10, rx: 5,
       class: `tracker-bar tracker-tone-${item.status}`,
     }));
-    const tailWeek = key(item.tailWeek);
-    const tail = tailWeek > lastVisibleWeek ? width - 5 : position(tailWeek);
+    const tailWeek = key(item.tailWeek, item.tailDate);
+    let tail = tailWeek > lastVisibleWeek ? width - 5 : position(tailWeek);
+    // A later date in the same month shares the bar's cell center.
+    if (axis.monthly && tailWeek === lastWeek && weekIndex.has(tailWeek) && item.tailDate > item.lastSeenDate) {
+      tail += cellWidth / 4;
+    }
     if (item.status === "silent_drop" && tail > last) {
       svg.append(svgNode("line", { x1: last, x2: tail, y1: 22, y2: 22, class: "tracker-tail" }));
     }
@@ -274,6 +280,14 @@ export function createTrackerController({
       if (version !== request) return;
       if (filters.departments === undefined) filters.departments = next.config.visibleDepartments ?? null;
       data = next;
+      if (filters.agendaIds.length) {
+        const itemIds = new Set(data.items.map(item => item.id));
+        const agendaIds = filters.agendaIds.filter(id => itemIds.has(id));
+        if (agendaIds.length !== filters.agendaIds.length) {
+          filters.agendaIds = agendaIds;
+          rememberFilters();
+        }
+      }
       lastMode = filters.mode;
       notice("");
       render();
@@ -631,7 +645,7 @@ export function createTrackerController({
     host.replaceChildren(radar);
   }
 
-  function taskRow(item, axis, latestWeek, visible) {
+  function taskRow(item, axis, latestKey, visible) {
     const row = element("div", null, "tracker-row");
     const label = element("div", null, "tracker-task-label");
     const select = element("input");
@@ -658,7 +672,7 @@ export function createTrackerController({
         await refresh();
       }));
     }
-    row.append(label, timeline(item, axis, latestWeek, openMention));
+    row.append(label, timeline(item, axis, latestKey, openMention));
     return row;
   }
 
@@ -689,9 +703,10 @@ export function createTrackerController({
     table.dataset.density = timeAxis.monthly ? "month" : "week";
     const axis = element("div", null, "tracker-row tracker-axis");
     const dateHead = element("div", null, "tracker-axis-weeks");
+    const globalLatestKey = timeAxis.key(data.globalLatestWeek, data.globalLatestDate);
     for (const week of timeAxis.cells) {
       const cell = element("span", week.week.replace("-", timeAxis.monthly ? "." : " "), "tracker-week");
-      if (week.week === timeAxis.key(data.globalLatestWeek)) cell.classList.add("tracker-week-latest");
+      if (week.week === globalLatestKey) cell.classList.add("tracker-week-latest");
       cell.title = `${week.start} – ${week.end}`;
       dateHead.append(cell);
     }
@@ -723,8 +738,9 @@ export function createTrackerController({
       if (latestWeek) heading.append(element("small", latestWeek));
       group.append(heading);
       if (!isCollapsed) {
+        const latestKey = timeAxis.key(latestWeek, summary?.latestDate);
         const rows = element("div");
-        for (const item of items) rows.append(taskRow(item, timeAxis, latestWeek, visible));
+        for (const item of items) rows.append(taskRow(item, timeAxis, latestKey, visible));
         group.append(rows);
       }
       table.append(group);

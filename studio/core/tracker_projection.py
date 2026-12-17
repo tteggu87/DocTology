@@ -200,7 +200,7 @@ def cluster_tracker_observations(
                         continue
                 best_group, best_score = index, score
                 best_semantic_link = (
-                    edge if vectors and linked is None and score >= _LOCAL_LINK
+                    edge if vectors and linked is None and score >= _AUTO_LINK
                     and _match_score(previous, current, {}, linked=linked) < _LOCAL_LINK else None
                 )
                 if score == 1.0:

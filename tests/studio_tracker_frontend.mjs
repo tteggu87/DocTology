@@ -147,14 +147,18 @@ let items = [
   }),
   item("d", "연기 사례", "설비", "due_date_slipped", { dueSlipCount: 2, dueSlipDays: 14, dueHistory: ["2026-12-04", "2026-12-11", "2026-12-18"] }),
   item("n", "분석 예정", "설비", "not_analyzed"),
+  item("t", "정체 사례", "설비", "stalled"),
   item("a", "정상 진행", "연구", "active"),
+  item("f", "완료 사례", "연구", "done"),
+  item("b", "보류 사례", "연구", "archived"),
 ];
 const departments = [
   { department: "품질", latestWeek: "2026-W51", missingCurrentWeek: false, counts: { silent_drop: 1, copy_paste_stalled: 1 } },
-  { department: "설비", latestWeek: "2026-W51", missingCurrentWeek: false, counts: { due_date_slipped: 1, not_analyzed: 1 } },
-  { department: "연구", latestWeek: "2026-W51", missingCurrentWeek: false, counts: { active: 1 } },
+  { department: "설비", latestWeek: "2026-W51", missingCurrentWeek: false, counts: { due_date_slipped: 1, not_analyzed: 1, stalled: 1 } },
+  { department: "연구", latestWeek: "2026-W51", missingCurrentWeek: false, counts: { active: 1, done: 1, archived: 1 } },
   { department: "법무", latestWeek: "2026-W50", missingCurrentWeek: true, counts: {} },
 ];
+const latest = { globalLatestWeek: "2026-W51", globalLatestDate: "2026-12-17" };
 let config = {
   sourceFolders: ["raw/outlook/weekly"],
   visibleDepartments: null,
@@ -200,7 +204,7 @@ const controller = createTrackerController({
       config, items: items.map(row => ({ ...row, startedBeforeRange: row.firstSeenDate < from })),
       departments, sources: [source], unprocessedSources: 1, range: {
         from, to, density: params.get("preset") === "all" && !params.get("from") ? "month" : "week",
-      }, weeks, globalLatestWeek: "2026-W51",
+      }, weeks, ...latest,
     };
   },
   apiPost: async (path, body) => {
@@ -220,6 +224,7 @@ const controller = createTrackerController({
       items = items.map(row => row.id === "s" ? { ...row, ...body,
         status: body.manualStatus === "done" ? "done" : row.status } : row);
     }
+    if (path.endsWith("/purge") && !body.resetAll) items = items.filter(row => row.id !== "s");
     return { ok: true, body: {} };
   },
   readEvents: async function* () {
@@ -267,12 +272,15 @@ assert.equal(requests[0].get("preset"), "all");
 assert.equal(radarToggle.getAttribute("aria-pressed"), "true");
 assert.equal($("tracker-date-filters").hidden, true);
 assert.match(contents($("tracker-missing")), /2026-W51 미수신 부서.*법무/);
-assert.match(contents($("tracker-kpis")), /전체 5/);
+const kpis = $("tracker-kpis");
+const allKpi = () => kpis.querySelector('[data-kpi="all"]');
+assert.equal(allKpi().textContent, "전체 5");
 assert.equal(board.querySelectorAll(".tracker-radar").length, 1);
 assert.equal(board.querySelectorAll(".tracker-table").length, 0);
 const buckets = board.querySelectorAll(".tracker-risk-bucket");
-assert.deepEqual(buckets.map(node => node.dataset.status), ["silent_drop", "copy_paste_stalled", "due_date_slipped", "not_analyzed"]);
-for (const [node, label] of buckets.map((node, index) => [node, ["완전 침묵", "복붙 헛바퀴", "기한 연기", "미분석"][index]])) {
+assert.deepEqual(buckets.map(node => node.dataset.status), ["silent_drop", "copy_paste_stalled", "due_date_slipped", "not_analyzed", "stalled"]);
+assert.equal(allKpi().textContent, `전체 ${board.querySelectorAll(".tracker-radar-row").length}`);
+for (const [node, label] of buckets.map((node, index) => [node, ["완전 침묵", "복붙 헛바퀴", "기한 연기", "미분석", "정체"][index]])) {
   assert.ok(contents(node).includes(label));
   const sparkline = node.querySelector(".tracker-sparkline");
   assert.equal(sparkline.namespaceURI, "http://www.w3.org/2000/svg");
@@ -299,10 +307,16 @@ assert.deepEqual(posts.at(-1), { path: "/api/v2/tracker/followup-draft", body: {
 assert.match(copied.at(-1), /팔로업 안건/);
 assert.match(contents(buckets[1].querySelector(".tracker-copy-diff")), /W49.*부품 준비 중.*W50.*부품 준비 중/);
 assert.match(contents(buckets[2].querySelector(".tracker-slip")), /연기 2회 \(\+14(?:일|d)\)/);
+await kpis.querySelector('[data-kpi="stalled"]').click();
+assert.deepEqual(board.querySelectorAll(".tracker-risk-bucket").map(node => node.dataset.status), ["stalled"]);
+assert.match(contents(board), /정체 사례/);
+await allKpi().click();
+assert.equal(board.querySelectorAll(".tracker-radar-row").length, 5);
 
 await timelineToggle.click();
 assert.deepEqual(errors, []);
 assert.equal(timelineToggle.getAttribute("aria-pressed"), "true");
+assert.equal(allKpi().textContent, "전체 8");
 assert.equal($("tracker-date-filters").hidden, false);
 assert.equal(requests.at(-1).get("preset"), "8w");
 assert.ok(board.querySelector(".tracker-table"));
@@ -392,6 +406,47 @@ await $("tracker-department-all").click();
 await findButton(board.querySelector(".tracker-radar-row"), /^종결$/).click();
 assert.deepEqual(posts.at(-1), { path: "/api/v2/tracker/items/s", body: { manualStatus: "done" } });
 assert.ok(!contents(board).includes(dropTitle));
+
+const slipped = board.querySelector('[data-status="due_date_slipped"]');
+await findButton(slipped, /안건 담기/).click();
+assert.match(contents($("tracker-agenda")), /팔로업 안건 2건/);
+await kpis.querySelector('[data-kpi="copy_paste_stalled"]').click();
+assert.ok(!contents(board).includes("연기 사례"));
+$("tracker-purge-from").value = "2026-12-10";
+await $("tracker-purge-form").fire("submit");
+assert.deepEqual(posts.at(-1), { path: "/api/v2/tracker/purge", body: { dateFrom: "2026-12-10" } });
+assert.match(contents($("tracker-agenda")), /팔로업 안건 1건/);
+assert.deepEqual(JSON.parse(local.get(`doctology.v2.tracker.${state.workspaceRoot}`)).agendaIds, ["d"]);
+await findButton($("tracker-agenda"), /복사/).click();
+assert.deepEqual(posts.at(-1), { path: "/api/v2/tracker/followup-draft", body: { itemIds: ["d"] } });
+
+const decemberReport = { ...reports[1], reportDate: "2026-12-02", reportWeek: "2026-W49" };
+items = [
+  item("cross", "월 경계를 넘긴 과제", "품질", "silent_drop", {
+    lastSeenWeek: "2026-W48", lastSeenDate: "2026-11-26", mentions: [reports[0]],
+    tailWeek: "2026-W49", tailDate: "2026-12-04",
+  }),
+  item("same", "같은 달의 후속 날짜", "품질", "silent_drop", {
+    lastSeenWeek: "2026-W49", lastSeenDate: "2026-12-02", mentions: [reports[0], decemberReport],
+    tailWeek: "2026-W49", tailDate: "2026-12-04",
+  }),
+];
+Object.assign(departments[0], { latestWeek: "2026-W49", latestDate: "2026-12-04" });
+Object.assign(latest, { globalLatestWeek: "2026-W49", globalLatestDate: "2026-12-04" });
+await timelineToggle.click();
+await $("tracker-presets").children.find(node => node.dataset.preset === "all").click();
+assert.equal(board.querySelector(".tracker-table").dataset.density, "month");
+assert.equal(board.querySelector(".tracker-week-latest").textContent, "2026.12");
+const monthCenter = label => board.querySelectorAll(".tracker-week").findIndex(node => node.textContent === label) * 80 + 40;
+const november = monthCenter("2026.11");
+const december = monthCenter("2026.12");
+const [crossing, sameMonth] = board.querySelectorAll(".tracker-timeline");
+assert.equal(Number(crossing.querySelector(".tracker-reference").getAttribute("x1")), december);
+assert.equal(Number(crossing.querySelector(".tracker-tail").getAttribute("x1")), november);
+assert.equal(Number(crossing.querySelector(".tracker-tail").getAttribute("x2")), december);
+const sameMonthTail = sameMonth.querySelector(".tracker-tail");
+assert.equal(Number(sameMonthTail.getAttribute("x1")), december);
+assert.ok(Number(sameMonthTail.getAttribute("x2")) > december);
 assert.deepEqual(errors, []);
 
 console.log("Studio weekly tracker frontend and CSP checks passed");

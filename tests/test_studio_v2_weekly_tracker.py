@@ -1,4 +1,5 @@
 """Weekly Action Radar regressions using temporary vaults and no network."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from io import BytesIO
 import json
@@ -15,6 +16,7 @@ from studio.api.server import StudioServerApp, _make_handler
 from studio.core.llm import CallableLLMClient
 from studio.core.retrieval import UnifiedRetrieval
 from studio.core.store import StudioStore
+from studio.core.tracker_risks import TrackerAlibiSearch, invalidate_tracker_alibis
 from studio.core.weekly_tracker import (
     build_followup_draft,
     get_tracker_state,
@@ -45,11 +47,13 @@ class TrackerFixture(unittest.TestCase):
         file.write_text(contents, encoding="utf-8")
         return file
 
-    def source(self, day, department, items=(), *, folder=WEEKLY, conversation_id="", body=None):
+    def source(self, day, department, items=(), *, folder=WEEKLY, conversation_id="", body=None, received_at=None):
         path = f"{folder}/{day}-{department}.md"
         title = f"[{department}] 주간 보고 {day}"
+        received_at = received_at if received_at is not None else f"{day}T09:00:00+09:00"
         content = (
-            f"---\nsubject: {json.dumps(title, ensure_ascii=False)}\nreceived_at: {day}T09:00:00+09:00\n"
+            f"---\nsubject: {json.dumps(title, ensure_ascii=False)}\n"
+            f"received_at: {received_at}\n"
             f"department: {department}\n"
         )
         if conversation_id:
@@ -274,6 +278,50 @@ class TrackerFixture(unittest.TestCase):
         self.assertEqual(handoff["handoffHistory"], ["품질", "양산"])
         self.assertEqual(self.requests, [])
 
+    def test_borderline_semantic_match_persists_only_after_tie_break_approval(self):
+        from math import sqrt
+        from unittest.mock import patch
+
+        first, second = "침지 공정 이상", "장비 오작동 조치"
+        self.source("2026-12-01", "품질", [self.action(first)])
+        self.source("2026-12-08", "품질", [self.action(second)])
+        # With zero lexical overlap, the cosine produces a match score of 0.828.
+        vectors = {first: (1.0, 0.0), second: (0.92, sqrt(1.0 - 0.92**2))}
+
+        def decisions():
+            with sqlite3.connect(self.db) as conn:
+                return conn.execute(
+                    "SELECT previous_id, current_id, linked FROM tracker_match_decisions"
+                ).fetchall()
+
+        with patch("studio.core.store.tracker_title_vectors", return_value=vectors):
+            with patch("studio.core.tracker_projection._MAX_TIE_BREAK_PAIRS", 0):
+                self.assertEqual(self.sync()["completed"], 2)
+            self.assertFalse(any("pairs" in request for request in self.requests))
+            self.assertEqual(decisions(), [])
+
+            for completion in (
+                Mock(side_effect=TimeoutError("model timed out")),
+                Mock(return_value=SimpleNamespace(content="invalid JSON")),
+            ):
+                with self.subTest(side_effect=completion.side_effect):
+                    llm = SimpleNamespace(complete=completion)
+                    self.store.reproject_tracker(self.workspace, llm=llm)
+                    completion.assert_called_once()
+                    self.assertEqual(decisions(), [])
+
+            self.store.reproject_tracker(self.workspace)
+            self.assertEqual(set(self.by_title()), {first, second})
+
+            model = self.model(tie_break=lambda pairs: {"links": [pairs[0]["pair_id"]]})
+            self.store.reproject_tracker(self.workspace, llm=model)
+
+        ids = sorted(row["observation_id"] for row in self.ledger())
+        self.assertEqual(decisions(), [(*ids, 1)])
+        self.store.reproject_tracker(self.workspace)
+        item, = self.state()["items"]
+        self.assertEqual(len(item["mentions"]), 2)
+
     def test_zero_llm_reprojection_preserves_manual_edits_merge_pin_and_suppression(self):
         self.source("2026-12-01", "품질", [
             self.action("진공 펌프 교체"),
@@ -377,9 +425,10 @@ class TrackerFixture(unittest.TestCase):
             "department": "품질", "owner": "", "summary": "", "next_action": "",
         })
         vectors["1라인 불량률 조치"] = (0.99, 0.14)
-        groups, _, _ = cluster_tracker_observations(observations, {}, vectors)
+        groups, _, semantic_links = cluster_tracker_observations(observations, {}, vectors)
         linked_group = next(g for g in groups if any(row["observation_id"] == "id_first" for row in g))
         self.assertIn("id_match", [row["observation_id"] for row in linked_group])
+        self.assertIn(("id_first", "id_match"), semantic_links)
 
         pairs = [
             {"pair_id": f"p{i}", "edge": (f"a{i}", f"b{i}"), "previous": {"title": f"prev {i}"},
@@ -418,6 +467,33 @@ class TrackerFixture(unittest.TestCase):
         alibi = items["A라인 수율 저하 개선"]["alibi"]
         self.assertEqual(alibi["status"], "activity_detected")
         self.assertEqual([hit["path"] for hit in alibi["hits"]], [paraphrased])
+
+    def test_alibi_gates_lexical_blend_on_raw_cosine_similarity(self):
+        title = "ALPHA 수율 저하 개선"
+        weak = "raw/outlook/Inbox/2026-12-06-recap.md"
+        strong = "raw/outlook/Inbox/2026-12-06-followup.md"
+        self.write(weak, "---\ndate: 2026-12-06\n---\n# ALPHA 회의\n정기 일정 공유\n")
+        self.write(strong, "---\ndate: 2026-12-06\n---\n# 불량률 조치\n현장 적용 완료\n")
+        retrieval = UnifiedRetrieval(
+            self.root,
+            profile="baseline",
+            semantic_search_fn=lambda query, limit: [
+                {"path": weak, "score": 0.24, "title": "ALPHA 회의"},
+                {"path": strong, "score": 0.45, "title": "불량률 조치"},
+            ],
+        )
+        blend = retrieval.search(title)
+        candidates = {candidate.path: candidate for candidate in blend.candidates}
+        self.assertEqual(blend.metadata["fusionMode"], "lexical_blend")
+        self.assertGreater(candidates[weak].score, 0.45)
+        self.assertEqual(candidates[weak].semantic_score, 0.24)
+        self.assertEqual(candidates[strong].semantic_score, 0.45)
+
+        self.source("2026-12-01", "품질", [self.action(title)])
+        self.source("2026-12-08", "품질")
+        self.sync()
+        alibi = self.by_title(retrieval=retrieval)[title]["alibi"]
+        self.assertEqual([hit["path"] for hit in alibi["hits"]], [strong])
 
     def test_cross_dept_same_title_respects_tie_break_rejection(self):
         self.source("2026-12-01", "품질", [self.action("정기 안전 점검", status="in_progress")])
@@ -495,6 +571,38 @@ class TrackerFixture(unittest.TestCase):
         self.assertEqual(quality["deptLatestWeek"], state["globalLatestWeek"])
         self.assertEqual(state["items"][0]["status"], "silent_drop")
 
+    def test_monthly_state_uses_actual_report_dates_for_cross_month_week(self):
+        self.source("2026-09-01", "품질", [self.action("검수 승인")])
+        self.source("2026-11-30", "품질")
+        self.source("2026-12-02", "품질", [self.action("신규 검수")])
+        self.sync()
+        self.source("2026-12-03", "품질")  # Unprocessed reports do not advance coverage.
+
+        state = self.state(include_alibi=False)
+        self.assertEqual(state["range"]["density"], "month")
+        self.assertEqual(state["globalLatestWeek"], "2026-W49")
+        self.assertEqual(state["globalLatestDate"], "2026-12-02")
+        self.assertEqual(state["departments"][0]["latestDate"], "2026-12-02")
+        items = {item["title"]: item for item in state["items"]}
+        self.assertEqual(items["검수 승인"]["status"], "silent_drop")
+        self.assertEqual(items["검수 승인"]["tailWeek"], "2026-W49")
+        self.assertEqual(items["검수 승인"]["tailDate"], "2026-12-02")
+        self.assertEqual(items["신규 검수"]["tailDate"], "")
+
+        through_november = self.state(date_to="2026-11-30", include_alibi=False)
+        self.assertEqual(through_november["globalLatestDate"], "2026-12-02")
+        self.assertEqual(through_november["items"][0]["tailDate"], "2026-12-02")
+
+    def test_overdue_tail_uses_today_even_when_it_is_in_the_latest_report_week(self):
+        self.source("2026-11-30", "품질", [self.action("검수 승인", due="2026-12-01")])
+        self.sync()
+        state = get_tracker_state(self.root, self.store, today=date(2026, 12, 2), include_alibi=False)
+        item, = state["items"]
+        self.assertEqual(item["status"], "silent_drop")
+        self.assertEqual(item["tailWeek"], state["globalLatestWeek"])
+        self.assertEqual(state["globalLatestDate"], "2026-11-30")
+        self.assertEqual(item["tailDate"], "2026-12-02")
+
     def test_alibi_queries_only_dropped_items_and_uses_strict_dates_and_folder_boundaries(self):
         active = "사진 분석 회의"
         title = "마그네틱 실드 인수"
@@ -534,6 +642,62 @@ class TrackerFixture(unittest.TestCase):
         self.state(retrieval=retrieval)
         self.assertGreater(retrieval.search.call_count, 2)
         self.assertEqual(self.requests, [])
+
+    def test_alibi_compares_same_day_receipt_times_and_falls_back_to_dates(self):
+        day = "2026-12-01"
+        timed_title = "마그네틱 실드 인수"
+        date_only_title = "계측 장비 교정"
+        self.source(day, "품질", [self.action(timed_title)])
+        date_only_path = self.source(day, "설비", [self.action(date_only_title)], received_at=day)
+        self.source("2026-12-08", "품질")
+        self.source("2026-12-08", "설비")
+
+        afternoon = f"raw/outlook/Inbox/{day}-afternoon.md"
+        for path, receipt in (
+            (afternoon, "2026-12-01T07:00:00Z"),
+            (f"raw/outlook/Inbox/{day}-earlier.md", "2026-12-01T08:00:00+09:00"),
+            (f"raw/outlook/Inbox/{day}-same-time.md", "2026-11-30T19:00:00-05:00"),
+            (f"raw/outlook/Inbox/{day}-date-only.md", day),
+        ):
+            self.write(path, f"---\ndate: {day}\nreceived_at: {receipt}\n---\n# {timed_title}\n{date_only_title}\n")
+        self.sync()
+
+        items = self.by_title()
+        self.assertEqual([hit["path"] for hit in items[timed_title]["alibi"]["hits"]], [afternoon])
+        self.assertEqual(items[date_only_title]["alibi"]["status"], "silent")
+
+        source = (self.root / date_only_path).read_text(encoding="utf-8")
+        self.write(date_only_path, source.replace(f"received_at: {day}\n", f"received_at: {day}T00:00:00Z\n"))
+        self.assertEqual(self.by_title()[date_only_title]["alibi"]["status"], "silent")
+
+    def test_alibi_cache_lookup_releases_lock_and_cannot_repopulate_retired_generation(self):
+        cache = TrackerAlibiSearch(self.root, self.store, 1, ()).cache
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_lookup():
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Alibi lookup was not released")
+            return "stale"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            pending = executor.submit(cache.search, self.workspace, 1, "first", "2026-12-01", slow_lookup)
+            try:
+                self.assertTrue(started.wait(2))
+                other = executor.submit(cache.search, self.workspace, 1, "second", "2026-12-01", lambda: "parallel")
+                self.assertEqual(other.result(timeout=2), "parallel")
+                executor.submit(invalidate_tracker_alibis, self.store).result(timeout=2)
+                fresh_cache = TrackerAlibiSearch(self.root, self.store, 1, ()).cache
+                self.assertIsNot(cache, fresh_cache)
+                self.assertEqual(fresh_cache.search(self.workspace, 1, "first", "2026-12-01", lambda: "fresh"), "fresh")
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=2), "stale")
+
+        self.assertFalse(cache.revisions)
+        unexpected_lookup = Mock(side_effect=AssertionError("Expected the current generation's cached result"))
+        self.assertEqual(fresh_cache.search(self.workspace, 1, "first", "2026-12-01", unexpected_lookup), "fresh")
 
     def test_cancellation_keeps_committed_progress_and_resumes_missing_sources(self):
         for day, title in (("2026-12-01", "연삭기 교정"), ("2026-12-08", "엑스선 검사")):
