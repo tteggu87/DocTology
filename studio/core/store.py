@@ -30,6 +30,16 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
     for key in ("searchProfile", "searchProfileLabel", "fusionMode"):
         if isinstance(usage.get(key), str):
             summary[key] = usage[key]
+    search_mode = usage.get("searchMode")
+    if search_mode in ("auto", "fast", "deep"):
+        summary["searchMode"] = search_mode
+    rounds = usage.get("searchRounds")
+    if type(rounds) is int and 1 <= rounds <= 5:
+        summary["searchRounds"] = rounds
+    queries = usage.get("followupQueries")
+    if isinstance(queries, list):
+        summary["followupQueries"] = [query.strip()[:120] for query in queries
+                                      if isinstance(query, str) and query.strip()][:12]
     lanes = usage.get("lanes")
     if isinstance(lanes, dict):
         summary["lanes"] = {
@@ -54,7 +64,8 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
         if isinstance(nodes, dict):
             clean_nodes = {
                 key: nodes[key]
-                for key in ("classify_query", "hybrid_retrieve", "read_and_expand", "synthesize_answer", "verify_citations")
+                for key in ("classify_query", "hybrid_retrieve", "read_and_expand", "plan_followup",
+                            "synthesize_answer", "verify_citations")
                 if _safe_timing_int(nodes.get(key))
             }
             if clean_nodes:

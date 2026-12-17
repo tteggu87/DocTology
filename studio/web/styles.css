@@ -920,6 +920,31 @@ body {
   transform: rotate(-45deg); transition: transform .16s ease; margin-inline-end: 2px;
 }
 .chat-dag-trace[open] > .chat-dag-summary .chat-dag-chevron { transform: rotate(45deg); }
+.chat-dag-mode {
+  flex: none; padding: 2px 6px; border-radius: 5px;
+  border: 1px solid var(--rule); background: var(--white); color: var(--slate);
+  font-size: var(--meta); font-weight: 560;
+}
+.chat-dag-mode[data-mode="deep"] {
+  border-color: #b7c9ec; background: var(--blue-soft); color: var(--blue);
+}
+.chat-dag-mode[data-mode="fast"] {
+  background: var(--paper); color: var(--muted);
+}
+.chat-dag-reread {
+  flex: none; padding: 1px 5px; border-radius: 4px;
+  background: var(--blue-soft); color: var(--blue);
+  font-size: 10px; font-weight: 600;
+}
+.chat-dag-round, .chat-dag-followup-query {
+  padding: 2px 7px; border-radius: 5px; background: var(--blue-soft); color: var(--ink);
+  font-size: var(--meta); overflow-wrap: anywhere;
+}
+.chat-dag-round { flex: none; }
+.chat-dag-followup-host:empty { display: none; }
+.chat-dag-followup-queries {
+  display: flex; flex-wrap: wrap; gap: 5px; list-style: none; margin: 0; padding: 0;
+}
 .chat-dag-body {
   border-top: 1px solid var(--rule); padding: 10px 11px 11px;
   display: flex; flex-direction: column; gap: 9px;

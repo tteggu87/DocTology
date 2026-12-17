@@ -1373,6 +1373,10 @@ class UnifiedRetrieval:
         md_targets, wiki_targets = _extract_raw_link_targets(text)
         return self._resolve_raw_link_targets(relative, md_targets, wiki_targets, inv)
 
+    def excerpt_wikilinks(self, receipt: ReadReceipt, inventory: DocumentInventory) -> list[str]:
+        _, targets = _extract_raw_link_targets(receipt.excerpt)
+        return self._resolve_raw_link_targets(receipt.path, (), targets, inventory)
+
     def read_document(
         self, relative_path: str, *, offset: int = 0, limit: int = 10000,
         focus_query: str = "", focus_hint: ReadHint = "",

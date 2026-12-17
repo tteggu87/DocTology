@@ -1,11 +1,13 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-16
+last_updated: 2026-12-17
 superseded_by: N/A
 ---
 
 # High-impact symbols
+
+- [`WikiChatGraph._route_after_read` and `_route_after_plan`](../../studio/graphs/chat_graph.py) gate the retrieval loop using live evidence, mode, round and read budget. [`assess_evidence`](../../studio/core/evidence_check.py) permits an expanded-term match only after checking the original query identifiers. [`CitationIndex.resolve`](../../studio/core/citations.py) selects a matching original window and returns its pointer with the citation snippet.
 
 - [`WikiIngestGraph._route_fan_out_drafts`](../../studio/graphs/ingest_graph.py) orders pending units by folder, source and original chunk index. [`OpenAICompatibleClient._open_with_retry`](../../studio/core/llm.py) owns rejection detection and cache key fallback for the request's configured base URL.
 

@@ -19,7 +19,7 @@ from studio.core.retrieval import normalize_source_scope
 from studio.graphs.chat_graph import WikiChatGraph
 from studio.graphs.ingest_graph import WikiIngestGraph, unit_drafted_event
 from studio.graphs.lint_graph import WikiLintGraph
-from studio.graphs.state import GraphEvent, IngestState
+from studio.graphs.state import CHAT_SEARCH_MODES, GraphEvent, IngestState
 
 if TYPE_CHECKING:
     from studio.api.server import StudioServerApp
@@ -234,6 +234,10 @@ def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
     if not query:
         handler._send_json({"error": "query is required"}, code=400)
         return
+    search_mode = body.get("searchMode", "auto")
+    if not isinstance(search_mode, str) or search_mode not in CHAT_SEARCH_MODES:
+        handler._send_json({"error": "searchMode must be auto, fast, or deep"}, code=400)
+        return
     try:
         source_scope = normalize_source_scope(body.get("sourceScope"))
     except ValueError as exc:
@@ -269,6 +273,7 @@ def handle_chat_stream(handler: Any, app: "StudioServerApp") -> None:
             reasoning_effort=_requested_reasoning_effort(body),
             cancel_event=cancel_event,
             source_scope=source_scope,
+            search_mode=search_mode,
         ):
             final_state = state
             if not handler._send_sse_event(event.event_type, event.data):

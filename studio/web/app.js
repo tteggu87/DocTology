@@ -2788,6 +2788,15 @@ $("model-input").addEventListener("input", () => {
 $("reasoning-effort-select").addEventListener("change", event => {
   state.reasoningEffort = event.target.value;
 });
+const searchModeSelect = $("chat-search-mode-select");
+const searchModeStorageKey = "doctology.v2.chat.search-mode";
+try {
+  const saved = localStorage.getItem(searchModeStorageKey);
+  if (["auto", "fast", "deep"].includes(saved)) searchModeSelect.value = saved;
+} catch { /* Keep the default when storage is unavailable. */ }
+searchModeSelect.addEventListener("change", () => {
+  try { localStorage.setItem(searchModeStorageKey, searchModeSelect.value); } catch { /* Selection remains usable. */ }
+});
 
 document.addEventListener("keydown", event => {
   const opened = document.activeElement?.closest("dialog[open]") || document.querySelector("dialog[open]");

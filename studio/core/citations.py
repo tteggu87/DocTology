@@ -1,6 +1,7 @@
 """Resolve model links against the exact, revalidated text seen by a Studio chat turn."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
@@ -15,6 +16,12 @@ from studio.core.extractors import (
 )
 from studio.core.retrieval import ReadReceipt
 
+ReadExcerpts = Mapping[str, ReadReceipt | Sequence[ReadReceipt]]
+
+
+def receipt_windows(value: ReadReceipt | Sequence[ReadReceipt]) -> Sequence[ReadReceipt]:
+    return (value,) if isinstance(value, ReadReceipt) else value
+
 _LINK = re.compile(r"(?<![!\\])\[[^\]\n]+\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\n]*\))+))\)")
 # A turn-local source ID avoids asking a model to transcribe a long raw filename.
 # Bracketed numbers, code, images, and link labels are not source IDs.
@@ -28,6 +35,7 @@ _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _FRONTMATTER = re.compile(r"\A\ufeff?---\r?\n.*?\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 _WORD = re.compile(r"[^\W_]{2,}", re.UNICODE)
+_QUOTED = re.compile(r'"([^"\n]+)"|“([^”\n]+)”|「([^」\n]+)」')
 _PAGE = re.compile(r"page-(\d+)$")
 _QUANTITY = re.compile(
     r"(?<![\d.,])([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(조원|억원|만원|천원|원|억|%|명|건|개)"
@@ -44,6 +52,10 @@ def _quantity_notes(claims: list[str], snippet: str) -> list[str]:
             if unit in units and (number.replace(",", ""), unit) not in quantities:
                 notes.append(number + unit)
     return list(dict.fromkeys(notes))[:5]
+
+
+def _claim_quotes(claims: list[str]) -> list[str]:
+    return [next(part.casefold() for part in match if part) for claim in claims for match in _QUOTED.findall(claim)]
 
 
 def _slug(text: str) -> str:
@@ -69,11 +81,11 @@ def _lines(text: str):
         offset += len(raw)
 
 
-def source_ids(excerpts: dict[str, ReadReceipt]) -> dict[str, str]:
+def source_ids(excerpts: ReadExcerpts) -> dict[str, str]:
     return {f"S{i}": path for i, path in enumerate(excerpts, 1)}
 
 
-def normalize_citations(answer: str, excerpts: dict[str, ReadReceipt], root: Path) -> str:
+def normalize_citations(answer: str, excerpts: ReadExcerpts, root: Path) -> str:
     """Expand only explicit references. The resulting links still require full verification."""
     ids = source_ids(excerpts)
     aliases: dict[str, str] = {}
@@ -212,7 +224,7 @@ def _table_cells(receipt: ReadReceipt, line: _Line, claims: list[str]) -> list[d
     return matches
 
 
-class CitationIndex:
+class _WindowCitationIndex:
     """Index headings globally for uniqueness, but allow evidence only within the read span."""
 
     def __init__(self, text: str, receipt: ReadReceipt):
@@ -314,27 +326,37 @@ class CitationIndex:
             return {}, "empty_excerpt"
 
         words = {s.lower() for s in _WORD.findall(" ".join([query, *claims]))}
+        quotes = _claim_quotes(claims)
+        if quotes:
+            section_text = "\n".join(line.text for line in lines).casefold()
+            if not any(quote in section_text for quote in quotes):
+                return {}, "quote_not_found"
 
-        def score(line: _Line) -> tuple[int, int]:
+        def score(line: _Line) -> tuple[int, int, int]:
             hits = words.intersection(_WORD.findall(line.text.lower()))
             heading_hits = words.intersection(_WORD.findall(line.heading.lower()))
-            return len(hits) * 3 + len(heading_hits), sum(map(len, hits))
+            return (sum(quote in line.text.casefold() for quote in quotes),
+                    len(hits) * 3 + len(heading_hits), sum(map(len, hits)))
 
         best = max(lines, key=score)
         if (not anchor or line_ref) and self._valid_page(_slug(best.heading)):
             heading = best.heading
         first = 0
         if len(best.text) > 240:
-            hit = max((m for m in _WORD.finditer(best.text) if m.group().lower() in words),
-                      key=lambda m: len(m.group()), default=None)
+            quoted = next((m for quote in quotes if (m := re.search(re.escape(quote), best.text, re.I))), None)
+            hit = quoted or max((m for m in _WORD.finditer(best.text) if m.group().lower() in words),
+                                key=lambda m: len(m.group()), default=None)
             if hit:
                 first = max(0, hit.start() - 80)
+                if quoted:
+                    first = max(first, min(hit.start(), hit.end() - 240))
         snippet = best.text[first:first + 240]
         offset = best.offset + first
         digest = hashlib.sha256(snippet.encode()).hexdigest()
         identity = [self.receipt.path, self.receipt.sha256, key, offset, len(snippet), digest]
         evidence_id = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
         return {
+            "readReceipt": self.receipt.to_pointer_dict(),
             "heading": heading,
             "excerpt": snippet,
             "excerptSha256": digest,
@@ -348,3 +370,40 @@ class CitationIndex:
             "originalVerified": self.requires_original_check and bool(self.meta.get("original_sha256")),
             "evidenceId": evidence_id,
         }, "verified"
+
+
+_FAILURE_PRIORITY = {
+    "empty_excerpt": 0,
+    "anchor_not_read": 1,
+    "anchor_unresolved": 2,
+    "anchor_ambiguous": 3,
+    "empty_section": 4,
+    "quote_not_found": 5,
+}
+
+
+class CitationIndex:
+    """Resolve from the best matching original window in a verified file snapshot."""
+
+    def __init__(self, text: str, receipt: ReadReceipt | Sequence[ReadReceipt]):
+        self._windows = [_WindowCitationIndex(text, window) for window in receipt_windows(receipt)]
+        self.requires_original_check = any(index.requires_original_check for index in self._windows)
+
+    def resolve(self, anchor: str, claims: list[str], query: str) -> tuple[dict, str]:
+        best: dict = {}
+        best_score = (-1, -1, -1)
+        failure = "empty_excerpt"
+        words = set(_WORD.findall(" ".join([query, *claims]).lower()))
+        quotes = _claim_quotes(claims)
+        for window in self._windows:
+            fields, reason = window.resolve(anchor, claims, query)
+            if reason != "verified":
+                if _FAILURE_PRIORITY.get(reason, 2) >= _FAILURE_PRIORITY.get(failure, 0):
+                    failure = reason
+                continue
+            hits = words.intersection(_WORD.findall(fields["excerpt"].lower()))
+            score = (sum(quote in fields["excerpt"].casefold() for quote in quotes),
+                     len(hits), sum(map(len, hits)))
+            if score > best_score:
+                best, best_score = fields, score
+        return (best, "verified") if best else ({}, failure)

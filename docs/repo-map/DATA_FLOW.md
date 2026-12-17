@@ -7,7 +7,7 @@ superseded_by: N/A
 
 # Data flow
 
-[Chat](../../studio/graphs/chat_graph.py) assigns source IDs to the documents actually opened in the current turn. [Citation verification](../../studio/core/citations.py) expands explicit IDs and checks locations against those excerpts. [Conversation storage](../../studio/core/store.py) associates read paths and search metrics with each assistant message separately from verified citations.
+[Chat](../../studio/graphs/chat_graph.py) gathers a scoped inventory, retrieves candidates and opens original excerpt windows. Evidence and remaining budget determine whether to synthesize or ask the metadata-only planner for up to three search queries and three scoped read targets. A follow-up can reopen a truncated file with a new focus. Source IDs follow first-read document order, and windows from earlier file hashes are dropped when a file changes on reread. [Citation verification](../../studio/core/citations.py) expands explicit IDs and checks heading, line and excerpt pointers against the current file. [Conversation storage](../../studio/core/store.py) persists search mode, rounds, expanded queries and cumulative timing alongside the assistant message.
 
 [Studio v2](../../studio/README.md) checks the current source path, digest, extraction status and board status before transferring a health finding to the selection. The user starts drafting separately. A stop request waits for active calls and retains completed unit drafts. Resume validates inputs and regenerates merges. A successful publication refreshes any existing health report.
 

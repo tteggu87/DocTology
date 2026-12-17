@@ -8,14 +8,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Sequence
 from math import ceil
-from typing import TYPE_CHECKING
 
+from studio.core.citations import ReadExcerpts, ReadReceipt, receipt_windows
 from studio.core.query_terms import identifier_matches, particle_base
 from studio.core.technical_terms import _TERMS, concepts
-
-if TYPE_CHECKING:
-    from studio.core.retrieval import ReadReceipt
 
 
 # Preserve a spaced acronym + number as one code, but not e.g. "budget 2026".
@@ -43,6 +41,7 @@ _GENERIC = frozenset(
     "줘 알려 알려줄래 정리해 설명해 설명해주세요 보여줘 확인해 알려줄래요 "
     "describe briefly could would should work works used using many much".split()
 )
+_GENERIC_EXPANSION = frozenset("정리 방법 확인 관련 이슈 현황 update status issue issues information details".split())
 _FOLLOW_UP = re.compile(
     r"^(?:그(?:건|것|럼|러면|래서|\s)|이어서|계속|다음|더\s|왜\b|"
     r"(?:then|that|this|it|continue|next|why|more|and|what about)\b)"
@@ -221,7 +220,7 @@ def _numbers(text: str) -> set[str]:
     return {n.replace(",", "") for n in _NUMBER.findall(text)}
 
 
-def _incidental(words: list[str], passages: dict[str, str], text: str) -> bool:
+def _incidental(words: list[str], passages: list[str], text: str) -> bool:
     """Scattered short Korean words (often verb endings) are weak topic evidence."""
     if len(words) < 5 or any(w[0].isdigit() for w in words) or _different_scripts(words, text):
         return False
@@ -231,10 +230,10 @@ def _incidental(words: list[str], passages: dict[str, str], text: str) -> bool:
     if any(len(w) >= 3 and not w.endswith("별") and w in text for w in words):
         return False
     return not any(sum(len(w) >= 2 and w in body for w in words) >= ceil(len(words) / 2)
-                   for body in passages.values())
+                   for body in passages)
 
 
-def _local_support(query: str, words: list[str], passages: dict[str, str], codes: list[str],
+def _local_support(query: str, words: list[str], passages: list[str], codes: list[str],
                    *, complete: bool) -> str:
     """Require distinct query concepts and requested values in the same read window."""
     if _QUALIFIED.search(query):
@@ -264,7 +263,7 @@ def _local_support(query: str, words: list[str], passages: dict[str, str], codes
     width = 480 if units else 960
     # A specific initial noun may be the only named subject of a long question.
     topic = groups[0] if groups and groups[0] not in known and len(words[0]) >= 3 else None
-    for text in passages.values():
+    for text in passages:
         for start in range(0, len(text), width // 2):
             span = text[start:start + width]
             tokens = set(re.findall(r"[a-z0-9]+", span))
@@ -339,17 +338,20 @@ def _different_scripts(words: list[str], text: str) -> bool:
 
 
 def assess_evidence(
-    query: str, excerpts: dict[str, ReadReceipt], *, history: list[dict] | None = None,
-    intent: str = "lookup",
+    query: str, excerpts: ReadExcerpts, *, history: list[dict] | None = None,
+    intent: str = "lookup", expanded_queries: Sequence[str] | None = None,
+    expanded_excerpts: Sequence[ReadReceipt] | None = None,
 ) -> dict:
     """Return the same compact decision for offline evaluation and live chat."""
     words, codes = _terms(query)
-    passages = {
-        path: unicodedata.normalize("NFKC", receipt.excerpt).casefold()
-        for path, receipt in excerpts.items()
-        if receipt.path == path and receipt.excerpt.strip()
-    }
-    text = "\n".join(passages.values())
+    passages = []
+    paths = set()
+    for path, value in excerpts.items():
+        for receipt in receipt_windows(value):
+            if receipt.path == path and receipt.excerpt.strip():
+                passages.append(unicodedata.normalize("NFKC", receipt.excerpt).casefold())
+                paths.add(path)
+    text = "\n".join(passages)
     norm = unicodedata.normalize("NFKC", query).casefold()
     hashes = ({h for h in _HEX.findall(norm) if any(c.isalpha() for c in h)}
               if _HASH_CONTEXT.search(norm) else set())
@@ -385,6 +387,38 @@ def assess_evidence(
         return {"status": status, "reason": reason, "termCount": count,
                 "matchedTermCount": matched, "missingIdentifiers": missing}
 
+    def no_overlap() -> dict:
+        if not expanded_queries:
+            return decision("insufficient", "no_overlap")
+        if expanded_excerpts is None:
+            followup_text = text
+            followup_tokens = tokens
+        else:
+            followup_passages = [
+                unicodedata.normalize("NFKC", receipt.excerpt).casefold()
+                for receipt in expanded_excerpts if receipt.excerpt.strip()
+            ]
+            if not followup_passages:
+                return decision("insufficient", "no_overlap")
+            followup_text = "\n".join(followup_passages)
+            followup_tokens = set(_TOKEN.findall(followup_text))
+            followup_tokens.update(
+                particle_base(t) for t in list(followup_tokens) if t[0].isascii() and not t.isascii()
+            )
+
+        def has_followup_signal(word: str) -> bool:
+            if word.isascii():
+                return word in followup_tokens
+            return word in followup_text or not _aliases(word).isdisjoint(followup_tokens)
+
+        for expanded in expanded_queries:
+            expanded_words, expanded_codes = _terms(expanded)
+            if (any(word not in _GENERIC_EXPANSION and (len(word) >= 2 or not word.isascii()) and has_followup_signal(word)
+                    for word in expanded_words)
+                    or any(identifier_matches(code, followup_text) for code in expanded_codes)):
+                return decision("uncertain", "expanded_match")
+        return decision("insufficient", "no_overlap")
+
     if not passages:
         return decision("insufficient", "no_excerpts")
     if missing:
@@ -394,7 +428,7 @@ def assess_evidence(
     if (not (history or codes or identifiers or requested) and ".md" not in norm
             and ((matched <= 2 and _incidental(words, passages, text))
                  or (matched <= 1 and count >= 5 and not concepts(norm) and not _different_scripts(words, text)))):
-        return decision("insufficient", "no_overlap")
+        return no_overlap()
     if matched:
         reason = _local_support(norm, words, passages, codes, complete=matched == count)
         status = "supported" if reason in ("term_overlap", "local_overlap") else "uncertain"
@@ -402,14 +436,14 @@ def assess_evidence(
     if intent == "overview" and not count:
         return decision("supported", "overview")
     if history and history[-1].get("role") == "assistant" and _FOLLOW_UP.search(query.strip().casefold()):
-        if any(item.get("path") in passages for item in history[-1].get("receipts", [])):
+        if any(item.get("path") in paths for item in history[-1].get("receipts", [])):
             return decision("uncertain", "follow_up")
     if not count:
         return decision("uncertain", "weak_query")
     # A directly named file can be relevant even if its name is absent from
     # the body. This permits a cautious summary, never an ID match.
-    if any(path.lower().endswith(".md") and path.casefold().split("/")[-1] in query.casefold() for path in passages):
+    if any(path.lower().endswith(".md") and path.casefold().split("/")[-1] in query.casefold() for path in paths):
         return decision("uncertain", "weak_query")
     if _different_scripts(words, text):
         return decision("uncertain", "cross_language")
-    return decision("insufficient", "no_overlap")
+    return no_overlap()

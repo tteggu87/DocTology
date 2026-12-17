@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import tempfile
 import unittest
@@ -221,12 +222,11 @@ class OutlookRawRefreshTests(unittest.TestCase):
             _email_body_start_char(empty_email_rel, (self.root / empty_email_rel).read_text(encoding="utf-8")), 0
         )
 
-        import shutil
-        schema_rel = Path("templates/llm-wiki-three-layer/sqlite_operational.schema.sql")
-        (self.root / schema_rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(Path.cwd() / schema_rel, self.root / schema_rel)
         mod = WikiBootstrapBinding._load_module(self.root)
         self.assertIsNotNone(mod)
+        bootstrap = runpy.run_path(str(Path(mod.__file__).with_name("bootstrap_llm_wiki.py")))
+        self.write("templates/llm-wiki-three-layer/sqlite_operational.schema.sql",
+                   bootstrap["sqlite_operational_schema_sql"]())
         mod.indexer.rebuild(self.root, mod.indexer.DEFAULT_CHUNK_THRESHOLD)
 
         class _FakeEncoder:

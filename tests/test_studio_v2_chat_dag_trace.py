@@ -284,13 +284,7 @@ class ChatDagTraceBackendTests(unittest.TestCase):
         self.assertTrue(any(item.get("phase") == "rate_limit" and item.get("status") == 429 for item in statuses))
 
 
-class ChatDagTraceFrontendTests(unittest.TestCase):
-    def test_chat_dag_trace_live_channels_auto_collapse_and_reopen(self) -> None:
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node is not installed")
-        repo_root = Path(__file__).resolve().parents[1]
-        script = r"""
+TRACE_DOM_SETUP = r"""
 import assert from "node:assert/strict";
 import { createChatController } from "./studio/web/chat.js";
 
@@ -333,6 +327,17 @@ class FakeEl {
   set textContent(v) { this._text = String(v ?? ""); this.children = []; }
   get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._text; }
   get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { return this.children.at(-1) || null; }
+  insertBefore(node, before) {
+    if (!before) return this.append(node);
+    const index = this.children.indexOf(before);
+    assert.notEqual(index, -1);
+    node.parentNode = this;
+    this.children.splice(index, 0, node);
+  }
+  set innerHTML(_) { assert.fail("innerHTML violates CSP"); }
+  set outerHTML(_) { assert.fail("outerHTML violates CSP"); }
+  get style() { assert.fail("inline styling violates CSP"); }
   append(...nodes) { for (const n of nodes) if (n) { n.parentNode = this; this.children.push(n); } }
   appendChild(n) { this.append(n); return n; }
   replaceChildren(...nodes) { this.children = []; this._text = ""; this.append(...nodes); }
@@ -340,7 +345,10 @@ class FakeEl {
     if (!this.parentNode) return;
     this.parentNode.children = this.parentNode.children.filter(c => c !== this);
   }
-  setAttribute(k, v) { this.attributes[k] = String(v); }
+  setAttribute(k, v) {
+    assert.notEqual(k.toLowerCase(), "style");
+    this.attributes[k] = String(v);
+  }
   removeAttribute(k) { delete this.attributes[k]; }
   addEventListener(type, fn) {
     const list = this.listeners.get(type) || [];
@@ -423,6 +431,16 @@ const element = (tag, text, cls) => {
   return el;
 };
 
+"""
+
+
+class ChatDagTraceFrontendTests(unittest.TestCase):
+    def test_chat_dag_trace_live_channels_auto_collapse_and_reopen(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        repo_root = Path(__file__).resolve().parents[1]
+        script = TRACE_DOM_SETUP + r"""
 const controller = createChatController({
   $: id => byId.get(id),
   state,

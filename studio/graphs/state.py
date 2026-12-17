@@ -4,6 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+CHAT_SEARCH_MODES = {
+    "fast": (1, 16, 8, 48_000),
+    "auto": (2, 20, 10, 56_000),
+    "deep": (3, 26, 12, 64_000),
+}
+
 
 @dataclass(frozen=True, slots=True)
 class GraphEvent:
@@ -57,6 +63,7 @@ class ChatState:
     )
     warnings: list[str] = field(default_factory=list)
     status: str = "pending"
+    search_mode: str = "fast"
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -67,6 +74,7 @@ class ChatState:
             "conversation_id": self.conversation_id,
             "query": self.query,
             "model": self.model,
+            "search_mode": self.search_mode,
             "intent": self.intent,
             "candidate_paths": list(self.candidate_paths),
             "read_receipts": list(self.read_receipts),

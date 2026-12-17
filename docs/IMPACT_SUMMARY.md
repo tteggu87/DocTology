@@ -7,6 +7,38 @@ superseded_by: N/A
 
 # Impact summary
 
+## Changed
+
+Studio v2 chat supports bounded Auto and Deep retrieval while Fast preserves the five-stage path. Post-review hardening restricts `expanded_match` to newly read round-2+ excerpts, enforces direct-quote presence inside the cited window (`quote_not_found`), retries planner HTTP 400/422 reasoning rejections without `reasoning_effort`, tracks tried re-read focuses across rounds, accumulates multi-round retrieval flags, and displays search mode badges and section re-read labels in the live and reopened trace. Verified with unit tests and real headless Chromium (`1440×900` and `390×844`, 0px overflow, 0 console/CSP errors); live corporate gateway latency remains unverified. [Implementation plan](plans/2026-12-17-studio-v2-adaptive-react-chat.md) · [Regression tests](../tests/test_studio_v2_adaptive_react_chat.py)
+
+- `docs/CURRENT_STATE.md`
+- `docs/FEATURES.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/plans/2026-12-17-studio-v2-adaptive-react-chat.md`
+- `docs/plans/README.md`
+- `docs/repo-map/DATA_FLOW.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `studio/README.md`
+- `studio/api/routes_graphs.py`
+- `studio/core/citations.py`
+- `studio/core/evidence_check.py`
+- `studio/core/retrieval.py`
+- `studio/core/store.py`
+- `studio/graphs/chat_graph.py`
+- `studio/graphs/state.py`
+- `studio/web/app.js`
+- `studio/web/chat.js`
+- `studio/web/index.html`
+- `studio/web/styles.css`
+- `tests/test_studio_v2_adaptive_react_chat.py`
+- `tests/test_studio_v2_chat_dag_trace.py`
+- `tests/test_studio_v2_raw_refresh.py`
+- `wiki/_meta/log.md`
+
+## Repo Docs CLI
+
 The [Repo Docs CLI](../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py)
 groups command help by workflow and connects the [feature map](FEATURES.md) to
 change impact and drift. Targeted verification records local evidence. The
@@ -104,8 +136,7 @@ Added multi-folder search, sorting, and selection to the [Outlook tab](../studio
 ## Checked Not Changed
 
 The [distribution entrypoint](../scripts/manage_skills.py) installs three
-skills. The [feature map](FEATURES.md) supplies workflow names and
-verification commands to the CLI.
+skills.
 
 ## Remaining Drift
 

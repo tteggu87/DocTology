@@ -154,6 +154,12 @@
               <label for="reasoning-effort-select">추론</label>
               <button type="button" id="reasoning-setup-btn" class="btn-sm" aria-haspopup="dialog" aria-controls="llm-settings-dialog" hidden>방식 설정</button>
               <select id="reasoning-effort-select" aria-label="추론 레벨" disabled><option value="">기본</option></select>
+              <label for="chat-search-mode-select">탐색</label>
+              <select id="chat-search-mode-select" aria-label="탐색 모드">
+                <option value="auto" selected>자동 (재검색)</option>
+                <option value="fast">빠른 (1회)</option>
+                <option value="deep">심층 (다중 탐색)</option>
+              </select>
             </div>
             <button id="stop-chat-btn" class="btn-secondary hidden" type="button">중지</button>
             <button id="send-chat-btn" class="btn-primary" type="submit">전송 <span aria-hidden="true">↑</span></button>
