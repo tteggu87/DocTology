@@ -103,6 +103,7 @@ class _FakeMailItem:
         sender_email: str = "/O=EXCHANGELABS/OU=EXCHANGE/CN=HONG",
         sender_type: str = "EX",
         smtp_email: str = "hong@example.com",
+        internet_message_id: str = "",
     ) -> None:
         self.Class = item_class
         self.EntryID = entry_id
@@ -120,6 +121,10 @@ class _FakeMailItem:
         self.CC = "lead@example.com"
         self.ConversationID = "CONV-001"
         self.ConversationTopic = subject
+        if internet_message_id:
+            self.PropertyAccessor = _FakePropertyAccessor({
+                outlook.PR_INTERNET_MESSAGE_ID: internet_message_id,
+            })
 
 
 class _FakeItems(list):
@@ -185,6 +190,7 @@ _EXPECTED_TABLE_COLUMNS = (
     "http://schemas.microsoft.com/mapi/proptag/0x5D01001F",
     "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F",
     "http://schemas.microsoft.com/mapi/proptag/0x0C1E001F",
+    "http://schemas.microsoft.com/mapi/proptag/0x1035001F",
 )
 
 
@@ -414,6 +420,25 @@ class TestOutlookToMarkdown(unittest.TestCase):
             self.assertEqual(export_messages_to_raw([other], self.out).failed, 1)
         self.assertEqual(list(self.out.glob("*.tmp")), [])
         self.assertEqual(export_messages_to_raw([other], self.out).exported, 1)
+
+    def test_large_export_checkpoints_committed_mail_every_100_saves(self) -> None:
+        messages = [EmailMessage(str(i), "store", "folder", f"Mail {i}") for i in range(201)]
+        snapshots = []
+
+        def observe(progress):
+            if progress["status"] == "exported" and progress["exported"] in (100, 200):
+                snapshots.append(set(json.loads(self.index.read_text())["entries"]))
+
+        with patch.object(outlook, "_save_export_index", wraps=outlook._save_export_index) as save:
+            result = export_messages_to_raw([messages[0], *messages], self.out, on_progress=observe)
+        self.assertEqual((result.exported, result.skipped, save.call_count), (201, 1, 3))
+        self.assertEqual(snapshots, [{msg.dedup_key for msg in messages[:n]} for n in (100, 200)])
+        self.assertEqual(len(json.loads(self.index.read_text())["entries"]), 201)
+
+        with patch.object(outlook, "_save_export_index") as save:
+            result = export_messages_to_raw(messages, self.out / "dry-run", dry_run=True)
+        self.assertEqual(result.exported, 201)
+        save.assert_not_called()
 
     def test_bad_index_basenames_and_windows_reparse_point(self) -> None:
         self.out.mkdir(parents=True)
@@ -696,8 +721,8 @@ class TestOutlookToMarkdown(unittest.TestCase):
         since = datetime(2026, 3, 8, 1, 30, tzinfo=timezone(timedelta(hours=-8)))
         until = datetime(2026, 3, 8, 3, 30, tzinfo=timezone(timedelta(hours=-7)))
 
-        def row(entry, received, cls="IPM.Note", has_attach=True):
-            return (entry, entry, "홍길동", received, cls, has_attach, "table@x", "raw@x", "EX")
+        def row(entry, received, cls="IPM.Note", has_attach=True, msgid=""):
+            return (entry, entry, "홍길동", received, cls, has_attach, "table@x", "raw@x", "EX", msgid)
 
         rows = [
             row("too-new", until + timedelta(seconds=1)),
@@ -740,8 +765,8 @@ class TestOutlookToMarkdown(unittest.TestCase):
             self.assertTrue(result[2]["attachmentDetailsAvailable"])
             self.assertEqual(result[2]["imageCount"], 1)
 
-            # Column-major GetArray() fallback works for 1, 9 (square), and 11 rows.
-            for count in (1, 9, 11):
+            # Column-major GetArray() fallback works for 1, 10 (square), and 11 rows.
+            for count in (1, 10, 11):
                 col_rows = [
                     row(f"cm-{i}", until - timedelta(minutes=i), "IPM.Note", i % 2 == 0)
                     for i in range(count)
@@ -913,6 +938,117 @@ class TestOutlookToMarkdown(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"Failed to connect.*CO_E_SERVER_EXEC_FAILURE"):
                 with OutlookMailService(coinitialize=True):
                     pass
+
+    def test_message_id_and_legacy_meta_dedup_across_stores_and_distinct_msgs(self) -> None:
+        ts = datetime(2026, 4, 15, 9, 30, 12, tzinfo=timezone.utc)
+        first = EmailMessage(
+            entry_id="E-1", store_id="S-1", folder_path="Inbox", subject="분기 실적 공유",
+            sender_name="홍길동", sender_email="hong@example.com", received_at=ts,
+            body_text="본문 1", internet_message_id="<MSG-001@Example.COM>",
+        )
+        moved_copy = EmailMessage(
+            entry_id="E-2", store_id="S-ARCHIVE", folder_path="Archive", subject="분기 실적 공유",
+            sender_name="홍길동", sender_email="hong@example.com", received_at=ts,
+            body_text="본문 1", internet_message_id="msg-001@example.com",
+        )
+        distinct_same_sec = EmailMessage(
+            entry_id="E-3", store_id="S-1", folder_path="Inbox", subject="분기 실적 공유",
+            sender_name="홍길동", sender_email="hong@example.com", received_at=ts,
+            body_text="다른 메일", internet_message_id="<MSG-002@example.com>",
+        )
+
+        # Same Message-ID (case/angle-bracket normalized) skips; distinct Message-ID in same second exports.
+        res1 = export_messages_to_raw([first, moved_copy, distinct_same_sec], self.out)
+        self.assertEqual((res1.exported, res1.skipped, res1.failed), (2, 1, 0))
+        self.assertIn('internet_message_id: "<MSG-001@Example.COM>"', Path(res1.exported_files[0]).read_text(encoding="utf-8"))
+
+        # Workspace-wide index merges across subdirectories and pre-skips in iter_messages before COM extraction.
+        ws_root = self.out / "ws_outlook"
+        inbox_dir = ws_root / "inbox"
+        export_messages_to_raw([first], inbox_dir)
+        ws_idx = outlook.load_workspace_outlook_index(ws_root)
+        self.assertIn(first.message_id_key, ws_idx)
+
+        dup_item = _FakeMailItem(
+            entry_id="E-99", store_id="S-PST", subject="분기 실적 공유", received=ts,
+            internet_message_id="msg-001@example.com",
+        )
+        fresh_item = _FakeMailItem(
+            entry_id="E-100", store_id="S-PST", subject="새 메일", received=ts,
+            internet_message_id="<MSG-NEW@example.com>",
+        )
+        folder = _FakeFolder("Archive", store_id="S-PST", items=[dup_item, fresh_item])
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([folder])) as svc:
+            with patch.object(svc, "_extract_mail_item", wraps=svc._extract_mail_item) as extract:
+                got = list(svc.iter_messages("Archive", skip_dedup_keys=set(ws_idx)))
+        self.assertEqual([m.entry_id for m in got], ["E-100"])
+        extract.assert_called_once()
+        self.assertIs(extract.call_args.args[0], fresh_item)
+
+        # Deleting the exported file clears its msgid key from the index, allowing re-export.
+        for md in inbox_dir.glob("*.md"):
+            md.unlink()
+        self.assertEqual(outlook.load_workspace_outlook_index(ws_root), {})
+
+        # Legacy v1 index + frontmatter without internet_message_id falls back to meta fingerprint.
+        legacy_dir = self.out / "legacy_v1"
+        legacy_dir.mkdir(parents=True)
+        legacy_msg = EmailMessage(
+            entry_id="OLD-1", store_id="S-OLD", folder_path="Inbox", subject="레거시 안내",
+            sender_name="김철수", sender_email="kim@example.com", received_at=ts, body_text="내용",
+        )
+        legacy_md = legacy_dir / "2026-04-15_legacy.md"
+        legacy_md.write_text(
+            "---\n"
+            'source: "outlook"\n'
+            f'outlook_entry_id: "{legacy_msg.entry_id}"\n'
+            f'outlook_dedup_key: "{legacy_msg.dedup_key}"\n'
+            'subject: "레거시 안내"\n'
+            'from: "김철수 <kim@example.com>"\n'
+            f'received_at: "{ts.isoformat()}"\n'
+            "---\nbody\n",
+            encoding="utf-8",
+        )
+        stamp = outlook._file_stamp(legacy_md)
+        (legacy_dir / outlook._INDEX_FILENAME).write_text(
+            json.dumps({"version": 1, "entries": {legacy_msg.dedup_key: legacy_md.name}, "stamps": {legacy_md.name: stamp}}),
+            encoding="utf-8",
+        )
+        moved_legacy = EmailMessage(
+            entry_id="NEW-2", store_id="S-NEW", folder_path="Archive", subject="레거시 안내",
+            sender_name="김철수", sender_email="kim@example.com", received_at=ts,
+            body_text="내용", internet_message_id="<NOW-HAS-ID@example.com>",
+        )
+        res_legacy = export_messages_to_raw([moved_legacy], legacy_dir)
+        self.assertEqual((res_legacy.exported, res_legacy.skipped), (0, 1))
+
+    def test_cancel_check_stops_mid_batch_and_persists_exported_index(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        msgs = [
+            EmailMessage(
+                entry_id=f"C-{i}", store_id="S-1", folder_path="Inbox", subject=f"메일 {i}",
+                sender_name="홍길동", sender_email="hong@example.com",
+                received_at=ts + timedelta(minutes=i), body_text=f"본문 {i}",
+                internet_message_id=f"<CANCEL-{i}@example.com>",
+            )
+            for i in range(5)
+        ]
+        cancelled = False
+
+        def on_progress(info: dict) -> None:
+            nonlocal cancelled
+            if info["exported"] >= 2:
+                cancelled = True
+
+        res = export_messages_to_raw(msgs, self.out, on_progress=on_progress, cancel_check=lambda: cancelled)
+        self.assertTrue(res.cancelled)
+        self.assertEqual(res.exported, 2)
+        self.assertEqual(len(list(self.out.glob("*.md"))), 2)
+
+        # Resuming the same batch skips the 2 already-saved emails and exports only the remaining 3.
+        res2 = export_messages_to_raw(msgs, self.out)
+        self.assertFalse(res2.cancelled)
+        self.assertEqual((res2.exported, res2.skipped), (3, 2))
 
 
 if __name__ == "__main__":

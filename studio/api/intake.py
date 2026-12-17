@@ -30,6 +30,7 @@ from studio.core.extractors import (
     extraction_issues,
     parse_original_source_meta,
 )
+from studio.core.onnx_config import _check_index_paths, _ensure_schema, onnx_reindex_writer, queue_onnx_refresh
 from studio.core.retrieval import WikiBootstrapBinding
 from studio.core.retrieval_refresh import refresh_wiki_retrieval_index
 from studio.core.safe_files import open_directory as _open_directory, read_regular_file as _read_intake_file
@@ -300,21 +301,45 @@ def _record_intake(report: dict, category: str, entry: dict) -> None:
         report[category].append(entry)
 
 
-def _refresh_after_intake(root: Path, result: dict) -> dict:
+def _refresh_after_intake(root: Path, result: dict, *, async_vector: bool = False) -> dict:
     """Refresh search after the import commits, preserving the saved files on failure."""
     raw_refresh = WikiBootstrapBinding.refresh_raw_fts_index(root)
     if raw_refresh["status"] != "skipped":
         result["rawIndexRefresh"] = raw_refresh
 
+    if async_vector:
+        try:
+            if WikiBootstrapBinding.is_semantic_configured(root):
+                def refresh(progress):
+                    report = _refresh_intake_vectors(root, {}, raw_refresh, on_progress=progress)
+                    return report.get("vectorRefresh", {"status": "off"})
+
+                queue_onnx_refresh(root, refresh)
+                result["vectorRefresh"] = {"status": "queued", "background": True}
+        except Exception:
+            result["vectorRefresh"] = {"status": "error", "reason": "reindex_required"}
+        return result
+    with onnx_reindex_writer(root):
+        return _refresh_intake_vectors(root, result, raw_refresh)
+
+
+def _refresh_intake_vectors(root: Path, result: dict, raw_refresh: dict, *, on_progress=None) -> dict:
     refresh_fn = _server_attr("refresh_extra", refresh_extra)
     try:
-        # Share the same destination checks as manual reindexing.
-        from studio.core.onnx_config import _check_index_paths, _ensure_schema
-
         if (root / "state/wiki_index.sqlite").is_file():
             _check_index_paths(root)
             try:
-                refreshed = refresh_fn(root)
+                if on_progress is None:
+                    refreshed = refresh_fn(root)
+                else:
+                    def progress(**counts):
+                        on_progress({
+                            "stage": "extra", "stageIndex": 1, "stageTotal": 1,
+                            "label": "원문·추가 위키 벡터 생성 중", **counts,
+                        })
+
+                    progress(completed=0, total=None)
+                    refreshed = refresh_fn(root, on_progress=progress, background=True)
             except Exception as exc:
                 mod = WikiBootstrapBinding._load_module(root)
                 if mod is None or not isinstance(exc, (mod.IndexStateError, mod.indexer.RebuildError)):
@@ -327,7 +352,10 @@ def _refresh_after_intake(root: Path, result: dict) -> dict:
             return result
 
         _ensure_schema(root)
-        recovered = refresh_wiki_retrieval_index(root)
+        recovered = (
+            refresh_wiki_retrieval_index(root, on_progress=on_progress, background=True)
+            if on_progress is not None else refresh_wiki_retrieval_index(root)
+        )
         if "rawIndexRefresh" in recovered and raw_refresh["status"] != "refreshed":
             result["rawIndexRefresh"] = recovered["rawIndexRefresh"]
         extra = recovered.get("extra")

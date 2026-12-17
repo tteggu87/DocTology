@@ -123,6 +123,32 @@ assert.deepEqual(calls, [
   ["wiki/a.md", "", "second"], ["wiki/b.md", ""],
 ]);
 
+const selected = [];
+const source = {path: "wiki/b.md", heading: "발송 일정", anchor: "발송 일정", title: "AB-123 일정", sha256: "xyz"};
+const chipContext = {...ctx, sourcePath: "", citations: [citation, source], onOpenCitation: item => selected.push(item)};
+const [chips] = renderMarkdownDom(
+  "[출처](<wiki/b.md#발송 일정>) [AB-123 일정](<wiki/b.md#발송 일정>) [출처](<wiki/b.md#다른 절>)",
+  chipContext,
+).children;
+const [chip, titled, unverified] = chips.children;
+assert.equal(chip.localName, "button");
+assert.equal(chip.className, "md-cite-num");
+assert.equal(chip.textContent, "2");
+assert.equal(chip.title, "AB-123 일정 (wiki/b.md)");
+assert.equal(chip.attrs["aria-label"], chip.title);
+assert.equal(chip.dataset.anchor, source.heading);
+assert.equal(titled.className, "md-inline-link md-inline-cited");
+assert.equal(titled.textContent, "AB-123 일정[2]");
+assert.equal(unverified.className, "md-inline-link");
+chip.dispatchEvent(new Event("click"));
+titled.dispatchEvent(new Event("click"));
+assert.deepEqual(selected, [source, source]);
+const [fallbackParagraph] = renderMarkdownDom("[출처](<wiki/b.md#발송 일정>)", {
+  ...chipContext, onOpenCitation: undefined,
+}).children;
+fallbackParagraph.children[0].dispatchEvent(new Event("click"));
+assert.deepEqual(calls.at(-1), [source.path, source.heading, source.sha256]);
+
 const [format] = renderMarkdownDom("~~**bold *`a*|b`***~~ and `**literal**`").children;
 const [del, literal] = format.children;
 const [strong] = del.children;

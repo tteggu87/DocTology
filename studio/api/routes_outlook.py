@@ -1,6 +1,7 @@
 """HTTP/SSE route handlers for Classic Outlook email browsing and export."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
@@ -13,8 +14,10 @@ from studio.core.outlook_mail import (
     dedupe_folder_paths,
     export_messages_to_raw,
     load_destination_index,
+    load_workspace_outlook_index,
     target_subdir_for_folder,
 )
+from studio.core.retrieval import WikiBootstrapBinding
 
 if TYPE_CHECKING:
     from studio.api.server import StudioServerApp
@@ -131,17 +134,21 @@ def _preview_messages(body: dict, app: "StudioServerApp") -> dict[str, Any]:
             destinations[path] = _outlook_destination(app.workspace_root, path)
         return destinations[path]
 
+    workspace_index = load_workspace_outlook_index(app.workspace_root / "raw" / "outlook")
+    ws_kwargs = {"workspace_existing": workspace_index} if workspace_index else {}
+
     with app._outlook_lock, app.create_outlook_service() as svc:
         first_dir, first_rel = destinations[folders[0]]
         multi_preview = getattr(svc, "list_multi_folder_previews", None)
         if len(folders) > 1 and not callable(multi_preview):
             raise RuntimeError("Outlook service does not support multi-folder previews")
         if callable(multi_preview) and (len(folders) > 1 or per_folder and query["include_subfolders"]):
-            previews = multi_preview(folders, **query, existing_dir_resolver=resolve)
+            previews = multi_preview(folders, **query, existing_dir_resolver=resolve, **ws_kwargs)
         else:
-            previews = svc.list_message_previews(folders[0], **query, existing_dir=first_dir)
+            previews = svc.list_message_previews(folders[0], **query, existing_dir=first_dir, **ws_kwargs)
             for preview in previews:
-                preview["outputRelDir"] = first_rel
+                if not preview.get("outputRelDir"):
+                    preview["outputRelDir"] = first_rel
         return {
             "folder": folders[0],
             "folders": folders,
@@ -155,6 +162,27 @@ def _preview_messages(body: dict, app: "StudioServerApp") -> dict[str, Any]:
 
 def _ref_keys(ref: dict[str, str]) -> tuple[str, str]:
     return _dedup_key_for(ref["storeId"], ref["entryId"]), f'legacy:{ref["entryId"]}'
+
+
+def _outlook_batch_id(body: dict) -> str | None:
+    if "batchId" not in body:
+        return None
+    batch_id = body["batchId"]
+    if not isinstance(batch_id, str) or not 1 <= len(batch_id) <= 128 or not batch_id.isprintable() or not batch_id.strip():
+        raise ValueError("batchId must be a non-empty string of up to 128 characters")
+    return batch_id
+
+
+def _refresh_outlook_index(root: Path, result: dict, refresh_count: int) -> None:
+    if refresh_count > 50:
+        _refresh_after_intake(root, result, async_vector=True)
+    elif refresh_count:
+        _refresh_after_intake(root, result)
+    else:
+        # A retry can skip every file committed before an interrupted batch.
+        raw_refresh = WikiBootstrapBinding.refresh_raw_fts_index(root)
+        if raw_refresh["status"] != "skipped":
+            result["rawIndexRefresh"] = raw_refresh
 
 
 def _export_batches(
@@ -177,6 +205,8 @@ def _export_batches(
         raise ValueError("minImageBytes must be between 0 and 5000000")
     save_images = _bool_option(body, "saveImages", default=True)
     enable_ocr = _bool_option(body, "enableOcr", default=False)
+    skip_refresh = _bool_option(body, "skipRefresh", default=False)
+    batch_id = _outlook_batch_id(body)
     per_folder = "folders" in body and not override
     folders = dedupe_folder_paths(folders, include_subfolders=query["include_subfolders"])
     root = app.workspace_root
@@ -194,13 +224,11 @@ def _export_batches(
     totals = ExportResult(output_dir=(root / rel_dir).resolve().as_posix()).to_dict()
     count_fields = ("exported", "skipped", "failed", "imagesSaved")
     index_errors = []
-    if stream_mode:
-        handler._start_sse()
-        handler._send_sse_event("start", {"total": expected_total, "outputRelDir": rel_dir})
+    cancel_event = app.begin_outlook_export(batch_id)
 
     def emit_progress(info: dict) -> None:
-        if stream_mode:
-            handler._send_sse_event("progress", {**info, "total": expected_total})
+        if stream_mode and not handler._send_sse_event("progress", {**info, "total": expected_total}):
+            cancel_event.set()
 
     def fail(error: dict) -> None:
         totals["failed"] += 1
@@ -211,15 +239,20 @@ def _export_batches(
             "processed": totals["scanned"], "status": "failed", "subject": error.get("subject", ""),
         })
 
+    error = None
     try:
-        with app._outlook_lock, app.create_outlook_service() as svc:
+        if stream_mode:
+            handler._start_sse()
+            if not handler._send_sse_event("start", {"total": expected_total, "outputRelDir": rel_dir}):
+                cancel_event.set()
+        with (nullcontext() if cancel_event.is_set() else app.create_outlook_service()) as svc:
             grouped: dict[Path, list[tuple[str, dict | None]]] = {}
-            if refs is not None:
+            if svc is not None and refs is not None:
                 canonical_paths = {path.casefold(): path for path in destinations}
                 for ref in refs:
                     path = canonical_paths[ref["folderPath"].casefold()]
                     grouped.setdefault(destinations[path][0], []).append((path, ref))
-            else:
+            elif svc is not None:
                 for path in folders:
                     paths = [path]
                     if per_folder and query["include_subfolders"] and callable(getattr(svc, "iter_folder_paths", None)):
@@ -230,6 +263,7 @@ def _export_batches(
                         grouped.setdefault(destinations[actual][0], []).append((actual, None))
 
             parent_index_cache: dict[Path, set[str]] = {}
+            workspace_skip_keys = set(load_workspace_outlook_index(root / "raw" / "outlook")) if grouped else set()
 
             def legacy_parent_keys(paths_in_group: Iterable[str], dest_dir: Path) -> set[str]:
                 if override:
@@ -259,8 +293,17 @@ def _export_batches(
 
             def export_group(dest_dir: Path, selections: list[tuple[str, dict | None]]) -> None:
                 index = load_destination_index(dest_dir)
-                skip_keys = set(index) | legacy_parent_keys((path for path, _ in selections), dest_dir)
-                options = {"save_images": save_images, "min_image_bytes": min_img, "skip_dedup_keys": skip_keys}
+                skip_keys = (
+                    set(index)
+                    | workspace_skip_keys
+                    | legacy_parent_keys((path for path, _ in selections), dest_dir)
+                )
+                options = {
+                    "save_images": save_images,
+                    "min_image_bytes": min_img,
+                    "skip_dedup_keys": skip_keys,
+                    "cancel_check": cancel_event.is_set,
+                }
                 pre_skipped = 0
                 current = dict.fromkeys((*count_fields, "processed"), 0)
                 fetch_errors: list[dict] = []
@@ -283,6 +326,8 @@ def _export_batches(
                     direct = getattr(svc, "iter_messages_by_refs", None)
                     if refs is not None:
                         for path, ref in selections:
+                            if cancel_event.is_set():
+                                return
                             if any(key in skip_keys for key in _ref_keys(ref)):
                                 skip(ref["entryId"], ref["storeId"])
                             else:
@@ -317,6 +362,8 @@ def _export_batches(
                                 fetch_errors.extend(svc.fetch_errors)
                                 return
                     for path in pending if refs is not None else (path for path, _ in selections):
+                        if cancel_event.is_set():
+                            return
                         scan_query = dict(query)
                         keys = dedup_keys
                         if refs is not None:
@@ -340,7 +387,7 @@ def _export_batches(
                             fetch_errors.append({"folder": path, "error": str(exc)})
                             continue
                         fetch_errors.extend(svc.fetch_errors)
-                        if refs is not None:
+                        if refs is not None and not cancel_event.is_set():
                             errored = {err.get("entryId") for err in svc.fetch_errors}
                             for ref in pending[path]:
                                 key = _ref_keys(ref)[0] if ref["storeId"] else ref["entryId"]
@@ -352,7 +399,8 @@ def _export_batches(
                 result = export_messages_to_raw(
                     messages(), dest_dir, save_images=save_images, min_image_bytes=min_img,
                     enable_ocr=enable_ocr, ocr_fn=ocr_fn,
-                    on_progress=progress, existing_index=index,
+                    on_progress=progress, existing_index=index, extra_skip_keys=workspace_skip_keys,
+                    cancel_check=cancel_event.is_set,
                 ).to_dict()
                 for field in count_fields:
                     totals[field] += result[field]
@@ -367,6 +415,8 @@ def _export_batches(
                     fail(error)
 
             for dest, selections in grouped.items():
+                if cancel_event.is_set():
+                    break
                 try:
                     export_group(dest, selections)
                 except (OSError, RuntimeError, ValueError) as exc:
@@ -374,9 +424,22 @@ def _export_batches(
                         raise
                     fail({"folder": selections[0][0], "error": str(exc)})
     except (OSError, RuntimeError, ValueError) as exc:
+        error = str(exc)
         if not stream_mode:
             raise
-        handler._send_sse_event("error", {"error": str(exc)})
+    finally:
+        totals["cancelled"], refresh_count = app.end_outlook_export(
+            cancel_event, batch_id=batch_id, exported=totals["exported"], skip_refresh=skip_refresh,
+        )
+        if totals["exported"]:
+            app.invalidate_raw_board_cache()
+        if refresh_count or (batch_id is not None and not skip_refresh and not totals["cancelled"] and error is None):
+            if stream_mode and error is None:
+                handler._send_sse_event("phase", {"phase": "indexing", "message": "검색 색인 갱신 중…"})
+            _refresh_outlook_index(root, totals, refresh_count)
+
+    if error is not None:
+        handler._send_sse_event("error", {"error": error})
         return
 
     resolved_root = root.resolve()
@@ -391,18 +454,37 @@ def _export_batches(
         key: rel for key, path in totals["exportedByKey"].items() if (rel := relative(path))
     }
     totals["indexError"] = "\n".join(index_errors)
-    if totals["exported"] > 0:
-        app.invalidate_raw_board_cache()
-        if stream_mode:
-            handler._send_sse_event("phase", {"phase": "indexing", "message": "검색 색인 갱신 중…"})
-        _refresh_after_intake(root, totals)
     if stream_mode:
-        handler._send_sse_event("done", totals)
+        delivered = handler._send_sse_event("done", totals)
+        if not delivered and skip_refresh:
+            # A disconnected client cannot send the final chunk.
+            if batch_id is not None:
+                app.cancel_outlook_export(batch_id)
+            if deferred := app.take_idle_outlook_refresh(batch_id):
+                _refresh_outlook_index(root, totals, deferred)
     else:
         handler._send_json(totals, code=200)
 
 
 def handle_outlook_post(handler: Any, app: "StudioServerApp", route: str) -> bool:
+    if route == "/api/v2/outlook/export/cancel":
+        body = handler._read_json_body(allow_empty=True)
+        if body is None:
+            return True
+        try:
+            finalize_only = _bool_option(body, "finalizeOnly", default=False)
+            batch_id = _outlook_batch_id(body)
+        except ValueError as exc:
+            handler._send_json({"error": str(exc)}, code=400)
+            return True
+        cancelling = (not finalize_only or batch_id is not None) and app.cancel_outlook_export(batch_id)
+        result = {"ok": True, "cancelling": cancelling}
+        if not cancelling and app.has_deferred_outlook_refresh(batch_id):
+            with app._outlook_lock:
+                if refresh_count := app.take_idle_outlook_refresh(batch_id):
+                    _refresh_outlook_index(app.workspace_root, result, refresh_count)
+        handler._send_json(result, code=200)
+        return True
     preview = route == "/api/v2/outlook/messages"
     if not preview and route not in {"/api/v2/outlook/export", "/api/v2/outlook/export/stream"}:
         return False
@@ -416,7 +498,8 @@ def handle_outlook_post(handler: Any, app: "StudioServerApp", route: str) -> boo
         if preview:
             handler._send_json(_preview_messages(body, app))
         else:
-            _export_batches(handler, app, body, stream_mode=route.endswith("/stream"))
+            with app._outlook_lock:
+                _export_batches(handler, app, body, stream_mode=route.endswith("/stream"))
     except FileNotFoundError as exc:
         handler._send_json({"error": str(exc)}, code=404)
     except RuntimeError as exc:

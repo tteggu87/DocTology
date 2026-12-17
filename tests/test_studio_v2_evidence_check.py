@@ -2,11 +2,13 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from studio.core.evidence_check import assess_evidence
 from studio.core.llm import CallableLLMClient
 from studio.core.retrieval import ReadReceipt, UnifiedRetrieval
 from studio.graphs.chat_graph import WikiChatGraph
+from studio.graphs.state import ChatState
 
 
 def evidence(text, path="wiki/record.md"):
@@ -276,7 +278,7 @@ class EvidenceChatTests(unittest.TestCase):
         self.assertEqual((check["status"], check["citationStatus"]), ("uncertain", "verified"))
         self.assertTrue(any("불확실" in line for line in state.warnings))
         prompt = self.calls[0].messages[0].content
-        self.assertIn("Start with the limitations", prompt)
+        self.assertIn("Lead with confirmed facts. Clearly separate limitations and unverified gaps.", prompt)
         self.assertIn("Do not guess", prompt)
 
     def test_live_warnings_follow_local_coverage_and_preserve_the_prompt(self):
@@ -288,7 +290,38 @@ class EvidenceChatTests(unittest.TestCase):
         state, check = self.ask("서버 설정 변경이 대시보드에 반영되기까지 몇 초 걸렸어?")
         self.assertEqual((check["status"], check["reason"]), ("uncertain", "missing_quantity"))
         self.assertTrue(any("수치" in s for s in state.warnings))
-        self.assertIn("Start with the limitations", self.calls[-1].messages[0].content)
+        self.assertIn("Lead with confirmed facts", self.calls[-1].messages[0].content)
+
+    def test_answer_prompt_layouts_reuse_intent_and_keep_citations(self):
+        skills = Mock()
+        graph = WikiChatGraph(self.retrieval, CallableLLMClient(self.reply), skills=skills)
+        excerpts = evidence("AB-123 ships in March.")
+        cases = (
+            ("AB-123 출시는 언제?", "lookup", None, None, "direct answer"),
+            ("2026-12-17 AB-123 발송 시각은?", "lookup", None, None, "direct answer"),
+            ("AB-123 vs CD-34 비교", "lookup", None, None, "Markdown comparison table"),
+            ("출시 이력", "lookup", None, None, "newest-first timeline"),
+            ("출시 현황", "lookup", None, {"after": "2026-12-01"}, "newest-first timeline"),
+            ("프로젝트 개요", "overview", None, None, "identify unverified items"),
+            ("종합 브리핑", "lookup", "briefing", None, "### headings for 현황"),
+            ("모든 메일을 요약해줘", "overview", "aggregate", None, "Lead with a > summary"),
+        )
+        for query, intent, mode, directives, expected in cases:
+            with self.subTest(query=query):
+                state = ChatState("r", str(self.root), "wiki", "c", query, intent=intent)
+                if mode:
+                    state.retrieval_usage["mapReduce"] = {"mode": mode}
+                    messages = graph._bulk_messages(state, excerpts, {}, directives=directives)
+                else:
+                    messages = graph._build_messages(state, excerpts, directives=directives)
+                prompt = messages[0].content
+                self.assertEqual(prompt.count("Suggested layout:"), 1)
+                self.assertIn(expected, prompt)
+                self.assertIn("knowledgeable colleague", prompt)
+                self.assertIn("exact source ID, e.g. [S1]", prompt)
+                self.assertIn("supports all of them", prompt)
+        self.assertEqual(skills.mock_calls, [])
+        self.assertEqual(self.calls, [])
 
     def test_uncited_invalid_and_mixed_answers_have_distinct_status_and_warnings(self):
         for answer, expected in (("March.", "uncited"), ("[Gone](wiki/gone.md)", "invalid"),

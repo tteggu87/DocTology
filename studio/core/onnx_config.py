@@ -11,7 +11,7 @@ import tempfile
 import threading
 import runpy
 import time
-from typing import Any
+from typing import Any, Callable
 
 from studio.core.model_preferences import FILENAME, preferences, profile_name, write_json
 from studio.core.retrieval import WikiBootstrapBinding, _linked
@@ -381,8 +381,13 @@ def _ensure_schema(root: Path) -> bool:
         return True
 
 
-_REINDEX_LOCK = threading.Lock()
+_REINDEX_LOCK = threading.RLock()
 _REINDEX_PROGRESS: dict[str, dict[str, Any]] = {}
+_REINDEX_WRITERS: dict[str, threading.Lock] = {}
+_Progress = Callable[[dict[str, Any]], None]
+_Refresh = Callable[[_Progress], dict[str, Any]]
+_PENDING_REFRESHES: dict[str, _Refresh | None] = {}
+_QUEUED_LABEL = "원문 벡터 색인 대기 중"
 
 
 def _progress_key(workspace_root: Path) -> str:
@@ -420,10 +425,11 @@ def get_onnx_reindex_status(workspace_root: Path) -> dict[str, Any]:
     root_key = _progress_key(workspace_root)
     with _REINDEX_LOCK:
         entry = _REINDEX_PROGRESS.get(root_key)
-        if not entry:
+        if not entry or (not entry["running"] and _PENDING_REFRESHES.get(root_key) is not None):
+            queued = _PENDING_REFRESHES.get(root_key) is not None
             return {
-                "running": False, "stage": "idle", "stageIndex": 0, "stageTotal": 0,
-                "label": "", "completed": 0, "total": None, "percent": None, "elapsedMs": 0,
+                "running": queued, "stage": "queued" if queued else "idle", "stageIndex": 0, "stageTotal": 0,
+                "label": _QUEUED_LABEL if queued else "", "completed": 0, "total": None, "percent": None, "elapsedMs": 0,
             }
         snapshot = {k: v for k, v in entry.items() if k != "_started"}
         if snapshot["running"]:
@@ -431,8 +437,77 @@ def get_onnx_reindex_status(workspace_root: Path) -> dict[str, Any]:
         return snapshot
 
 
+def _reindex_writer(root_key: str):
+    with _REINDEX_LOCK:
+        if root_key not in _REINDEX_WRITERS:
+            _REINDEX_WRITERS[root_key] = threading.Lock()
+        return _REINDEX_WRITERS[root_key]
+
+
+def onnx_reindex_writer(workspace_root: Path):
+    return _reindex_writer(_progress_key(workspace_root))
+
+
+def queue_onnx_refresh(workspace_root: Path, refresh: _Refresh) -> None:
+    """Serialize intake refreshes with manual reindex, coalescing pending work per workspace."""
+    root_key = _progress_key(workspace_root)
+
+    def run() -> None:
+        writer = _reindex_writer(root_key)
+        while True:
+            with writer:
+                with _REINDEX_LOCK:
+                    pending = _PENDING_REFRESHES[root_key]
+                    if pending is None:
+                        del _PENDING_REFRESHES[root_key]
+                        return
+                    _PENDING_REFRESHES[root_key] = None
+                    started = time.monotonic()
+                    _set_reindex_progress(root_key, started, stage="prepare", label="원문 벡터 색인 준비 중")
+
+                def progress(payload: dict[str, Any]) -> None:
+                    _set_reindex_progress(root_key, started, **payload)
+
+                try:
+                    result = pending(progress)
+                    stage = {"ready": "done", "empty": "done", "off": "skipped"}.get(result.get("status"), "error")
+                except Exception:
+                    stage = "error"
+                labels = {"done": "원문 벡터 생성 완료", "skipped": "임베딩이 꺼져 있습니다.", "error": "원문 벡터 생성 실패"}
+                with _REINDEX_LOCK:
+                    prev = _REINDEX_PROGRESS[root_key]
+                    total = prev["total"]
+                    _set_reindex_progress(
+                        root_key, started, running=False, stage=stage, label=labels[stage],
+                        stageIndex=prev["stageIndex"], stageTotal=prev["stageTotal"],
+                        completed=total if stage == "done" and total is not None else prev["completed"],
+                        total=total, embedded=prev["embedded"], reused=prev["reused"],
+                    )
+
+    with _REINDEX_LOCK:
+        active = root_key in _PENDING_REFRESHES
+        _PENDING_REFRESHES[root_key] = refresh
+        if active:
+            return
+        started = time.monotonic()
+        if not _REINDEX_PROGRESS.get(root_key, {}).get("running"):
+            _set_reindex_progress(root_key, started, stage="queued", label=_QUEUED_LABEL)
+        try:
+            threading.Thread(target=run, name="studio-onnx-refresh", daemon=True).start()
+        except RuntimeError:
+            del _PENDING_REFRESHES[root_key]
+            if _REINDEX_PROGRESS.get(root_key, {}).get("stage") == "queued":
+                _set_reindex_progress(root_key, started, running=False, stage="error", label="원문 벡터 생성 실패")
+            raise
+
+
 def rebuild_onnx_vectors(workspace_root: Path, *, passages: bool | None = None) -> dict[str, Any]:
     root_key = _progress_key(workspace_root)
+    with _reindex_writer(root_key):
+        return _rebuild_onnx_vectors(workspace_root, root_key, passages=passages)
+
+
+def _rebuild_onnx_vectors(workspace_root: Path, root_key: str, *, passages: bool | None) -> dict[str, Any]:
     t0 = time.monotonic()
     final_stage = "error"
     final_label = "벡터 생성 실패"

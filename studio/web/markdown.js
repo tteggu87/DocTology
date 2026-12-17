@@ -98,13 +98,15 @@ function linkNode(fields, token, ctx) {
   const index = number ? Number(number) - 1
     : ctx.citationIndex.get(locationKey(resolved.path, resolved.heading)) ?? ctx.legacyIndex.get(resolved.path);
   const receipt = ctx.citations[index];
+  const sourceChip = receipt && !number && caption === "출처";
   const button = document.createElement("button");
   button.type = "button";
-  button.className = number ? "md-cite-num" : "md-inline-link";
-  button.title = resolved.path;
+  button.className = number || sourceChip ? "md-cite-num" : "md-inline-link";
+  button.title = sourceChip ? `${receipt.title || resolved.path} (${resolved.path})` : resolved.path;
   button.dataset.anchor = resolved.heading || "";
-  button.textContent = caption;
-  if (receipt && !number) {
+  button.textContent = sourceChip ? String(index + 1) : caption;
+  if (sourceChip) button.setAttribute("aria-label", button.title);
+  if (receipt && !number && !sourceChip) {
     button.className += " md-inline-cited";
     const badge = document.createElement("span");
     badge.className = "md-inline-cite-num";

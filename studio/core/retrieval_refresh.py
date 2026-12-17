@@ -17,6 +17,7 @@ def refresh_wiki_retrieval_index(
     *,
     passages: bool | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    background: bool = False,
 ) -> dict[str, Any]:
     """A missing optional model must not undo an otherwise successful wiki ingest."""
     root = Path(workspace_root).resolve()
@@ -121,7 +122,10 @@ def refresh_wiki_retrieval_index(
                                      embedded=kw.get("embedded"), reused=kw.get("reused")))
                 if on_progress is not None else None
             )
-            extra = refresh_extra(root, overflow=passages, on_progress=extra_cb) if extra_cb is not None else refresh_extra(root, overflow=passages)
+            options = {"on_progress": extra_cb} if extra_cb is not None else {}
+            if background:
+                options["background"] = True
+            extra = refresh_extra(root, overflow=passages, **options)
             if empty and extra.get("documents"):
                 info.update(semantic_status="ready", semantic_reason=None, dimensions=extra["dimensions"])
             elif empty and extra.get("documents") == 0 and info["semantic_status"] == "pending":

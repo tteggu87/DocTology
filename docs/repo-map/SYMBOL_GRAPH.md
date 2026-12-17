@@ -8,6 +8,8 @@ superseded_by: N/A
 # High-impact symbols
 
 - [`WikiChatGraph._route_after_read` and `_route_after_plan`](../../studio/graphs/chat_graph.py) gate the retrieval loop using live evidence, mode, round and read budget. [`assess_evidence`](../../studio/core/evidence_check.py) permits an expanded-term match only after checking the original query identifiers. [`CitationIndex.resolve`](../../studio/core/citations.py) selects a matching original window and returns its pointer with the citation snippet.
+- [`_response_layout_hint`](../../studio/graphs/chat_graph.py) supplies a local layout hint to the ordinary and bulk synthesis prompts. [`linkNode`](../../studio/web/markdown.js) opens the verified receipt from the numbered citation chip.
+- [`_export_batches`](../../studio/api/routes_outlook.py) calls [`_refresh_after_intake`](../../studio/api/intake.py) after the final write or cancellation. [`queue_onnx_refresh`](../../studio/core/onnx_config.py) serializes vector refreshes with manual reindexing and publishes their status.
 - [`handle_chat_resume`](../../studio/api/routes_graphs.py) claims an interrupted run through [`StudioStore.claim_interrupted_chat_run`](../../studio/core/store.py). [`WikiChatGraph.resume_stream`](../../studio/graphs/chat_graph.py) reads the saved selection in the checkpoint and dispatches the [bulk workers](../../studio/graphs/chat_agent_lanes.py). Turn persistence checks the claim in the same transaction that saves the answer. [`OpenAICompatibleClient`](../../studio/core/llm.py) polls for cancellation during HTTP response reads.
 
 

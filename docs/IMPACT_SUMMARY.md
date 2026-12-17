@@ -9,6 +9,39 @@ superseded_by: N/A
 
 ## Changed
 
+Studio v2 uses compact verified citation chips and question-specific answer layouts. Outlook import preserves workspace-wide duplicate detection, newest-first folder grouping and cancellation while adding chunked export, progress totals, index checkpoints, progressive preview and background vector refresh. [Usage](../studio/README.md) · [Outlook frontend checks](../tests/studio_outlook_frontend.mjs) · [Chat evidence checks](../tests/test_studio_v2_evidence_check.py)
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `studio/README.md`
+- `studio/api/documents.py`
+- `studio/api/intake.py`
+- `studio/api/routes_outlook.py`
+- `studio/api/server.py`
+- `studio/core/extra_index.py`
+- `studio/core/onnx_config.py`
+- `studio/core/outlook_mail.py`
+- `studio/core/retrieval_refresh.py`
+- `studio/graphs/chat_graph.py`
+- `studio/web/app.js`
+- `studio/web/index.html`
+- `studio/web/markdown.js`
+- `studio/web/outlook.js`
+- `studio/web/styles.css`
+- `tests/studio_outlook_frontend.mjs`
+- `tests/test_outlook_to_markdown.py`
+- `tests/test_studio_v2_evidence_check.py`
+- `tests/test_studio_v2_markdown.py`
+- `tests/test_studio_v2_outlook_tab.py`
+- `tests/test_studio_v2_passages.py`
+- `tests/test_studio_v2_web_ui.py`
+- `wiki/_meta/log.md`
+
+## Previous Classic Outlook packaging fix
+
 Fixed Classic Outlook email import in packaged Tauri Windows builds by adding `html2text` and Windows-only `pywin32` to [Studio requirements](../requirements-studio.txt), bundling their hidden imports and metadata in [build_backend.py](../packaging/build_backend.py), preloading and verifying them in [studio_sidecar.py](../packaging/studio_sidecar.py) and [smoke_backend.py](../packaging/smoke_backend.py), and hardening [outlook_mail.py](../studio/core/outlook_mail.py) with live DLL import probing, `win32com.client.dynamic.Dispatch` fallback, detailed COM error surfacing, and reparse-tag filtering so OneDrive cloud-synced `Documents` folders are not misclassified as symlinks/junctions. [Packaging regressions](../tests/test_studio_desktop_packaging.py) · [Outlook regressions](../tests/test_outlook_to_markdown.py)
 
 - `docs/CURRENT_STATE.md`
@@ -162,7 +195,7 @@ and a workflow snippet when preserving an existing `AGENTS.md`. See the
 
 ## Studio v2 Outlook multi-folder import
 
-Added multi-folder search, sorting, and selection to the [Outlook tab](../studio/web/outlook.js), backed by UTC MAPI table previews, direct item lookup with folder-scan fallback, and stamp-verified destination indexes. See [the implementation plan and verification record](plans/2026-12-17-studio-v2-outlook-multifolder-and-optimization.md), [user usage](../studio/README.md#outlook-이메일-가져오기), and [data flow](repo-map/DATA_FLOW.md).
+Added multi-folder search, sorting, and selection to the [Outlook tab](../studio/web/outlook.js), backed by UTC MAPI table previews, direct item lookup with folder-scan fallback, and stamp-verified destination indexes. See [the implementation plan and verification record](plans/2026-12-17-studio-v2-outlook-multifolder-and-optimization.md), [user usage](../studio/README.md#windows-classic-outlook-메일-가져오기), and [data flow](repo-map/DATA_FLOW.md).
 
 ### Changed files (Studio v2 Outlook multi-folder import)
 

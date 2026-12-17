@@ -7,9 +7,9 @@ superseded_by: N/A
 
 # Entrypoints
 
-- [Classic Outlook import](../../studio/core/outlook_mail.py) is available both inside Studio v2's **이메일** tab (`/api/v2/outlook/{status,folders,messages,export,export/stream}`, accepting multi-folder `folders` and direct-reference `items` as well as legacy single `folder`) and via the [CLI wrapper](../../scripts/outlook_to_markdown.py) (`folders`, `export --folder <path> --out <workspace>/raw/outlook`). The [Windows instructions](../../studio/README.md#outlook-이메일-가져오기) describe multi-folder selection, date filters, image handling, and fallback behavior.
+- [Classic Outlook import](../../studio/core/outlook_mail.py) is available inside Studio v2's **이메일** tab and via the [CLI wrapper](../../scripts/outlook_to_markdown.py). Both `/api/v2/outlook/export` and `/api/v2/outlook/export/stream` accept an optional `skipRefresh` boolean for intermediate chunks and support multiple `folders`, direct-reference `items`, and the legacy single `folder`. `/api/v2/outlook/export/cancel` stops an active export. The [Windows instructions](../../studio/README.md#windows-classic-outlook-메일-가져오기) cover selection and fallback behavior.
 
-- Studio Outlook export refreshes the [raw FTS index and any configured secondary vectors](../../studio/api/intake.py) once per batch when at least one new Markdown file is written. The response reports index errors separately from the saved mail result.
+- Outlook export requests with a shared `batchId` defer search refresh until the final chunk or cancellation. [Intake](../../studio/api/intake.py) reports index errors separately from the saved mail result. `GET /api/v2/onnx/reindex/status` reports background vector refresh and manual rebuild status.
 
 - [Studio-v2.bat](../../Studio-v2.bat) starts the [source launcher](../../scripts/run_studio.py) on a free port. The [browser](../../studio/web/app.js) starts with `GET /api/v2/session` and supports older servers through health and graph discovery. [Windows startup verification](../../.github/workflows/studio-windows-startup.yml) drives the actual BAT and Edge.
 

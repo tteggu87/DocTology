@@ -7,6 +7,8 @@ updated: 2026-12-17
 
 # Maintenance log
 
+- 2026-12-17 — Studio v2 채팅에 질문별 답변 구조와 검증 인용 상첨자를 적용했다. Outlook은 미리보기를 200통씩 펼치고 500통 단위로 저장하며, 저장 중 100통마다 중복 인덱스를 기록한다. 대량 저장 후 키워드 색인을 먼저 갱신하고 ONNX 벡터는 백그라운드에서 갱신한다. [Studio v2 사용 안내](../../studio/README.md).
+
 - 2026-12-17 — Tauri Windows 데스크톱 번들에서 Classic Outlook 이메일 가져오기가 실패하는 원인을 수정했다. [requirements-studio.txt](../../requirements-studio.txt)에 `html2text`와 Windows 전용 `pywin32`를 추가하고, [build_backend.py](../../packaging/build_backend.py)·[studio_sidecar.py](../../packaging/studio_sidecar.py)·[smoke_backend.py](../../packaging/smoke_backend.py)에 `pywin32`/`html2text` PyInstaller hidden-import·메인 스레드 사전 로드·`/api/v2/outlook/status` 스모크 검증을 연결했으며, [outlook_mail.py](../../studio/core/outlook_mail.py)에 DLL import 오류 진단·`win32com.client.dynamic.Dispatch` 폴백·OneDrive 클라우드 폴더(`IO_REPARSE_TAG_CLOUD*`) 허용(심볼릭 링크·정션만 거부) 방어를 추가했다. [패키징 테스트](../../tests/test_studio_desktop_packaging.py) · [Outlook 테스트](../../tests/test_outlook_to_markdown.py).
 
 - 2026-12-17 — Studio v2 멀티턴 후속 질문과 Sleek SCR-Lite 연동을 보강하고 Codex(`gpt-6.2-sol`, `high`) 리뷰 지적 8건(타 제품 오판 차단, 연속 후속 질문·주제 전환 판별, 스코프 경계 차단 및 `chat_context` `readPaths` 포함, Lane 3 참조형 집계 주제 승계, 경계 인식 `missingEntities` 누적·필터링, `<conversation_context>` 이력 격리 및 체크포인트 재개 보존)을 반영·검증했다. [현재 상태](../../docs/CURRENT_STATE.md#studio-v2-experiment) · [회귀 테스트](../../tests/test_studio_v2_agentic_lanes.py).

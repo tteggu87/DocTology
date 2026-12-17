@@ -13,9 +13,13 @@ from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from studio.api.routes_outlook import handle_outlook_post
+from studio.api.routes_settings import handle_settings_get
 from studio.api.server import StudioServerApp, _build_raw_source_board, create_server
 from studio.core.llm import CallableLLMClient
+from studio.core.onnx_config import queue_onnx_refresh, rebuild_onnx_vectors
 from studio.core.outlook_mail import OutlookMailService
+from studio.core.retrieval import WikiBootstrapBinding
 from studio.graphs.lint_graph import WikiLintGraph
 from tests.test_outlook_to_markdown import (
     _PNG_BYTES,
@@ -90,6 +94,254 @@ class TestStudioV2OutlookTab(unittest.TestCase):
     def _get(self, url: str) -> tuple[int, dict]:
         with urlopen(url, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def _local_outlook_app(self, root: Path, *, selection_size: int) -> tuple[StudioServerApp, dict]:
+        (root / "wiki").mkdir(exist_ok=True)
+        folder = "Account/Inbox"
+        now = datetime.now(timezone.utc)
+        messages = [
+            _FakeMailItem(entry_id=str(i), store_id="store", subject=f"Mail {i}", received=now)
+            for i in range(selection_size)
+        ]
+        inbox = _FakeFolder("Inbox", store_id="store", items=messages)
+        outlook = _FakeOutlookApp([_FakeFolder("Account", store_id="store", subfolders=[inbox])])
+        app = StudioServerApp(
+            workspace_root=root,
+            llm=CallableLLMClient(lambda _: "ok"),
+            outlook_factory=lambda: OutlookMailService(
+                coinitialize=True, app_factory=lambda: outlook, pythoncom_module=_FakePythonCom(),
+            ),
+        )
+        self.addCleanup(app.close)
+        return app, {
+            "items": [{"entryId": msg.EntryID, "storeId": "store", "folderPath": folder} for msg in messages],
+            "saveImages": False,
+        }
+
+    def _local_outlook_post(self, app: StudioServerApp, route: str, payload: dict):
+        handler = Mock()
+        handler._read_json_body.return_value = payload
+        handler._send_sse_event.return_value = True
+        self.assertTrue(handle_outlook_post(handler, app, route))
+        return handler
+
+    def _local_onnx_status(self, app: StudioServerApp) -> dict:
+        handler = Mock()
+        self.assertTrue(handle_settings_get(handler, app, "/api/v2/onnx/reindex/status"))
+        return handler._send_json.call_args.args[0]
+
+    def test_skip_refresh_defers_both_export_routes_and_cancel_indexes_saved_mail(self):
+        for route in ("/api/v2/outlook/export", "/api/v2/outlook/export/stream"):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                app, selection = self._local_outlook_app(root, selection_size=1)
+                invalid = self._local_outlook_post(app, route, {**selection, "skipRefresh": "true"})
+                self.assertEqual(invalid._send_json.call_args.kwargs["code"], 400)
+                result = self._local_outlook_post(app, route, {**selection, "skipRefresh": True})
+                if route.endswith("/stream"):
+                    events = [item.args for item in result._send_sse_event.call_args_list]
+                    self.assertEqual([event for event, _ in events], ["start", "progress", "done"])
+                    saved = events[-1][1]
+                else:
+                    saved = result._send_json.call_args.args[0]
+                self.assertEqual(saved["exported"], 1)
+                self.assertNotIn("rawIndexRefresh", saved)
+                cancel = self._local_outlook_post(app, "/api/v2/outlook/export/cancel", {})
+                indexed = cancel._send_json.call_args.args[0]
+                self.assertFalse(indexed["cancelling"])
+                self.assertEqual(indexed["rawIndexRefresh"]["status"], "refreshed")
+
+    def test_final_duplicate_only_chunk_indexes_deferred_bulk_in_background(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app, selection = self._local_outlook_app(root, selection_size=51)
+        (root / "state/wiki_index.sqlite").touch()
+        release = threading.Event()
+        entered = threading.Event()
+        worker_done = threading.Event()
+        manual_entered = threading.Event()
+        workers = []
+
+        def vector_refresh(_root, *, on_progress, background):
+            self.assertTrue(background)
+            workers.append(threading.current_thread())
+            on_progress(completed=1, total=51)
+            entered.set()
+            release.wait(5)
+            worker_done.set()
+            return {"status": "ready"}
+
+        def manual_reindex(*args, **kwargs):
+            self.assertTrue(worker_done.is_set())
+            manual_entered.set()
+            return {"status": "ready"}
+
+        with patch.object(WikiBootstrapBinding, "is_semantic_configured", return_value=True), \
+                patch("studio.api.server.refresh_extra", side_effect=vector_refresh) as refresh, \
+                patch("studio.core.onnx_config._rebuild_onnx_vectors", side_effect=manual_reindex):
+            self._local_outlook_post(app, "/api/v2/outlook/export/stream", {**selection, "skipRefresh": True})
+            refresh.assert_not_called()
+            self.assertFalse((root / "state/raw_index.sqlite").exists())
+
+            result = self._local_outlook_post(app, "/api/v2/outlook/export", {
+                **selection, "items": selection["items"][:1], "skipRefresh": False,
+            })._send_json.call_args.args[0]
+            self.assertEqual((result["exported"], result["skipped"]), (0, 1))
+            self.assertEqual(result["rawIndexRefresh"]["status"], "refreshed")
+            self.assertEqual(result["rawIndexRefresh"]["documents"], 51)
+            self.assertEqual(result["vectorRefresh"], {"status": "queued", "background": True})
+            self.assertTrue(entered.wait(3))
+            status = self._local_onnx_status(app)
+            self.assertEqual((status["running"], status["stage"], status["completed"], status["total"]),
+                             (True, "extra", 1, 51))
+            self.assertTrue(workers[0].daemon)
+
+            manual = threading.Thread(target=rebuild_onnx_vectors, args=(root,), daemon=True)
+            manual.start()
+            try:
+                self.assertFalse(manual_entered.wait(0.05))
+            finally:
+                release.set()
+                manual.join(3)
+                workers[0].join(3)
+            self.assertTrue(manual_entered.is_set())
+            status = self._local_onnx_status(app)
+            self.assertEqual((status["running"], status["stage"], status["completed"]), (False, "done", 51))
+
+    def test_cancelled_intermediate_chunk_indexes_earlier_writes_even_when_no_new_mail(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app, selection = self._local_outlook_app(root, selection_size=1)
+        payload = {**selection, "skipRefresh": True}
+        self._local_outlook_post(app, "/api/v2/outlook/export", payload)
+
+        handler = Mock()
+        handler._read_json_body.return_value = payload
+
+        def send(event, _data):
+            if event == "start":
+                self.assertTrue(app.cancel_outlook_export())
+            return True
+
+        handler._send_sse_event.side_effect = send
+        self.assertTrue(handle_outlook_post(handler, app, "/api/v2/outlook/export/stream"))
+        events = [item.args for item in handler._send_sse_event.call_args_list]
+        self.assertEqual([event for event, _ in events], ["start", "phase", "done"])
+        result = events[-1][1]
+        self.assertEqual((result["cancelled"], result["exported"]), (True, 0))
+        self.assertEqual(result["rawIndexRefresh"]["documents"], 1)
+
+    def test_unwritten_intermediate_done_finalizes_search_index(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app, selection = self._local_outlook_app(root, selection_size=1)
+        handler = Mock()
+        handler._read_json_body.return_value = {**selection, "skipRefresh": True}
+        handler._send_sse_event.side_effect = lambda event, _data: event != "done"
+
+        self.assertTrue(handle_outlook_post(handler, app, "/api/v2/outlook/export/stream"))
+        self.assertTrue((root / "state/raw_index.sqlite").is_file())
+        self.assertEqual(app.take_idle_outlook_refresh(), 0)
+
+    def test_cancel_and_deferred_refresh_are_isolated_between_outlook_batches(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app, selection = self._local_outlook_app(root, selection_size=3)
+        export = "/api/v2/outlook/export"
+        cancel = "/api/v2/outlook/export/cancel"
+
+        for batch_id, item in zip(("batch-a", "batch-b"), selection["items"]):
+            result = self._local_outlook_post(app, export, {
+                **selection, "items": [item], "batchId": batch_id, "skipRefresh": True,
+            })._send_json.call_args.args[0]
+            self.assertEqual(result["exported"], 1)
+
+        active_b = app.begin_outlook_export("batch-b")
+        response = self._local_outlook_post(app, cancel, {
+            "batchId": "batch-a", "finalizeOnly": True,
+        })._send_json.call_args.args[0]
+        self.assertFalse(response["cancelling"])
+        self.assertFalse(active_b.is_set())
+        self.assertEqual(response["rawIndexRefresh"]["documents"], 2)
+        self.assertFalse(app.has_deferred_outlook_refresh("batch-a"))
+        self.assertTrue(app.has_deferred_outlook_refresh("batch-b"))
+
+        legacy_cancel = self._local_outlook_post(app, cancel, {})._send_json.call_args.args[0]
+        self.assertFalse(legacy_cancel["cancelling"])
+        self.assertFalse(active_b.is_set())
+        app.end_outlook_export(active_b, batch_id="batch-b", skip_refresh=True)
+
+        tail = {**selection, "items": selection["items"][2:], "skipRefresh": False}
+        with patch.object(app, "create_outlook_service", side_effect=AssertionError("batch already cancelled")):
+            late_a = self._local_outlook_post(app, export, {
+                **tail, "batchId": "batch-a",
+            })._send_json.call_args.args[0]
+        self.assertEqual((late_a["cancelled"], late_a["exported"]), (True, 0))
+
+        final_b = self._local_outlook_post(app, export, {
+            **tail, "batchId": "batch-b",
+        })._send_json.call_args.args[0]
+        self.assertEqual((final_b["cancelled"], final_b["exported"]), (False, 1))
+        self.assertEqual(final_b["rawIndexRefresh"]["documents"], 3)
+
+        active_b = app.begin_outlook_export("batch-b")
+        with patch.object(app, "_outlook_lock", object()):
+            matching = self._local_outlook_post(app, cancel, {"batchId": "batch-b"})._send_json.call_args.args[0]
+        self.assertTrue(matching["cancelling"])
+        self.assertTrue(active_b.is_set())
+        app.end_outlook_export(active_b, batch_id="batch-b")
+
+    def test_duplicate_only_new_batch_restores_fts_after_an_interrupted_export(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        first, selection = self._local_outlook_app(root, selection_size=1)
+        route = "/api/v2/outlook/export"
+        self._local_outlook_post(first, route, {**selection, "batchId": "interrupted", "skipRefresh": True})
+        self.assertFalse((root / "state/raw_index.sqlite").exists())
+
+        restarted, _ = self._local_outlook_app(root, selection_size=1)
+        result = self._local_outlook_post(restarted, route, {
+            **selection, "batchId": "retry", "skipRefresh": False,
+        })._send_json.call_args.args[0]
+        self.assertEqual((result["exported"], result["skipped"]), (0, 1))
+        self.assertEqual(result["rawIndexRefresh"]["documents"], 1)
+        self.assertNotIn("vectorRefresh", result)
+
+    def test_background_status_stays_running_when_another_refresh_is_pending(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app, _ = self._local_outlook_app(root, selection_size=0)
+        started, release = threading.Event(), threading.Event()
+        handoff, proceed = threading.Event(), threading.Event()
+        threads = []
+
+        class PausedWriter:
+            attempts = 0
+
+            def __enter__(self):
+                self.attempts += 1
+                if self.attempts == 2:
+                    handoff.set()
+                    proceed.wait(3)
+
+            def __exit__(self, *_args):
+                pass
+
+        def first(_progress):
+            threads.append(threading.current_thread())
+            started.set()
+            release.wait(3)
+            return {"status": "ready"}
+
+        with patch("studio.core.onnx_config._reindex_writer", return_value=PausedWriter()):
+            queue_onnx_refresh(root, first)
+            try:
+                self.assertTrue(started.wait(2))
+                queue_onnx_refresh(root, lambda _progress: {"status": "ready"})
+                release.set()
+                self.assertTrue(handoff.wait(2))
+                status = self._local_onnx_status(app)
+                self.assertEqual((status["running"], status["stage"]), (True, "queued"))
+            finally:
+                release.set()
+                proceed.set()
+                if threads:
+                    threads[0].join(3)
+        self.assertFalse(self._local_onnx_status(app)["running"])
 
     def _post(self, url: str, token: str, payload: dict) -> tuple[int, dict]:
         req = Request(
@@ -506,6 +758,170 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             )
             self.assertEqual(code, 200)
             self.assertEqual((exp["exported"], exp["skipped"], exp["failed"]), (5, 0, 0))
+
+    def test_cross_folder_duplicate_email_skipped_in_preview_and_export(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        inbox_copy = _FakeMailItem(
+            entry_id="INBOX-DUP",
+            store_id="STORE-A",
+            subject="공통 공지 메일",
+            received=now - timedelta(hours=2),
+            text_body="같은 공지 내용",
+            internet_message_id="<NOTICE-42@company.com>",
+        )
+        project_copy = _FakeMailItem(
+            entry_id="PROJ-DUP",
+            store_id="STORE-B",
+            subject="공통 공지 메일",
+            received=now - timedelta(hours=2),
+            text_body="같은 공지 내용",
+            internet_message_id="<notice-42@company.com>",
+        )
+        project_unique = _FakeMailItem(
+            entry_id="PROJ-ONLY",
+            store_id="STORE-B",
+            subject="프로젝트 전용 보고",
+            received=now - timedelta(hours=1),
+            text_body="프로젝트 고유 내용",
+            internet_message_id="<PROJ-99@company.com>",
+        )
+        inbox = _FakeFolder("받은 편지함", store_id="STORE-A", items=[inbox_copy])
+        project = _FakeFolder("프로젝트", store_id="STORE-B", items=[project_copy, project_unique])
+        store = _FakeFolder("user@company.com", store_id="STORE-A", subfolders=[inbox, project])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            (root / "wiki" / "index.md").write_text("# Index\n", encoding="utf-8")
+            app, base, _ = self._start_server(root, mode="wiki", outlook_app=_FakeOutlookApp([store]))
+
+            # 1) Export Inbox first.
+            code, res1 = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                "folder": "user@company.com/받은 편지함",
+                "days": 7,
+                "saveImages": False,
+                "expectedRoot": str(app.workspace_root),
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual((res1["exported"], res1["skipped"], res1["failed"]), (1, 0, 0))
+
+            # 2) Previewing Project marks the duplicate copy as alreadyExported from Inbox.
+            code, prev = self._post(f"{base}/api/v2/outlook/messages", app.token, {
+                "folder": "user@company.com/프로젝트",
+                "days": 7,
+                "expectedRoot": str(app.workspace_root),
+            })
+            self.assertEqual(code, 200)
+            by_id = {m["entryId"]: m for m in prev["messages"]}
+            self.assertTrue(by_id["PROJ-DUP"]["alreadyExported"])
+            self.assertFalse(by_id["PROJ-ONLY"]["alreadyExported"])
+
+            # 3) Exporting Project skips the duplicate and saves only the unique message.
+            code, res2 = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                "folder": "user@company.com/프로젝트",
+                "days": 7,
+                "saveImages": False,
+                "expectedRoot": str(app.workspace_root),
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual((res2["exported"], res2["skipped"], res2["failed"]), (1, 1, 0))
+
+        # 4) Single multi-folder batch also skips in-batch cross-folder duplicates cleanly.
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = Path(tmp2)
+            (root2 / "wiki").mkdir()
+            (root2 / "wiki" / "index.md").write_text("# Index\n", encoding="utf-8")
+            app2, base2, _ = self._start_server(root2, mode="wiki", outlook_app=_FakeOutlookApp([store]))
+
+            code, batch = self._post(f"{base2}/api/v2/outlook/export", app2.token, {
+                "folders": ["user@company.com/받은 편지함", "user@company.com/프로젝트"],
+                "days": 7,
+                "saveImages": False,
+                "expectedRoot": str(app2.workspace_root),
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual((batch["exported"], batch["skipped"], batch["failed"]), (2, 1, 0))
+            md_files = list((root2 / "raw" / "outlook").rglob("*.md"))
+            self.assertEqual(len(md_files), 2)
+
+    def test_outlook_export_cancel_endpoint_stops_stream_and_preserves_saved_files(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        items = [
+            _FakeMailItem(
+                entry_id=f"CAN-{i}",
+                store_id="STORE-CAN",
+                subject=f"대량 메일 {i}",
+                received=now - timedelta(minutes=i),
+                text_body=f"본문 {i}",
+                internet_message_id=f"<CAN-{i}@company.com>",
+            )
+            for i in range(6)
+        ]
+        inbox = _FakeFolder("받은 편지함", store_id="STORE-CAN", items=items)
+        store = _FakeFolder("user@company.com", store_id="STORE-CAN", subfolders=[inbox])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            (root / "wiki" / "index.md").write_text("# Index\n", encoding="utf-8")
+            app, base, _ = self._start_server(root, mode="wiki", outlook_app=_FakeOutlookApp([store]))
+
+            # Cancel when idle returns ok=True, cancelling=False.
+            code, idle = self._post(f"{base}/api/v2/outlook/export/cancel", app.token, {})
+            self.assertEqual(code, 200)
+            self.assertEqual(idle, {"ok": True, "cancelling": False})
+
+            # Start streaming export and cancel as soon as first progress arrives.
+            req = Request(
+                f"{base}/api/v2/outlook/export/stream",
+                data=json.dumps({
+                    "folder": "user@company.com/받은 편지함",
+                    "days": 7,
+                    "saveImages": False,
+                    "expectedRoot": str(app.workspace_root),
+                }).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Accept": "text/event-stream",
+                    "Content-Type": "application/json",
+                    "X-Studio-Token": app.token,
+                },
+            )
+            done_payload = None
+            cancelled_called = False
+            with urlopen(req, timeout=10) as resp:
+                event_type = ""
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8").strip()
+                    if line.startswith("event:"):
+                        event_type = line.split(":", 1)[1].strip()
+                    elif line.startswith("data:"):
+                        data = json.loads(line.split(":", 1)[1].strip())
+                        if event_type == "progress" and not cancelled_called and data.get("exported", 0) >= 1:
+                            cancelled_called = True
+                            c_code, c_body = self._post(f"{base}/api/v2/outlook/export/cancel", app.token, {})
+                            self.assertEqual(c_code, 200)
+                            self.assertTrue(c_body["cancelling"])
+                        elif event_type == "done":
+                            done_payload = data
+                            break
+
+            self.assertIsNotNone(done_payload)
+            self.assertTrue(done_payload["cancelled"])
+            self.assertGreaterEqual(done_payload["exported"], 1)
+            self.assertLess(done_payload["exported"], 6)
+            saved_count = done_payload["exported"]
+
+            # Re-running export skips already-saved messages and finishes the rest.
+            code, res2 = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                "folder": "user@company.com/받은 편지함",
+                "days": 7,
+                "saveImages": False,
+                "expectedRoot": str(app.workspace_root),
+            })
+            self.assertEqual(code, 200)
+            self.assertFalse(res2["cancelled"])
+            self.assertEqual((res2["exported"], res2["skipped"]), (6 - saved_count, saved_count))
 
 
 if __name__ == "__main__":

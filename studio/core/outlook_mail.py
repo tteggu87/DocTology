@@ -49,10 +49,11 @@ PR_HASATTACH = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
 PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
 PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
 PR_SENDER_ADDRTYPE = "http://schemas.microsoft.com/mapi/proptag/0x0C1E001F"
+PR_INTERNET_MESSAGE_ID = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"
 
 _PREVIEW_COLUMNS = (
     "EntryID", "Subject", "SenderName", PR_MESSAGE_DELIVERY_TIME, "MessageClass", PR_HASATTACH,
-    PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_ADDRTYPE,
+    PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_ADDRTYPE, PR_INTERNET_MESSAGE_ID,
 )
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
@@ -80,6 +81,11 @@ _ALT_ATTR_RE = re.compile(
 _CID_MD_RE = re.compile(r"!\[([^\]]*)\]\((cid:[^)\s]+)\)", re.IGNORECASE)
 _FRONTMATTER_ENTRY_RE = re.compile(r'^outlook_entry_id:\s*"?([^"\r\n]+)"?\s*$', re.MULTILINE)
 _FRONTMATTER_KEY_RE = re.compile(r'^outlook_dedup_key:[ \t]*"?(sha256:[a-f0-9]{64})"?[ \t]*$', re.MULTILINE)
+_FRONTMATTER_MSGID_RE = re.compile(r'^internet_message_id:[ \t]*"?([^"\r\n]+)"?[ \t]*$', re.MULTILINE)
+_FRONTMATTER_FROM_RE = re.compile(r'^from:[ \t]*"?([^"\r\n]*)"?[ \t]*$', re.MULTILINE)
+_FRONTMATTER_SUBJECT_RE = re.compile(r'^subject:[ \t]*"?([^"\r\n]*)"?[ \t]*$', re.MULTILINE)
+_FRONTMATTER_RECEIVED_RE = re.compile(r'^received_at:[ \t]*"?([^"\r\n]+)"?[ \t]*$', re.MULTILINE)
+_EMAIL_IN_BRACKETS_RE = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
 _INDEX_FILENAME = ".outlook_export_index.json"
 
 
@@ -153,11 +159,29 @@ class EmailMessage:
     body_html: str = ""
     body_text: str = ""
     attachments: list[AttachmentData] = field(default_factory=list)
+    internet_message_id: str = ""
 
     @property
     def dedup_key(self) -> str:
         raw = f"{self.store_id}:{self.entry_id}" if self.store_id else self.entry_id
         return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @property
+    def message_id_key(self) -> str:
+        return _message_id_key_for(self.internet_message_id)
+
+    @property
+    def meta_fingerprint(self) -> str:
+        return _meta_fingerprint_for(self.sender_email or self.sender_name, self.subject, self.received_at)
+
+    @property
+    def lookup_keys(self) -> tuple[str, ...]:
+        keys = [self.dedup_key, f"legacy:{self.entry_id}"]
+        if self.message_id_key:
+            keys.append(self.message_id_key)
+        if self.meta_fingerprint:
+            keys.append(self.meta_fingerprint)
+        return tuple(keys)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +198,7 @@ class ExportResult:
     exported_by_key: tuple[tuple[str, str], ...] = ()
     errors: tuple[dict[str, str], ...] = ()
     index_error: str = ""
+    cancelled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,6 +212,7 @@ class ExportResult:
             "exportedByKey": dict(self.exported_by_key),
             "errors": list(self.errors),
             "indexError": self.index_error,
+            "cancelled": self.cancelled,
         }
 
 
@@ -297,6 +323,87 @@ def target_subdir_for_folder(folder_path: str) -> str:
 def _dedup_key_for(store_id: str, entry_id: str) -> str:
     raw = f"{store_id}:{entry_id}" if store_id else entry_id
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_internet_message_id(raw: Any) -> str:
+    text = _text_property(raw).strip()
+    if text.startswith("<") and text.endswith(">") and len(text) > 2:
+        text = text[1:-1].strip()
+    return text.casefold()
+
+
+def _message_id_key_for(raw: Any) -> str:
+    norm = _normalize_internet_message_id(raw)
+    if not norm:
+        return ""
+    return "msgid:" + hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _normalize_sender_for_fingerprint(raw: Any) -> str:
+    text = _text_property(raw).strip()
+    if not text:
+        return ""
+    match = _EMAIL_IN_BRACKETS_RE.search(text)
+    if match:
+        return match.group(1).strip().casefold()
+    return re.sub(r"\s+", " ", text).casefold()
+
+
+def _meta_fingerprint_for(sender: Any, subject: Any, received_at: datetime | str | None) -> str:
+    if isinstance(received_at, str):
+        raw_dt = received_at.strip()
+        if not raw_dt:
+            return ""
+        try:
+            dt = _normalize_dt(datetime.fromisoformat(raw_dt))
+        except ValueError:
+            return ""
+    else:
+        dt = _normalize_dt(received_at)
+    if dt is None:
+        return ""
+    norm_sender = _normalize_sender_for_fingerprint(sender)
+    norm_subject = re.sub(r"\s+", " ", _text_property(subject)).strip().casefold()
+    if not (norm_sender or norm_subject):
+        return ""
+    utc_sec = dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+    payload = f"{norm_sender}\x1f{norm_subject}\x1f{utc_sec}"
+    return "meta:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _item_internet_message_id(item: Any) -> str:
+    accessor = getattr(item, "PropertyAccessor", None)
+    value = _text_property(_safe_com_prop(accessor, PR_INTERNET_MESSAGE_ID, ""))
+    if not value:
+        value = _text_property(getattr(item, "InternetMessageID", ""))
+    return value
+
+
+def _extended_skip_modes(skip_keys: set[str] | None) -> tuple[bool, bool]:
+    for key in skip_keys or ():
+        if key.startswith("meta:"):
+            return True, True
+    return any(key.startswith("msgid:") for key in skip_keys or ()), False
+
+
+def _matches_extended_skip(
+    item: Any,
+    skip_keys: set[str],
+    *,
+    received_at: datetime | None,
+    ex_smtp_cache: dict[str, str],
+    match_metadata: bool,
+) -> bool:
+    msgid_key = _message_id_key_for(_item_internet_message_id(item))
+    if msgid_key and msgid_key in skip_keys:
+        return True
+    if match_metadata:
+        subject = _text_property(getattr(item, "Subject", "")) or "(제목 없음)"
+        sender = _resolve_sender_email(item, ex_smtp_cache) or _text_property(getattr(item, "SenderName", ""))
+        meta_key = _meta_fingerprint_for(sender, subject, received_at)
+        if meta_key and meta_key in skip_keys:
+            return True
+    return False
 
 
 def _normalize_folder_path(path: str) -> str:
@@ -979,11 +1086,13 @@ class OutlookMailService:
         limit: int | None = 100,
         include_subfolders: bool = False,
         existing_dir: Path | None = None,
+        workspace_existing: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         return self.list_multi_folder_previews(
             [folder_path], since_days=since_days, since=since, until=until, limit=limit,
             include_subfolders=include_subfolders,
             existing_dir_resolver=(lambda _: (existing_dir, "")) if existing_dir is not None else None,
+            workspace_existing=workspace_existing,
         )
 
     def list_multi_folder_previews(
@@ -996,6 +1105,7 @@ class OutlookMailService:
         limit: int | None = 100,
         include_subfolders: bool = False,
         existing_dir_resolver: Callable[[str], tuple[Path, str]] | None = None,
+        workspace_existing: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         self._check_thread()
         self.fetch_errors.clear()
@@ -1007,7 +1117,9 @@ class OutlookMailService:
 
         indexes: dict[Path, dict[str, str]] = {}
         previews: dict[str, dict[str, Any]] = {}
+        seen_msgids: set[str] = set()
         modes: set[str] = set()
+        ws_existing = workspace_existing or {}
         def _cached_index(directory: Path) -> dict[str, str]:
             key = directory.resolve()
             if key not in indexes:
@@ -1016,6 +1128,12 @@ class OutlookMailService:
                 except (OSError, ValueError):
                     indexes[key] = {}
             return indexes[key]
+
+        def _lookup_exported(mapping: dict[str, str], keys: tuple[str, ...]) -> str:
+            for key in keys:
+                if key and (hit := mapping.get(key)):
+                    return hit
+            return ""
 
         for root_path in dedupe_folder_paths(folder_paths, include_subfolders=include_subfolders):
             root = self.resolve_folder(root_path)
@@ -1041,17 +1159,38 @@ class OutlookMailService:
                 for row in rows:
                     entry_id, store_id = row["entryId"], row["storeId"]
                     dedup_key = _dedup_key_for(store_id, entry_id)
-                    exported = existing.get(dedup_key) or existing.get(f"legacy:{entry_id}") or ""
+                    msgid_key = _message_id_key_for(row.get("internetMessageId", ""))
+                    if dedup_key in previews or (msgid_key and msgid_key in seen_msgids):
+                        continue
+                    meta_key = _meta_fingerprint_for(
+                        row.get("senderEmail") or row.get("senderName", ""),
+                        row.get("subject", ""),
+                        row.get("receivedAt", ""),
+                    )
+                    candidate_keys = (dedup_key, f"legacy:{entry_id}", msgid_key, meta_key)
+                    exported = _lookup_exported(existing, candidate_keys)
                     resolved_rel = rel_dir
                     if not exported and path != root_path and root_existing:
-                        legacy_exported = root_existing.get(dedup_key) or root_existing.get(f"legacy:{entry_id}") or ""
+                        legacy_exported = _lookup_exported(root_existing, candidate_keys)
                         if legacy_exported:
                             exported = legacy_exported
                             resolved_rel = root_rel_dir
-                    previews.setdefault(dedup_key, {
+                    if not exported and ws_existing:
+                        ws_exported = _lookup_exported(ws_existing, candidate_keys)
+                        if ws_exported:
+                            exported = ws_exported
+                            if "/" in ws_exported:
+                                subdir, filename = ws_exported.rsplit("/", 1)
+                                resolved_rel = f"raw/outlook/{subdir}"
+                                exported = filename
+                            else:
+                                resolved_rel = "raw/outlook"
+                    if msgid_key:
+                        seen_msgids.add(msgid_key)
+                    previews[dedup_key] = {
                         **row, "dedupKey": dedup_key, "folderPath": path, "outputRelDir": resolved_rel,
                         "alreadyExported": bool(exported), "exportedFile": exported,
-                    })
+                    }
         self.last_preview_meta = {
             "durationMs": round((perf_counter() - start) * 1000),
             "mode": "mixed" if len(modes) > 1 else next(iter(modes), "items"),
@@ -1067,7 +1206,7 @@ class OutlookMailService:
         sorted_desc = _sort_received(table, table=True)
         store_id = _text_property(getattr(folder, "StoreID", ""))
         previews = []
-        for entry, subject, name, date, message_class, has_attach, smtp, addr, _ in _table_rows(table):
+        for entry, subject, name, date, message_class, has_attach, smtp, addr, _, internet_msg_id in _table_rows(table):
             cls = _text_property(message_class).casefold()
             if cls and cls != "ipm.note" and not cls.startswith("ipm.note."):
                 continue
@@ -1082,6 +1221,7 @@ class OutlookMailService:
                 "senderName": _text_property(name),
                 "senderEmail": _text_property(smtp) or _text_property(addr),
                 "receivedAt": received.isoformat() if received else "",
+                "internetMessageId": _text_property(internet_msg_id),
                 "imageCount": 0, "attachmentCount": 0, "attachmentDetailsAvailable": False,
                 "hasAttachments": has_attachments,
             })
@@ -1120,6 +1260,7 @@ class OutlookMailService:
                     "senderName": _text_property(getattr(item, "SenderName", "")),
                     "senderEmail": _resolve_sender_email(item, self._ex_smtp_cache),
                     "receivedAt": received.isoformat() if received else "",
+                    "internetMessageId": _item_internet_message_id(item),
                     "imageCount": image_count, "attachmentCount": attachment_count,
                     "hasAttachments": bool(image_count or attachment_count), "attachmentDetailsAvailable": True,
                 })
@@ -1151,6 +1292,7 @@ class OutlookMailService:
         dedup_keys: set[str] | None = None,
         skip_dedup_keys: set[str] | None = None,
         on_skip: Callable[[str, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> Iterator[EmailMessage]:
         """Yield detached mail on this thread, excluding undated items only for bounded periods."""
         self._check_thread()
@@ -1158,11 +1300,16 @@ class OutlookMailService:
         cutoff_since, cutoff_until = _date_cutoffs(since_days, since, until)
         root = self.resolve_folder(folder_path)
         processed = 0
+        match_extended, match_metadata = _extended_skip_modes(skip_dedup_keys)
         with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
             for folder, path in self._walk_folders(root, _normalize_folder_path(folder_path), include_subfolders):
+                if cancel_check is not None and cancel_check():
+                    return
                 items = folder.Items
                 sorted_desc = _sort_received(items)
                 for item in items:
+                    if cancel_check is not None and cancel_check():
+                        return
                     if limit is not None and processed >= limit:
                         return
                     try:
@@ -1178,7 +1325,16 @@ class OutlookMailService:
                         dedup_key = _dedup_key_for(store_id, entry_id)
                         if dedup_keys is not None and not ({dedup_key, entry_id} & dedup_keys):
                             continue
-                        if skip_dedup_keys and ({dedup_key, f"legacy:{entry_id}"} & skip_dedup_keys):
+                        if skip_dedup_keys and (
+                            ({dedup_key, f"legacy:{entry_id}"} & skip_dedup_keys)
+                            or (
+                                match_extended
+                                and _matches_extended_skip(
+                                    item, skip_dedup_keys, received_at=received,
+                                    ex_smtp_cache=self._ex_smtp_cache, match_metadata=match_metadata,
+                                )
+                            )
+                        ):
                             processed += 1
                             if on_skip is not None:
                                 on_skip(entry_id, store_id)
@@ -1207,6 +1363,7 @@ class OutlookMailService:
         min_image_bytes: int = 1024,
         skip_dedup_keys: set[str] | None = None,
         on_skip: Callable[[str, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> Iterator[EmailMessage]:
         """Look up selected mail directly by EntryID and optional StoreID."""
         ns = self._ensure_connected()
@@ -1214,8 +1371,11 @@ class OutlookMailService:
         get_item = getattr(ns, "GetItemFromID", None)
         if not callable(get_item):
             raise NotImplementedError("GetItemFromID unavailable")
+        match_extended, match_metadata = _extended_skip_modes(skip_dedup_keys)
         with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
             for ref in refs:
+                if cancel_check is not None and cancel_check():
+                    return
                 entry_id, store_id, path = ref["entryId"], ref.get("storeId", ""), ref["folderPath"]
                 if skip_dedup_keys and ({_dedup_key_for(store_id, entry_id), f"legacy:{entry_id}"} & skip_dedup_keys):
                     if on_skip is not None:
@@ -1228,12 +1388,22 @@ class OutlookMailService:
                         raise ValueError("Outlook item is not a mail message")
                     actual_entry, actual_store = _item_identity(item)
                     identity = (actual_entry or entry_id, actual_store or store_id)
-                    if skip_dedup_keys and _dedup_key_for(identity[1], identity[0]) in skip_dedup_keys:
+                    received = _normalize_dt(getattr(item, "ReceivedTime", None))
+                    if skip_dedup_keys and (
+                        _dedup_key_for(identity[1], identity[0]) in skip_dedup_keys
+                        or (
+                            match_extended
+                            and _matches_extended_skip(
+                                item, skip_dedup_keys, received_at=received,
+                                ex_smtp_cache=self._ex_smtp_cache, match_metadata=match_metadata,
+                            )
+                        )
+                    ):
                         if on_skip is not None:
                             on_skip(*identity)
                         continue
                     message = self._extract_mail_item(
-                        item, path, _normalize_dt(getattr(item, "ReceivedTime", None)),
+                        item, path, received,
                         save_images=save_images, min_image_bytes=min_image_bytes, temp_dir=Path(tmp), identity=identity,
                     )
                 except NotImplementedError:
@@ -1327,6 +1497,7 @@ class OutlookMailService:
             body_html=body_html,
             body_text="" if has_visible_body else str(getattr(item, "Body", "") or ""),
             attachments=attachments,
+            internet_message_id=_item_internet_message_id(item),
         )
 
 
@@ -1339,7 +1510,7 @@ def _file_stamp(path: Path) -> list[int] | None:
 
 
 def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
-    """Use store-qualified keys only. Bare EntryIDs are for legacy headers without a key."""
+    """Use store-qualified keys plus Message-ID / legacy metadata fallback keys."""
     mapping: dict[str, str] = {}
     indexed_names: set[str] = set()
     if _check_output_path(index_path):
@@ -1347,31 +1518,52 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
             payload = json.loads(index_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             payload = {}
-        entries = payload.get("entries") if isinstance(payload, dict) else None
         raw_stamps = payload.get("stamps") if isinstance(payload, dict) else None
         stamps = raw_stamps if isinstance(raw_stamps, dict) else {}
-        if isinstance(entries, dict):
-            for key, name in entries.items():
-                if not (re.fullmatch(r"sha256:[a-f0-9]{64}", key)
-                        and isinstance(name, str) and name.endswith(".md")
-                        and name == sanitize_filename(name, max_len=255)
-                        and not name.startswith(".")):
+        validated_names: dict[str, bool] = {}
+
+        def _is_valid_name(name: Any) -> bool:
+            if not (isinstance(name, str) and name.endswith(".md")
+                    and name == sanitize_filename(name, max_len=255)
+                    and not name.startswith(".")):
+                return False
+            if name in validated_names:
+                return validated_names[name]
+            valid = False
+            try:
+                current_stamp = _file_stamp(target_dir / name)
+                saved_stamp = stamps.get(name)
+                if (
+                    current_stamp is not None
+                    and isinstance(saved_stamp, list)
+                    and len(saved_stamp) == 2
+                    and all(type(part) is int for part in saved_stamp)
+                    and saved_stamp == current_stamp
+                ):
+                    valid = True
+            except (OSError, ValueError):
+                valid = False
+            validated_names[name] = valid
+            return valid
+
+        version = payload.get("version") if isinstance(payload, dict) else 1
+        is_v2 = isinstance(version, int) and version >= 2
+        for field_name, pattern in (
+            ("entries", r"sha256:[a-f0-9]{64}"),
+            ("messageIds", r"msgid:[a-f0-9]{64}"),
+            ("metaFingerprints", r"meta:[a-f0-9]{64}"),
+        ):
+            if field_name != "entries" and not is_v2:
+                continue
+            bucket = payload.get(field_name) if isinstance(payload, dict) else None
+            if not isinstance(bucket, dict):
+                continue
+            for key, name in bucket.items():
+                if not (isinstance(key, str) and re.fullmatch(pattern, key) and _is_valid_name(name)):
                     continue
-                try:
-                    current_stamp = _file_stamp(target_dir / name)
-                    if current_stamp is None:
-                        continue
-                    saved_stamp = stamps.get(name)
-                    if (
-                        isinstance(saved_stamp, list)
-                        and len(saved_stamp) == 2
-                        and all(type(part) is int for part in saved_stamp)
-                        and saved_stamp == current_stamp
-                    ):
-                        mapping[key] = name
-                        indexed_names.add(name)
-                except (OSError, ValueError):
-                    continue
+                mapping[key] = name
+                if field_name == "entries" and is_v2:
+                    indexed_names.add(name)
 
     # Recover committed or externally replaced documents whose stamp is missing or changed.
     for md_file in target_dir.glob("*.md"):
@@ -1392,6 +1584,20 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
         elif not re.search(r"^outlook_dedup_key:", header, re.MULTILINE):
             if entry := _FRONTMATTER_ENTRY_RE.search(header):
                 mapping["legacy:" + entry[1].strip()] = md_file.name
+        if msgid_match := _FRONTMATTER_MSGID_RE.search(header):
+            if msgid_key := _message_id_key_for(msgid_match[1]):
+                mapping[msgid_key] = md_file.name
+        else:
+            from_match = _FRONTMATTER_FROM_RE.search(header)
+            subj_match = _FRONTMATTER_SUBJECT_RE.search(header)
+            recv_match = _FRONTMATTER_RECEIVED_RE.search(header)
+            meta_key = _meta_fingerprint_for(
+                from_match[1] if from_match else "",
+                subj_match[1] if subj_match else "",
+                recv_match[1] if recv_match else "",
+            )
+            if meta_key:
+                mapping[meta_key] = md_file.name
     return mapping
 
 
@@ -1400,11 +1606,42 @@ def load_destination_index(target_dir: Path) -> dict[str, str]:
     return _load_export_index(target_dir / _INDEX_FILENAME, target_dir)
 
 
+def load_workspace_outlook_index(outlook_root: Path) -> dict[str, str]:
+    """Merge export indexes across all non-symlink subdirectories under raw/outlook/."""
+    merged: dict[str, str] = {}
+    if not outlook_root.exists() or not _check_output_path(outlook_root, directory=True):
+        return merged
+    try:
+        root_idx = load_destination_index(outlook_root)
+        merged.update(root_idx)
+    except (OSError, ValueError):
+        pass
+    try:
+        children = sorted(outlook_root.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return merged
+    for child in children:
+        if child.name.startswith(".") or child.name == "assets":
+            continue
+        try:
+            if not child.is_dir() or not _check_output_path(child, directory=True):
+                continue
+            sub_idx = load_destination_index(child)
+        except (OSError, ValueError):
+            continue
+        for key, filename in sub_idx.items():
+            merged.setdefault(key, f"{child.name}/{filename}")
+    return merged
+
+
 def _save_export_index(index_path: Path, mapping: dict[str, str]) -> None:
     target_dir = index_path.parent
     entries = {k: v for k, v in mapping.items() if k.startswith("sha256:")}
+    message_ids = {k: v for k, v in mapping.items() if k.startswith("msgid:")}
+    meta_fingerprints = {k: v for k, v in mapping.items() if k.startswith("meta:")}
     stamps: dict[str, list[int]] = {}
-    for name in set(entries.values()):
+    all_names = set(entries.values()) | set(message_ids.values()) | set(meta_fingerprints.values())
+    for name in all_names:
         try:
             stamp = _file_stamp(target_dir / name)
             if stamp is not None:
@@ -1412,9 +1649,11 @@ def _save_export_index(index_path: Path, mapping: dict[str, str]) -> None:
         except (OSError, ValueError):
             continue
     payload = {
-        "version": 1,
+        "version": 2,
         "updatedAt": datetime.now(timezone.utc).isoformat(),
         "entries": entries,
+        "messageIds": message_ids,
+        "metaFingerprints": meta_fingerprints,
         "stamps": stamps,
     }
     atomic_write_text(index_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -1450,6 +1689,8 @@ def _render_email_markdown(
         frontmatter.append(f"received_at: {_yaml_quote(received_iso)}")
     if msg.conversation_id:
         frontmatter.append(f"conversation_id: {_yaml_quote(msg.conversation_id)}")
+    if msg.internet_message_id:
+        frontmatter.append(f"internet_message_id: {_yaml_quote(msg.internet_message_id)}")
     if saved_assets:
         frontmatter.append(f"assets: {json.dumps(saved_assets, ensure_ascii=False)}")
     frontmatter.append("---")
@@ -1508,6 +1749,8 @@ def export_messages_to_raw(
     dry_run: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     existing_index: dict[str, str] | None = None,
+    extra_skip_keys: set[str] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> ExportResult:
     """Export normalized emails into `output_dir` (e.g. `<wiki>/raw/outlook/<folder>`)."""
     target_dir = Path(os.path.abspath(output_dir))
@@ -1526,6 +1769,17 @@ def export_messages_to_raw(
     exported_by_key: list[tuple[str, str]] = []
     errors: list[dict[str, str]] = []
     ocr_runner = ocr_fn or (_default_ocr_image if enable_ocr else None)
+    index_error = ""
+
+    def _flush_index() -> None:
+        nonlocal index_error
+        try:
+            _save_export_index(index_path, existing)
+        except (OSError, ValueError) as exc:
+            # Committed documents can rebuild the cache on the next run.
+            index_error = str(exc)
+        else:
+            index_error = ""
 
     def _notify(status: str, subject: str) -> None:
         if on_progress is not None:
@@ -1539,7 +1793,11 @@ def export_messages_to_raw(
                 "subject": subject,
             })
 
+    cancelled = False
     for msg in messages:
+        if cancel_check is not None and cancel_check():
+            cancelled = True
+            break
         scanned += 1
         if not msg.entry_id:
             failed += 1
@@ -1547,7 +1805,8 @@ def export_messages_to_raw(
             _notify("failed", msg.subject)
             continue
 
-        if msg.dedup_key in existing or "legacy:" + msg.entry_id in existing:
+        lookup = msg.lookup_keys
+        if any(key in existing or (extra_skip_keys is not None and key in extra_skip_keys) for key in lookup):
             skipped += 1
             _notify("skipped", msg.subject)
             continue
@@ -1648,26 +1907,36 @@ def export_messages_to_raw(
                     atomic_write_bytes(target_dir / relative, data)
                 atomic_write_bytes(md_path, encoded)
             existing[msg.dedup_key] = md_filename
+            if msg.message_id_key:
+                existing[msg.message_id_key] = md_filename
+            elif msg.meta_fingerprint:
+                existing[msg.meta_fingerprint] = md_filename
+            if extra_skip_keys is not None:
+                extra_skip_keys.add(msg.dedup_key)
+                if msg.message_id_key:
+                    extra_skip_keys.add(msg.message_id_key)
+                elif msg.meta_fingerprint:
+                    extra_skip_keys.add(msg.meta_fingerprint)
             images_saved += len(saved_image_entries)
             exported += 1
             exported_files.append(md_path.as_posix())
             exported_by_key.append((msg.dedup_key, md_path.as_posix()))
+            if not dry_run and exported % 100 == 0:
+                _flush_index()
             _notify("exported", msg.subject)
         except Exception as exc:
             failed += 1
             errors.append({"entryId": msg.entry_id, "subject": msg.subject, "error": str(exc)})
             _notify("failed", msg.subject)
 
-    index_error = ""
+    if not cancelled and cancel_check is not None and cancel_check():
+        cancelled = True
     if not dry_run and (exported or (existing and not index_path.exists())):
-        try:
-            _save_export_index(index_path, existing)
-        except (OSError, ValueError) as exc:
-            # The documents are committed. Their headers recover the cache on the next run.
-            index_error = str(exc)
+        _flush_index()
 
     return ExportResult(
         index_error=index_error,
+        cancelled=cancelled,
         output_dir=target_dir.as_posix(),
         scanned=scanned,
         exported=exported,

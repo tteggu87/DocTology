@@ -593,6 +593,7 @@ def _list_workspace_files(
     needle = unicodedata.normalize("NFC", query.strip()).casefold()
     root = Path(workspace_root).resolve()
     files: list[dict[str, Any]] = []
+    group_totals: dict[str, int] = {}
     total = matched = 0
     if mode == "wiki":
         # In wiki workspaces, expose only the canonical wiki/ and raw/ trees
@@ -611,7 +612,9 @@ def _list_workspace_files(
             dirnames[:] = sorted(
                 d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".") and not (cur_dir / d).is_symlink()
             )
-            for fname in sorted(filenames):
+            rel_dir = cur_dir.relative_to(root).as_posix() if cur_dir != root else ""
+            is_outlook_dir = rel_dir == "raw/outlook" or rel_dir.startswith("raw/outlook/")
+            for fname in sorted(filenames, reverse=is_outlook_dir):
                 if fname.startswith("."):
                     continue
                 fpath = cur_dir / fname
@@ -628,18 +631,20 @@ def _list_workspace_files(
                 if needle and needle not in unicodedata.normalize("NFC", rel).casefold():
                     continue
                 matched += 1
-                if matched <= offset or len(files) >= limit:
-                    continue
                 top = rel.split("/", 1)[0] if "/" in rel else "root"
                 if mode == "wiki":
                     group = top if top in {"wiki", "raw"} else "other"
                 else:
                     group = top if top in {"docs", "wiki"} else "project"
+                group_totals[group] = group_totals.get(group, 0) + 1
+                if matched <= offset or len(files) >= limit:
+                    continue
                 files.append({"path": rel, "group": group, "size": info.st_size})
     return {
         "files": files,
         "total": total,
         "matched": matched,
+        "groupTotals": group_totals,
         "offset": offset,
         "limit": limit,
         "nextOffset": offset + limit if offset + limit < matched else None,

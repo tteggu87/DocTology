@@ -2,6 +2,11 @@
  * Classic Outlook email browsing, selection, and SSE Markdown export controller.
  */
 
+const EMAIL_EXPORT_CHUNK_SIZE = 500;
+const EMAIL_LIST_RENDER_STEP = 200;
+const EXPORT_PROGRESS_FIELDS = ["exported", "skipped", "failed", "imagesSaved"];
+const BACKGROUND_VECTOR_NOTICE = "FTS 검색 준비 완료 · 벡터 색인 백그라운드 진행 중";
+
 function formatEmailDate(iso) {
   if (!iso) return "시각 미상";
   const d = new Date(iso);
@@ -39,6 +44,11 @@ export function createOutlookController({
   let visibleMessages = [];
   let loadedQuery = null;
   let seededFolders = false;
+  let exportAbortController = null;
+  let exportCancelRequest = null;
+  let exportBatch = null;
+  let bulkRequestAwaitingHeaders = false;
+  const BULK_EXPORT_CONFIRM_THRESHOLD = 1000;
 
   function readQueryOptions() {
     const days = $("email-days-select").value;
@@ -147,6 +157,7 @@ export function createOutlookController({
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) state.emailSelectedFolders.add(folder.fullPath);
         else state.emailSelectedFolders.delete(folder.fullPath);
+        resetEmailMessageRenderLimit();
         if (state.emailFolderSort === "selected") {
           renderEmailFolderOptions().get(folder.fullPath)?.focus();
         } else {
@@ -173,7 +184,13 @@ export function createOutlookController({
     return checkboxes;
   }
 
-  function renderEmailMessageList() {
+  function resetEmailMessageRenderLimit() {
+    const expanded = state.emailVisibleRenderLimit > EMAIL_LIST_RENDER_STEP;
+    state.emailVisibleRenderLimit = EMAIL_LIST_RENDER_STEP;
+    if (expanded) renderEmailMessageList();
+  }
+
+  function renderEmailMessageList(focusIndex = -1) {
     const host = $("email-message-list");
     clearElement(host);
     $("email-dest-label").textContent = state.emailOutputRelDir
@@ -196,13 +213,17 @@ export function createOutlookController({
     const frag = document.createDocumentFragment();
     const folders = loadedQuery?.folders || [];
     const showFolderBadges = folders.length > 1 || new Set(state.emailMessages.map(msg => msg.folderPath)).size > 1;
-    for (const msg of visibleMessages) {
+    const limit = state.emailVisibleRenderLimit ?? EMAIL_LIST_RENDER_STEP;
+    const renderedMessages = visibleMessages.slice(0, limit);
+    let nextFocus;
+    for (const [index, msg] of renderedMessages.entries()) {
       const row = element("div", null, "email-row");
       const left = element("label", null, "email-row-left");
       const checkbox = element("input");
       checkbox.type = "checkbox";
       checkbox.value = msg.dedupKey;
       checkbox.checked = state.emailSelected.has(msg.dedupKey);
+      if (index === focusIndex) nextFocus = checkbox;
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) state.emailSelected.add(msg.dedupKey);
         else state.emailSelected.delete(msg.dedupKey);
@@ -237,7 +258,14 @@ export function createOutlookController({
       row.append(left, right);
       frag.append(row);
     }
+    if (visibleMessages.length > limit) {
+      frag.append(actionButton(`더 보기 (남은 ${visibleMessages.length - limit}통)`, () => {
+        state.emailVisibleRenderLimit = limit + EMAIL_LIST_RENDER_STEP;
+        renderEmailMessageList(limit);
+      }));
+    }
     host.append(frag);
+    nextFocus?.focus();
     updateEmailControls();
   }
 
@@ -301,6 +329,7 @@ export function createOutlookController({
       state.emailOutputRelDirs = res.body.outputRelDirs || {};
       state.emailQueryTiming = res.body.timings || null;
       state.emailSelected = new Set(state.emailMessages.filter(m => !m.alreadyExported).map(m => m.dedupKey));
+      state.emailVisibleRenderLimit = EMAIL_LIST_RENDER_STEP;
       renderEmailMessageList();
       if (res.body.errors?.length) {
         showToast(`일부 메일(${res.body.errors.length}건)을 읽지 못했습니다.`, "error");
@@ -321,8 +350,16 @@ export function createOutlookController({
     const rawIndexFailed = result.rawIndexRefresh?.status === "error";
     const vectorIndexFailed = result.vectorRefresh?.status === "error";
     const indexWarning = rawIndexFailed || vectorIndexFailed;
-    badge.className = result.failed > 0 || indexWarning ? "badge badge-warn" : "badge badge-success";
-    badge.textContent = result.failed > 0 ? "일부 실패" : indexWarning ? "저장 완료 · 검색 색인 경고" : "저장 완료";
+    const cancelled = Boolean(result.cancelled);
+    const vectorNotice = emailVectorNotice(result);
+    badge.className = cancelled || result.interrupted || result.failed > 0 || indexWarning ? "badge badge-warn" : "badge badge-success";
+    badge.textContent = cancelled
+      ? "저장 취소됨"
+      : result.interrupted ? "저장 중단됨"
+      : result.failed > 0 ? "일부 실패"
+      : indexWarning ? "저장 완료 · 검색 색인 경고"
+      : "저장 완료";
+    if (vectorNotice) badge.textContent += ` · ${vectorNotice}`;
 
     const meta = $("email-result-meta");
     clearElement(meta);
@@ -364,18 +401,29 @@ export function createOutlookController({
     }
   }
 
-  function showEmailExportProgress({ processed = 0, total = 0, exported = 0, imagesSaved = 0, subject = "", phaseText = "", startedAt = 0 } = {}) {
+  function emailVectorNotice(result) {
+    if (result.vectorRefresh?.status !== "queued") return "";
+    return result.rawIndexRefresh?.status === "error"
+      ? "벡터 색인 백그라운드 진행 중"
+      : BACKGROUND_VECTOR_NOTICE;
+  }
+
+  function showEmailExportProgress({
+    processed = 0, total = 0, exported = 0, skipped = 0, failed = 0, imagesSaved = 0,
+    subject = "", phaseText = "", startedAt = 0,
+  } = {}) {
     const wrap = $("email-export-progress-wrap");
     const bar = $("email-export-progress-bar");
     const label = $("email-export-progress-label");
     const eta = $("email-export-progress-eta");
     const current = $("email-export-progress-current");
+    const counts = `저장 ${exported} · 스킵 ${skipped} · 실패 ${failed} · 이미지 ${imagesSaved}장`;
     wrap.hidden = false;
     if (total > 0) {
       bar.max = total;
       bar.value = Math.min(total, processed);
       const pct = Math.min(100, Math.round((processed * 100) / total));
-      label.textContent = phaseText || `${processed} / ${total}통 처리 (${pct}% · 저장 ${exported} · 이미지 ${imagesSaved}장)`;
+      label.textContent = phaseText || `${processed} / ${total}통 처리 (${pct}% · ${counts})`;
       const remaining = Math.max(0, total - processed);
       if (remaining === 0) {
         eta.textContent = phaseText ? "" : "마무리 중…";
@@ -388,13 +436,15 @@ export function createOutlookController({
       }
     } else {
       bar.removeAttribute("value");
-      label.textContent = phaseText || `${processed}통 처리 중 (저장 ${exported} · 이미지 ${imagesSaved}장)`;
+      label.textContent = phaseText || `${processed}통 처리 중 (${counts})`;
       eta.textContent = "";
     }
     current.textContent = subject ? `현재 메일 · ${subject}` : "";
   }
 
-  async function runEmailExportRequest(payload, onProgress) {
+  async function runEmailExportRequest(payload, onProgress, signal) {
+    const batch = exportBatch;
+    bulkRequestAwaitingHeaders = Boolean(batch);
     const response = await fetch("/api/v2/outlook/export/stream", {
       method: "POST",
       headers: {
@@ -402,11 +452,17 @@ export function createOutlookController({
         "Content-Type": "application/json",
         "X-Studio-Token": state.token,
       },
-      body: JSON.stringify({ ...payload, expectedRoot: state.workspaceRoot }),
+      body: JSON.stringify({ ...payload, expectedRoot: batch ? batch.root : state.workspaceRoot }),
+      ...(signal ? { signal } : {}),
+    }).finally(() => {
+      bulkRequestAwaitingHeaders = false;
     });
     if (response.status === 404 || response.status === 405) {
       await response.text();
-      const fallback = await apiPost("/api/v2/outlook/export", payload);
+      if (exportCancelRequest) throw new DOMException("이메일 저장이 취소되었습니다.", "AbortError");
+      const fallback = batch
+        ? await apiPost("/api/v2/outlook/export", { ...payload, expectedRoot: batch.root }, false)
+        : await apiPost("/api/v2/outlook/export", payload);
       if (!fallback.ok) throw new Error(fallback.body.error || `HTTP ${fallback.status}`);
       return fallback.body;
     }
@@ -429,43 +485,147 @@ export function createOutlookController({
     return finalResult;
   }
 
+  function cancelEmailExport() {
+    if (!state.emailBusy || exportCancelRequest) return;
+    const cancelBtn = $("email-export-cancel-btn");
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = "취소 중…";
+    const controller = exportAbortController;
+    exportCancelRequest = requestEmailExportCancel()
+      .then(result => {
+        // The export request might still be waiting to register on the server.
+        if (!result?.cancelling && bulkRequestAwaitingHeaders) controller?.abort();
+        return result;
+      })
+      .catch(() => {
+        controller?.abort();
+        return null;
+      });
+  }
+
+  async function requestEmailExportCancel(finalizeOnly = false) {
+    const scope = finalizeOnly ? { finalizeOnly: true } : {};
+    const res = exportBatch
+      ? await apiPost("/api/v2/outlook/export/cancel", { ...scope, batchId: exportBatch.id, expectedRoot: exportBatch.root }, false)
+      : await apiPost("/api/v2/outlook/export/cancel", scope);
+    if (!res?.ok) throw new Error(res?.body?.error || "이메일 저장 취소에 실패했습니다.");
+    return res.body;
+  }
+
+  async function runSelectedEmailExports(payload, startedAt) {
+    const { items, dedupKeys } = payload;
+    const bulk = items.length > EMAIL_EXPORT_CHUNK_SIZE;
+    const root = state.workspaceRoot;
+    if (bulk) {
+      const id = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+      exportBatch = { id, root };
+    }
+    const combined = {
+      scanned: 0,
+      ...Object.fromEntries(EXPORT_PROGRESS_FIELDS.map(field => [field, 0])),
+      exportedByKey: {}, exportedPaths: [], errors: [], indexError: "",
+    };
+    const retainRefreshStatus = outcome => {
+      if (outcome?.rawIndexRefresh) combined.rawIndexRefresh = outcome.rawIndexRefresh;
+      if (outcome?.vectorRefresh) combined.vectorRefresh = outcome.vectorRefresh;
+    };
+    const settleInterruptedRefresh = async () => {
+      if (state.workspaceRoot !== root) return;
+      try {
+        retainRefreshStatus((await exportCancelRequest) ?? (await requestEmailExportCancel(true)));
+      } catch {
+        combined.rawIndexRefresh = { status: "error" };
+      }
+    };
+    showEmailExportProgress({ total: dedupKeys.length, startedAt });
+    for (let offset = 0; offset < (bulk ? items.length : 1); offset += EMAIL_EXPORT_CHUNK_SIZE) {
+      const chunk = items.slice(offset, offset + EMAIL_EXPORT_CHUNK_SIZE);
+      const request = bulk ? {
+        ...payload,
+        items: chunk,
+        dedupKeys: chunk.map(item => item.dedupKey),
+        skipRefresh: offset + chunk.length < items.length,
+        batchId: exportBatch.id,
+      } : payload;
+      const progress = { total: bulk ? items.length : dedupKeys.length, processed: combined.scanned };
+      for (const field of EXPORT_PROGRESS_FIELDS) progress[field] = combined[field];
+      let result;
+      try {
+        if (state.workspaceRoot !== root) throw new Error("작업 공간이 변경되었습니다.");
+        result = await runEmailExportRequest(request, (type, evt) => {
+          if (!bulk && evt.total != null) progress.total = evt.total;
+          if (type === "progress") {
+            if (evt.processed != null) progress.processed = combined.scanned + evt.processed;
+            for (const field of EXPORT_PROGRESS_FIELDS) {
+              if (evt[field] != null) progress[field] = combined[field] + evt[field];
+            }
+            progress.subject = evt.subject || "";
+          }
+          showEmailExportProgress({
+            ...progress, startedAt,
+            ...(type === "phase" ? { phaseText: evt.message || "마무리 중…", subject: "" } : {}),
+          });
+        }, exportAbortController?.signal);
+      } catch (err) {
+        if (!bulk) throw err;
+        combined.cancelled = Boolean(exportCancelRequest || err?.name === "AbortError");
+        combined.interrupted = !combined.cancelled;
+        if (combined.interrupted) combined.errors.push({ error: err.message });
+        await settleInterruptedRefresh();
+        return combined;
+      }
+      if (!bulk) {
+        await exportCancelRequest;
+        return result;
+      }
+      combined.scanned += result.scanned ?? (progress.processed - combined.scanned);
+      for (const field of EXPORT_PROGRESS_FIELDS) combined[field] += result[field] ?? 0;
+      Object.assign(combined.exportedByKey, result.exportedByKey);
+      combined.exportedPaths.push(...(result.exportedPaths || []));
+      combined.errors.push(...(result.errors || []));
+      if (result.indexError) combined.indexError = [combined.indexError, result.indexError].filter(Boolean).join("\n");
+      retainRefreshStatus(result);
+      if (result.cancelled || (request.skipRefresh && exportCancelRequest)) {
+        combined.cancelled = true;
+        if (exportCancelRequest) await settleInterruptedRefresh();
+        break;
+      }
+      if (exportCancelRequest) await exportCancelRequest;
+    }
+    return combined;
+  }
+
   async function exportSelectedEmails(openInWikiTab = false) {
     if (!loadedQuery || !state.emailSelected.size || state.emailBusy) return;
+    if (
+      state.emailSelected.size > BULK_EXPORT_CONFIRM_THRESHOLD
+      && typeof globalThis.confirm === "function"
+      && !globalThis.confirm(
+        `선택한 메일이 ${state.emailSelected.size.toLocaleString()}통입니다. 시간이 오래 걸릴 수 있으며, 진행 중 언제든 '저장 취소'를 누를 수 있습니다. 계속할까요?`,
+      )
+    ) {
+      return;
+    }
     state.emailBusy = true;
+    exportCancelRequest = null;
+    exportAbortController = typeof AbortController === "function" ? new AbortController() : null;
     const activeBtn = openInWikiTab ? $("email-export-wiki-btn") : $("email-export-btn");
+    const cancelBtn = $("email-export-cancel-btn");
     const originalLabel = activeBtn.textContent;
     activeBtn.textContent = "저장 중…";
+    cancelBtn.hidden = false;
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = "저장 취소";
     updateEmailControls();
     const dedupKeys = [...state.emailSelected];
-    const startedAt = Date.now();
-    let lastProgress = { processed: 0, total: dedupKeys.length, exported: 0, imagesSaved: 0, subject: "" };
-    showEmailExportProgress({ ...lastProgress, startedAt });
     try {
       const saveImages = $("email-save-images-checkbox").checked;
       const enableOcr = $("email-ocr-checkbox").checked;
       const items = state.emailMessages
         .filter(msg => state.emailSelected.has(msg.dedupKey))
         .map(({ entryId, storeId, folderPath, dedupKey }) => ({ entryId, storeId, folderPath, dedupKey }));
-      const result = await runEmailExportRequest(
-        { ...loadedQuery, saveImages, enableOcr, dedupKeys, ...(items.length <= 2000 ? { items } : {}) },
-        (type, evt) => {
-          if (type === "start") {
-            lastProgress = { ...lastProgress, total: evt.total ?? dedupKeys.length };
-            showEmailExportProgress({ ...lastProgress, startedAt });
-          } else if (type === "progress") {
-            lastProgress = {
-              processed: evt.processed ?? lastProgress.processed,
-              total: evt.total ?? lastProgress.total,
-              exported: evt.exported ?? lastProgress.exported,
-              imagesSaved: evt.imagesSaved ?? lastProgress.imagesSaved,
-              subject: evt.subject || "",
-            };
-            showEmailExportProgress({ ...lastProgress, startedAt });
-          } else if (type === "phase") {
-            showEmailExportProgress({ ...lastProgress, phaseText: evt.message || "마무리 중…", subject: "", startedAt });
-          }
-        },
-      );
+      const result = await runSelectedEmailExports({ ...loadedQuery, saveImages, enableOcr, dedupKeys, items }, Date.now());
+      cancelBtn.disabled = true;
       renderEmailExportResult(result);
       const exportedPaths = result.exportedPaths || [];
       const exportedByKey = result.exportedByKey || {};
@@ -483,23 +643,46 @@ export function createOutlookController({
           }
         }
       }
-      state.emailSelected.clear();
+      if (result.cancelled || result.interrupted) {
+        for (const key of Object.keys(exportedByKey)) state.emailSelected.delete(key);
+      } else {
+        state.emailSelected.clear();
+      }
       renderEmailMessageList();
       await Promise.allSettled([refreshFiles(), refreshRawBoard()]);
-      if (result.vectorRefresh?.status === "error" || result.rawIndexRefresh?.status === "error") {
+      const vectorNotice = emailVectorNotice(result);
+      if (result.cancelled || result.interrupted) {
+        const outcome = result.cancelled ? "저장이 취소되었습니다" : "이메일 저장이 중단되었습니다";
+        const status = vectorNotice ? ` · ${vectorNotice}` : "";
+        showToast(`${outcome} · ${result.exported || 0}통 저장 완료${status}`, result.interrupted ? "error" : undefined);
+      } else if (result.vectorRefresh?.status === "error" || result.rawIndexRefresh?.status === "error") {
         showToast(`이메일 ${result.exported || 0}통 저장 완료 · 검색 색인 갱신 실패`, "error");
+      } else if (vectorNotice) {
+        showToast(`이메일 ${result.exported || 0}통 저장 완료 · ${vectorNotice}`);
       } else {
         showToast(`이메일 ${result.exported || 0}통 저장 완료 (이미지 ${result.imagesSaved || 0}장)`);
       }
-      if (openInWikiTab && exportedSet.size && !$("tab-ingest").disabled) {
+      if (!result.cancelled && !result.interrupted && openInWikiTab && exportedSet.size && !$("tab-ingest").disabled) {
         onSelectExportedForIngest(exportedSet);
         switchTab("ingest");
       }
     } catch (err) {
-      showToast("이메일 저장 실패 · " + err.message, "error");
+      if (err?.name === "AbortError" || exportCancelRequest) {
+        await exportCancelRequest;
+        await Promise.allSettled([refreshFiles(), refreshRawBoard()]);
+        showToast("이메일 저장이 취소되었습니다.");
+      } else {
+        showToast("이메일 저장 실패 · " + err.message, "error");
+      }
     } finally {
       state.emailBusy = false;
+      exportCancelRequest = null;
+      exportAbortController = null;
+      exportBatch = null;
       activeBtn.textContent = originalLabel;
+      cancelBtn.hidden = true;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "저장 취소";
       $("email-export-progress-wrap").hidden = true;
       updateEmailControls();
     }
@@ -519,15 +702,18 @@ export function createOutlookController({
     }
     $("email-folder-select-visible-btn").addEventListener("click", () => {
       for (const folder of visibleFolders) state.emailSelectedFolders.add(folder.fullPath);
+      resetEmailMessageRenderLimit();
       renderEmailFolderOptions();
     });
     $("email-folder-clear-btn").addEventListener("click", () => {
       state.emailSelectedFolders.clear();
+      resetEmailMessageRenderLimit();
       renderEmailFolderOptions();
     });
     $("email-query-form").addEventListener("submit", event => void loadOutlookMessages(event));
     $("email-message-filter").addEventListener("input", () => {
       state.emailMessageFilter = $("email-message-filter").value;
+      state.emailVisibleRenderLimit = EMAIL_LIST_RENDER_STEP;
       renderEmailMessageList();
     });
     $("email-select-new-btn").addEventListener("click", () => {
@@ -547,6 +733,7 @@ export function createOutlookController({
     });
     $("email-export-btn").addEventListener("click", () => void exportSelectedEmails(false));
     $("email-export-wiki-btn").addEventListener("click", () => void exportSelectedEmails(true));
+    $("email-export-cancel-btn").addEventListener("click", () => void cancelEmailExport());
   }
 
   return {

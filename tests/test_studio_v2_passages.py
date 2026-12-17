@@ -1,4 +1,5 @@
 """Long-document support must never replace the canonical ONNX cohort."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
 import importlib.util
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -334,6 +336,79 @@ class PassageIndexTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             refresh_extra(self.root)
         self.assertEqual(other.read_text(), "late")
+
+    def test_background_extra_releases_vault_lock_during_embedding(self):
+        from studio.core.extra_index import INDEX as EXTRA, refresh_extra
+
+        raw = self.root / "raw"
+        raw.mkdir()
+        (raw / "outlook.md").write_text("late late")
+        mod = WikiBootstrapBinding._load_module(self.root)
+        provider_from_config = mod.provider_from_config
+        embedding_started = Event()
+        allow_embedding = Event()
+
+        def blocking_provider(config):
+            provider = provider_from_config(config)
+            embed_documents = provider.embed_documents
+
+            def embed(texts):
+                embedding_started.set()
+                if not allow_embedding.wait(timeout=5):
+                    raise TimeoutError("Raw FTS failed to finish during vector generation")
+                return embed_documents(texts)
+
+            provider.embed_documents = embed
+            return provider
+
+        with patch.object(mod, "provider_from_config", side_effect=blocking_provider), ThreadPoolExecutor() as pool:
+            vectors = pool.submit(refresh_extra, self.root, background=True)
+            try:
+                self.assertTrue(embedding_started.wait(timeout=5))
+                lexical = pool.submit(WikiBootstrapBinding.refresh_raw_fts_index, self.root)
+                self.assertEqual(lexical.result(timeout=3)["status"], "refreshed")
+                self.assertFalse((self.root / "state" / EXTRA).exists())
+                self.assertFalse(vectors.done())
+            finally:
+                allow_embedding.set()
+            self.assertEqual(vectors.result(timeout=5)["status"], "ready")
+        self.assertTrue(self.engine.search("query", scope="raw").metadata["onnxUsed"])
+
+    def test_background_extra_rejects_changed_inputs_before_publish(self):
+        from studio.core import extra_index
+
+        raw = self.root / "raw"
+        raw.mkdir()
+        source = raw / "outlook.md"
+        source.write_text("early early")
+        extra_index.refresh_extra(self.root)
+        path = self.root / "state" / extra_index.INDEX
+        published = path.read_bytes()
+        write_stage = extra_index._write_extra_stage
+
+        def change_source():
+            source.write_text("past past")
+
+        def change_configuration():
+            save_onnx_config(self.root, dict(self.config, documentPrefix="new: "))
+
+        for mutate, message in (
+            (change_source, "sources changed"),
+            (change_configuration, "configuration changed"),
+        ):
+            with self.subTest(message=message):
+                source.write_text("late late")
+
+                def write_and_mutate(*args, **kwargs):
+                    result = write_stage(*args, **kwargs)
+                    mutate()
+                    return result
+
+                with patch.object(extra_index, "_write_extra_stage", side_effect=write_and_mutate):
+                    with self.assertRaisesRegex(ValueError, message):
+                        extra_index.refresh_extra(self.root, background=True)
+                self.assertEqual(path.read_bytes(), published)
+                self.assertEqual(list(path.parent.glob(".extra-vectors-*")), [])
 
     def test_intake_addition_and_deletion_update_the_scoped_inventory(self):
         from studio.api.server import _refresh_after_intake

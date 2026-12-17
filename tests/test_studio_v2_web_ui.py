@@ -40,6 +40,7 @@ class TestStudioV2WebUi(unittest.TestCase):
         first = page()
         self.assertEqual(len(first["files"]), 500)
         self.assertEqual(first["total"], 501)
+        self.assertEqual(first["groupTotals"], {"wiki": 501})
         self.assertEqual(first["nextOffset"], 500)
         last = page("?offset=500")
         self.assertEqual([item["path"] for item in last["files"]], ["wiki/Z노트.md"])
@@ -53,6 +54,18 @@ class TestStudioV2WebUi(unittest.TestCase):
                 page(params)
             with error.exception as response:
                 self.assertEqual(response.code, 400)
+
+        # Outlook raw files sort newest-first so latest emails appear on page 1 even past 500 files.
+        inbox = root / "raw" / "outlook" / "inbox"
+        inbox.mkdir(parents=True)
+        (inbox / "2024-01-01_aaa_old.md").write_text("old", encoding="utf-8")
+        (inbox / "2026-12-17_zzz_latest.md").write_text("new", encoding="utf-8")
+        raw_page = page("?q=raw/outlook")
+        self.assertEqual(
+            [item["path"] for item in raw_page["files"]],
+            ["raw/outlook/inbox/2026-12-17_zzz_latest.md", "raw/outlook/inbox/2024-01-01_aaa_old.md"],
+        )
+        self.assertEqual(raw_page["groupTotals"], {"raw": 2})
 
     def test_chat_and_board_options_and_paged_filter(self) -> None:
         script = r"""

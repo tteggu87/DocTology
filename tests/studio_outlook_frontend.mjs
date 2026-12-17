@@ -47,11 +47,22 @@ const messages = [
 ];
 const previewCalls = [];
 const exportCalls = [];
+const cancelCalls = [];
 const opened = [];
+const toasts = [];
 let availableFolders = folders;
+let availableMessages = messages;
+let streamEvents = null;
+let cancelResult = { ok: true, cancelling: true };
+let deferExportHeaders = false;
 globalThis.fetch = async (url, request) => {
   assert.equal(url, "/api/v2/outlook/export/stream");
   exportCalls.push(JSON.parse(request.body));
+  if (deferExportHeaders) {
+    await new Promise((_, reject) => {
+      request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+    });
+  }
   return { ok: true, body: {} };
 };
 
@@ -62,7 +73,12 @@ const controller = createOutlookController({
   actionButton: (label, click) => Object.assign(new Node("button", label), { click }),
   clearElement: node => { node.children = []; },
   apiGet: async route => route.endsWith("/status") ? { canExport: true } : { folders: availableFolders },
-  apiPost: async (route, body) => {
+  apiPost: async (route, body, includeRoot = true) => {
+    if (route === "/api/v2/outlook/export/cancel") {
+      assert.equal(includeRoot, !body.batchId);
+      cancelCalls.push(body);
+      return { ok: true, body: cancelResult };
+    }
     assert.equal(route, "/api/v2/outlook/messages");
     previewCalls.push(body);
     // Mirror actual server contract: when subfolders=true, child folders covered by a selected ancestor are deduped.
@@ -71,10 +87,14 @@ const controller = createOutlookController({
       : body.folders;
     return {
       ok: true,
-      body: { folders: dedupedFolders, messages, outputRelDir: "raw/outlook", timings: { durationMs: 240 } },
+      body: { folders: dedupedFolders, messages: availableMessages, outputRelDir: "raw/outlook", timings: { durationMs: 240 } },
     };
   },
   readEvents: async function* () {
+    if (streamEvents) {
+      yield* streamEvents();
+      return;
+    }
     yield { eventType: "done", payload: {
       exported: 1, exportedByKey: { new: "raw/outlook/Inbox_Archive/new.md" },
       exportedPaths: ["raw/outlook/Inbox_Archive/new.md"],
@@ -83,7 +103,7 @@ const controller = createOutlookController({
   openDocument: path => opened.push(path),
   refreshFiles: async () => {},
   refreshRawBoard: async () => {},
-  showToast: (msg, mode) => assert.notEqual(mode, "error", msg),
+  showToast: (msg, mode) => toasts.push({ msg, mode }),
 });
 
 const click = id => $(id).fire("click");
@@ -159,6 +179,202 @@ assert.deepEqual(exportCalls[0], {
 });
 messageRows()[0].children[1].children[1].click();
 assert.deepEqual(opened, ["raw/outlook/Inbox/old.md", "raw/outlook/Inbox_Archive/new.md"]);
+
+// Cancel button sends POST /api/v2/outlook/export/cancel and renders cancelled result badge.
+state.emailSelected = new Set(["old", "new"]);
+streamEvents = async function* () {
+  yield { eventType: "progress", payload: { processed: 1, total: 2, exported: 1, imagesSaved: 0, subject: "Old" } };
+  await click("email-export-cancel-btn");
+  yield { eventType: "done", payload: {
+    cancelled: true, exported: 1, exportedByKey: { old: "raw/outlook/Inbox/old.md" },
+    exportedPaths: ["raw/outlook/Inbox/old.md"],
+  } };
+};
+await click("email-export-btn");
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(cancelCalls.length, 1);
+assert.deepEqual(cancelCalls[0], {});
+assert.equal($("email-result-badge").textContent, "저장 취소됨");
+assert.equal($("email-export-cancel-btn").hidden, true);
+assert.deepEqual([...state.emailSelected], ["new"]);
+assert.ok(toasts.every(toast => toast.mode !== "error"));
+
+state.workspaceRoot = "/workspace/outlook";
+const bulkFixture = count => Array.from({ length: count }, (_, i) => ({
+  entryId: String(i), storeId: "S", folderPath: inbox, dedupKey: `key-${i}`, subject: `Subject ${i}`,
+  alreadyExported: i === 245,
+}));
+const showMore = () => $("email-message-list").children.find(node => node.textContent?.startsWith("더 보기"));
+const loadBulkFixture = async count => {
+  availableMessages = bulkFixture(count);
+  state.emailSelectedFolders.add(inbox);
+  await change("email-message-filter", "", "input");
+  await $("email-query-form").fire("submit");
+};
+
+await loadBulkFixture(500);
+assert.equal(messageRows().length, 200);
+assert.equal(showMore().textContent, "더 보기 (남은 300통)");
+await click("email-select-all-btn");
+assert.match($("email-selected-count").textContent, /500통 선택/);
+await click("email-select-new-btn");
+assert.equal(state.emailSelected.size, 499);
+assert.equal(state.emailSelected.has("key-245"), false);
+showMore().click();
+assert.equal(messageRows().length, 400);
+assert.equal(messageRows()[245].children[0].children[0].checked, false);
+assert.equal(showMore().textContent, "더 보기 (남은 100통)");
+await $("email-query-form").fire("submit");
+assert.equal(messageRows().length, 200);
+await click("email-select-all-btn");
+streamEvents = async function* () {
+  yield { eventType: "done", payload: { scanned: 500, skipped: 500 } };
+};
+let callsBefore = exportCalls.length;
+await click("email-export-btn");
+assert.equal(exportCalls.length - callsBefore, 1);
+assert.equal(exportCalls.at(-1).items.length, 500);
+assert.equal(Object.hasOwn(exportCalls.at(-1), "skipRefresh"), false);
+assert.equal(Object.hasOwn(exportCalls.at(-1), "batchId"), false);
+
+await loadBulkFixture(1002);
+await click("email-select-all-btn");
+callsBefore = exportCalls.length;
+streamEvents = async function* () {
+  const request = exportCalls.at(-1);
+  const chunkNumber = exportCalls.length - callsBefore;
+  yield { eventType: "start", payload: { total: request.items.length } };
+  const savedKeys = chunkNumber === 3 ? [] : request.dedupKeys.filter(key => key !== "key-245");
+  const exportedByKey = Object.fromEntries(savedKeys.map(key => [key, `raw/outlook/Inbox/${key}.md`]));
+  const exported = savedKeys.length;
+  const skipped = request.items.length - exported;
+  const imagesSaved = chunkNumber === 3 ? 0 : chunkNumber;
+  yield { eventType: "progress", payload: { processed: request.items.length, exported, skipped, imagesSaved } };
+  assert.equal($("email-export-progress-bar").max, 1002);
+  assert.equal($("email-export-progress-bar").value, Math.min(chunkNumber * 500, 1002));
+  if (chunkNumber === 2) {
+    assert.match($("email-export-progress-label").textContent, /1000 \/ 1002통.*저장 999 · 스킵 1 · 실패 0 · 이미지 3장/);
+  }
+  assert.equal(exportCalls.length - callsBefore, chunkNumber);
+  yield { eventType: "done", payload: {
+    scanned: request.items.length, exported, skipped, imagesSaved, exportedByKey,
+    exportedPaths: Object.values(exportedByKey),
+    ...(chunkNumber === 3 ? { vectorRefresh: { status: "queued", background: true } } : {}),
+  } };
+};
+await click("email-export-btn");
+const chunks = exportCalls.slice(callsBefore);
+assert.deepEqual(chunks.map(call => [call.items.length, call.skipRefresh]), [[500, true], [500, true], [2, false]]);
+const firstBatchId = chunks[0].batchId;
+assert.match(firstBatchId, /^[0-9a-f]{32}$/);
+assert.ok(chunks.every(call => call.batchId === firstBatchId && call.expectedRoot === state.workspaceRoot));
+assert.deepEqual(chunks.flatMap(call => call.dedupKeys), availableMessages.map(msg => msg.dedupKey));
+for (const chunk of chunks) assert.deepEqual(chunk.dedupKeys, chunk.items.map(item => item.dedupKey));
+assert.match(text($("email-result-meta")), /새로 저장 999통.*스킵\) 3통.*저장 이미지 3장/);
+assert.match($("email-result-badge").textContent, /FTS 검색 준비 완료 · 벡터 색인 백그라운드 진행 중/);
+assert.match(toasts.at(-1).msg, /999통 저장 완료 · FTS 검색 준비 완료 · 벡터 색인 백그라운드 진행 중/);
+assert.equal(state.emailMessages[900].alreadyExported, true);
+assert.equal(state.emailSelected.size, 0);
+
+await loadBulkFixture(1002);
+await click("email-select-all-btn");
+callsBefore = exportCalls.length;
+streamEvents = async function* () {
+  const chunkNumber = exportCalls.length - callsBefore;
+  const key = exportCalls.at(-1).dedupKeys[0];
+  if (chunkNumber === 2) await click("email-export-cancel-btn");
+  yield { eventType: "done", payload: {
+    scanned: chunkNumber === 1 ? 500 : 1,
+    exported: 1, exportedByKey: { [key]: `raw/outlook/${key}.md` },
+    exportedPaths: [`raw/outlook/${key}.md`], cancelled: chunkNumber === 2,
+  } };
+};
+await click("email-export-btn");
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(exportCalls.length - callsBefore, 2);
+assert.equal(cancelCalls.length, 2);
+assert.notEqual(exportCalls.at(-1).batchId, firstBatchId);
+assert.equal(exportCalls.at(-1).batchId, exportCalls.at(-2).batchId);
+assert.deepEqual(cancelCalls.at(-1), { batchId: exportCalls.at(-1).batchId, expectedRoot: state.workspaceRoot });
+assert.equal($("email-result-badge").textContent, "저장 취소됨");
+assert.match(toasts.at(-1).msg, /2통 저장 완료/);
+assert.equal(state.emailMessages[0].alreadyExported, true);
+assert.equal(state.emailMessages[500].alreadyExported, true);
+assert.equal(state.emailSelected.has("key-500"), false);
+assert.equal(state.emailSelected.has("key-1001"), true);
+
+// A cancel click between chunks can finalize the completed chunk on the cancel endpoint.
+await loadBulkFixture(501);
+await click("email-select-all-btn");
+callsBefore = exportCalls.length;
+cancelResult = { ok: true, cancelling: false, vectorRefresh: { status: "queued", background: true } };
+streamEvents = async function* () {
+  await click("email-export-cancel-btn");
+  yield { eventType: "done", payload: { scanned: 500, exported: 499, skipped: 1, cancelled: false } };
+};
+await click("email-export-btn");
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(exportCalls.length - callsBefore, 1);
+assert.equal(cancelCalls.length, 3);
+assert.deepEqual(cancelCalls.at(-1), { batchId: exportCalls.at(-1).batchId, expectedRoot: state.workspaceRoot });
+assert.match($("email-result-badge").textContent, /저장 취소됨.*FTS 검색 준비 완료/);
+assert.match(toasts.at(-1).msg, /499통 저장 완료/);
+
+// A cancel request can reach the server before an outstanding SSE request registers.
+await loadBulkFixture(501);
+await click("email-select-all-btn");
+callsBefore = exportCalls.length;
+cancelResult = { ok: true, cancelling: false };
+deferExportHeaders = true;
+await click("email-export-btn");
+await click("email-export-cancel-btn");
+deferExportHeaders = false;
+assert.equal(exportCalls.length - callsBefore, 1);
+assert.equal(cancelCalls.length, 4);
+assert.deepEqual(cancelCalls.at(-1), { batchId: exportCalls.at(-1).batchId, expectedRoot: state.workspaceRoot });
+assert.equal($("email-result-badge").textContent, "저장 취소됨");
+assert.equal($("email-export-cancel-btn").hidden, true);
+
+await loadBulkFixture(501);
+await click("email-select-all-btn");
+callsBefore = exportCalls.length;
+cancelResult = { ok: true, cancelling: false, rawIndexRefresh: { status: "ok" } };
+streamEvents = async function* () {
+  if (exportCalls.length - callsBefore === 2) {
+    yield { eventType: "error", payload: { error: "연결 종료" } };
+    return;
+  }
+  yield { eventType: "done", payload: {
+    scanned: 500, exported: 1, exportedByKey: { "key-0": "raw/outlook/key-0.md" },
+    exportedPaths: ["raw/outlook/key-0.md"],
+  } };
+};
+await click("email-export-btn");
+assert.equal(cancelCalls.length, 5);
+assert.deepEqual(cancelCalls.at(-1), {
+  finalizeOnly: true, batchId: exportCalls.at(-1).batchId, expectedRoot: state.workspaceRoot,
+});
+assert.equal($("email-result-badge").textContent, "저장 중단됨");
+assert.match(text($("email-result-errors")), /연결 종료/);
+assert.equal(toasts.at(-1).mode, "error");
+assert.equal(state.emailSelected.has("key-0"), false);
+assert.equal(state.emailSelected.has("key-500"), true);
+
+// A late cancel cannot turn a successful final receipt into a cancelled export.
+await loadBulkFixture(501);
+await click("email-select-all-btn");
+callsBefore = exportCalls.length;
+cancelResult = { ok: true, cancelling: false };
+streamEvents = async function* () {
+  const final = !exportCalls.at(-1).skipRefresh;
+  if (final) await click("email-export-cancel-btn");
+  yield { eventType: "done", payload: { scanned: final ? 1 : 500, exported: final ? 1 : 500, cancelled: false } };
+};
+await click("email-export-btn");
+assert.equal(exportCalls.length - callsBefore, 2);
+await new Promise(resolve => setImmediate(resolve));
+assert.match(toasts.at(-1).msg, /이메일 501통 저장 완료/);
+assert.equal(state.emailSelected.size, 0);
 
 for (const file of ["outlook.js", "app.js", "index.html"]) {
   const source = await readFile(new URL(`../studio/web/${file}`, import.meta.url), "utf8");

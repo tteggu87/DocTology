@@ -147,8 +147,65 @@ class StudioServerApp:
         self._conv_locks_guard = threading.Lock()
         self._outlook_factory = outlook_factory
         self._outlook_lock = threading.Lock()
+        self._outlook_cancel_lock = threading.Lock()
+        self._outlook_export_cancel: threading.Event | None = None
+        self._outlook_export_batch: str | None = None
+        self._outlook_cancelled_batches: dict[str, None] = {}
+        self._outlook_deferred_exports: dict[str | None, int] = {}
         self._raw_board_cache_lock = threading.Lock()
         self._raw_board_cache: dict[str, tuple[Any, ...]] = {}
+
+    def begin_outlook_export(self, batch_id: str | None = None) -> threading.Event:
+        event = threading.Event()
+        with self._outlook_cancel_lock:
+            if batch_id in self._outlook_cancelled_batches:
+                event.set()
+            self._outlook_export_cancel = event
+            self._outlook_export_batch = batch_id
+        return event
+
+    def _remember_outlook_cancellation(self, batch_id: str) -> None:
+        self._outlook_cancelled_batches.pop(batch_id, None)
+        self._outlook_cancelled_batches[batch_id] = None
+        if len(self._outlook_cancelled_batches) > 1024:
+            del self._outlook_cancelled_batches[next(iter(self._outlook_cancelled_batches))]
+
+    def end_outlook_export(
+        self, event: threading.Event, *, batch_id: str | None = None, exported: int = 0, skip_refresh: bool = False,
+    ) -> tuple[bool, int]:
+        with self._outlook_cancel_lock:
+            cancelled = event.is_set()
+            if cancelled and batch_id is not None:
+                self._remember_outlook_cancellation(batch_id)
+            if self._outlook_export_cancel is event:
+                self._outlook_export_cancel = None
+                self._outlook_export_batch = None
+            if skip_refresh and not cancelled:
+                if exported:
+                    self._outlook_deferred_exports[batch_id] = self._outlook_deferred_exports.get(batch_id, 0) + exported
+                return cancelled, 0
+            return cancelled, exported + self._outlook_deferred_exports.pop(batch_id, 0)
+
+    def cancel_outlook_export(self, batch_id: str | None = None) -> bool:
+        with self._outlook_cancel_lock:
+            if batch_id is not None:
+                # A later chunk can already be queued for the Outlook lock.
+                self._remember_outlook_cancellation(batch_id)
+            event = self._outlook_export_cancel
+            if event is None or self._outlook_export_batch != batch_id:
+                return False
+            event.set()
+            return True
+
+    def has_deferred_outlook_refresh(self, batch_id: str | None = None) -> bool:
+        with self._outlook_cancel_lock:
+            return batch_id in self._outlook_deferred_exports
+
+    def take_idle_outlook_refresh(self, batch_id: str | None = None) -> int:
+        with self._outlook_cancel_lock:
+            if self._outlook_export_cancel is not None and self._outlook_export_batch == batch_id:
+                return 0
+            return self._outlook_deferred_exports.pop(batch_id, 0)
 
     def invalidate_raw_board_cache(self) -> None:
         with self._raw_board_cache_lock:

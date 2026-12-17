@@ -4,11 +4,12 @@ from __future__ import annotations
 import argparse
 from collections.abc import Collection
 import hashlib
-from contextlib import closing
+from contextlib import ExitStack, closing
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import tempfile
 
 from studio.core.model_preferences import disabled
@@ -97,7 +98,57 @@ def _key(provider, overflow):
     return f"extra-v2:{int(overflow)}:{_identity(provider)}"
 
 
-def refresh_extra(root: Path, *, overflow: bool | None = None, on_progress=None) -> dict:
+def _primary_dimensions(conn, provider, mod):
+    row = conn.execute("""SELECT dimensions FROM chunk_embeddings WHERE model_identity=?
+                          AND tokenizer_identity=? AND preprocessing_identity=? LIMIT 1""",
+                       (provider.model_identity, provider.tokenizer_identity,
+                        provider.preprocessing_identity)).fetchone()
+    if row is None and mod.count_semantic_chunks(conn):
+        raise mod.IndexStateError("Rebuild the primary ONNX index first")
+    return row[0] if row is not None else None
+
+
+def _check_extra_paths(file):
+    if file.is_symlink() or file.parent.is_symlink():
+        raise ValueError("Unsafe secondary index")
+
+
+def _local_state_identity(file):
+    if file.parent.resolve(strict=True) != file.parent:
+        raise ValueError("Unsafe secondary state directory")
+    state = file.parent.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(state.st_mode):
+        raise ValueError("Unsafe secondary state directory")
+    return state.st_dev, state.st_ino
+
+
+def _regular_stage_stat(path):
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Unsafe staged secondary index")
+    return info
+
+
+def _write_extra_stage(tmp, engine, provider, mod, file, dimensions, identity, overflow, on_progress):
+    snapshot = {}
+    with closing(sqlite3.connect(tmp)) as out, out:
+        items = _inputs(engine, mod, engine.inventory())
+        progress = {}
+        if on_progress is not None:
+            items = list(items)
+            progress = {"on_progress": on_progress, "total_docs": len(items)}
+        rows = _source_rows(engine, items, dimensions, snapshot)
+        info = _write_windows(out, provider, mod, file, rows, dimensions, identity, "extra",
+                              include_first=True, overflow=overflow, **progress)
+        out.execute("INSERT INTO metadata VALUES ('overflow',?)", (int(overflow),))
+        out.execute("CREATE TABLE sources(path TEXT PRIMARY KEY,hash TEXT,stamp TEXT)")
+        out.executemany("INSERT INTO sources VALUES (?,?,?)",
+                        ((p, sha, stamp) for p, (sha, stamp) in snapshot.items()))
+        out.execute("INSERT INTO metadata VALUES ('manifest',?)", (_manifest(out)[0],))
+    return info, snapshot
+
+
+def refresh_extra(root: Path, *, overflow: bool | None = None, on_progress=None, background: bool = False) -> dict:
     """Rebuild after explicit indexing, uploads, note promotion or wiki ingest."""
     from studio.core.retrieval import UnifiedRetrieval, WikiBootstrapBinding
 
@@ -106,47 +157,74 @@ def refresh_extra(root: Path, *, overflow: bool | None = None, on_progress=None)
         return {"status": "off"}
     engine = UnifiedRetrieval(root)
     file = root / "state" / INDEX
-    if file.is_symlink() or file.parent.is_symlink():
-        raise ValueError("Unsafe secondary index")
+    _check_extra_paths(file)
     mod = WikiBootstrapBinding._load_module(root)
     if not mod or not (file.parent / "wiki_index.sqlite").is_file():
         return {"status": "off"}
-    with mod.indexer.sqlite_write_lock(root):
-        if overflow is None:
+    if background:
+        from studio.core.onnx_config import _check_index_paths
+
+        _check_index_paths(root)
+    with ExitStack() as writer:
+        writer.enter_context(mod.indexer.sqlite_write_lock(root))
+        automatic_overflow = overflow is None
+        if automatic_overflow:
             overflow = overflow_enabled(root)
         config = mod.resolve_onnx_config(root, argparse.Namespace())
-        if not config.model_path or not config.tokenizer_path:
+        if not config.model_path or not config.tokenizer_path or (background and disabled(root)):
             return {"status": "off"}
-        with closing(mod.open_current_index(root)) as conn, closing(mod.provider_from_config(config)) as provider:
-            conn.execute("BEGIN")
-            if not file.exists() and not any(_eligible(p) and not _canonical(p, mod) for p in engine.inventory()):
-                return {"status": "empty", "documents": 0, "windows": 0}
-            identity = _key(provider, overflow)
-            dims = conn.execute("""SELECT dimensions FROM chunk_embeddings WHERE model_identity=?
-                                   AND tokenizer_identity=? AND preprocessing_identity=? LIMIT 1""",
-                                (provider.model_identity, provider.tokenizer_identity,
-                                 provider.preprocessing_identity)).fetchone()
-            if not dims and mod.count_semantic_chunks(conn):
-                raise mod.IndexStateError("Rebuild the primary ONNX index first")
-            dimensions = dims[0] if dims else len(provider.embed_query("index"))
-            snapshot = {}
-            fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=".extra-vectors-")
-            os.close(fd)
-            try:
-                with closing(sqlite3.connect(tmp)) as out, out:
-                    items = _inputs(engine, mod, engine.inventory())
-                    progress = {}
-                    if on_progress is not None:
-                        items = list(items)
-                        progress = {"on_progress": on_progress, "total_docs": len(items)}
-                    rows = _source_rows(engine, items, dimensions, snapshot)
-                    info = _write_windows(out, provider, mod, file, rows, dimensions, identity, "extra",
-                                          include_first=True, overflow=overflow, **progress)
-                    out.execute("INSERT INTO metadata VALUES ('overflow',?)", (int(overflow),))
-                    out.execute("CREATE TABLE sources(path TEXT PRIMARY KEY,hash TEXT,stamp TEXT)")
-                    out.executemany("INSERT INTO sources VALUES (?,?,?)",
-                                    ((p, sha, stamp) for p, (sha, stamp) in snapshot.items()))
-                    out.execute("INSERT INTO metadata VALUES ('manifest',?)", (_manifest(out)[0],))
+        if background:
+            _check_index_paths(root)
+            _check_extra_paths(file)
+            state_identity = _local_state_identity(file)
+            previous_stamp = _stamp(file) if file.exists() else None
+        tmp = original_stage = None
+        try:
+            with ExitStack() as primary, ExitStack() as embedding:
+                conn = primary.enter_context(closing(mod.open_current_index(root)))
+                provider = embedding.enter_context(closing(mod.provider_from_config(config)))
+                conn.execute("BEGIN")
+                if not file.exists() and not any(_eligible(p) and not _canonical(p, mod) for p in engine.inventory()):
+                    return {"status": "empty", "documents": 0, "windows": 0}
+                if background:
+                    fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=".extra-vectors-")
+                    try:
+                        original_stage = os.fstat(fd)
+                    finally:
+                        os.close(fd)
+                    # Only the private staging file is writable during model work.
+                    writer.close()
+                identity = _key(provider, overflow)
+                indexed_dimensions = _primary_dimensions(conn, provider, mod)
+                if background:
+                    schema = mod.metadata(conn)["schema_fingerprint"]
+                    primary.close()
+                dimensions = indexed_dimensions if indexed_dimensions is not None else len(provider.embed_query("index"))
+                if tmp is None:
+                    fd, tmp = tempfile.mkstemp(dir=file.parent, prefix=".extra-vectors-")
+                    os.close(fd)
+                elif (_local_state_identity(file) != state_identity
+                      or not os.path.samestat(original_stage, _regular_stage_stat(Path(tmp)))):
+                    raise ValueError("Staging path changed during secondary indexing")
+                info, snapshot = _write_extra_stage(tmp, engine, provider, mod, file, dimensions,
+                                                    identity, overflow, on_progress)
+                if background:
+                    _check_index_paths(root)
+                    writer.enter_context(mod.indexer.sqlite_write_lock(root))
+                    _check_index_paths(root)
+                    _check_extra_paths(file)
+                    if (_local_state_identity(file) != state_identity
+                            or not os.path.samestat(original_stage, _regular_stage_stat(Path(tmp)))
+                            or (_stamp(file) if file.exists() else None) != previous_stamp):
+                        raise ValueError("Secondary index paths changed during indexing")
+                    if (disabled(root) or mod.resolve_onnx_config(root, argparse.Namespace()) != config
+                            or automatic_overflow and overflow_enabled(root) != overflow):
+                        raise ValueError("Secondary index configuration changed during indexing")
+                    with closing(mod.open_current_index(root)) as current_index:
+                        current_index.execute("BEGIN")
+                        if (mod.metadata(current_index)["schema_fingerprint"] != schema
+                                or _primary_dimensions(current_index, provider, mod) != indexed_dimensions):
+                            raise ValueError("Primary index changed during secondary indexing")
                 current = {p: (_hash(s.encode()), _stamp(root / p))
                            for p, s in _inputs(engine, mod, engine.inventory())}
                 if current != snapshot:
@@ -155,8 +233,14 @@ def refresh_extra(root: Path, *, overflow: bool | None = None, on_progress=None)
                 if file.is_symlink() or file.parent.is_symlink():
                     raise ValueError("Unsafe secondary destination")
                 os.replace(tmp, file)
-            finally:
-                Path(tmp).unlink(missing_ok=True)
+        finally:
+            if tmp is not None:
+                try:
+                    if (not background or (original_stage is not None and _local_state_identity(file) == state_identity
+                            and os.path.samestat(original_stage, _regular_stage_stat(Path(tmp))))):
+                        Path(tmp).unlink(missing_ok=True)
+                except (FileNotFoundError, ValueError):
+                    pass
     return dict(info, status="ready", overflow=overflow)
 
 

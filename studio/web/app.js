@@ -242,7 +242,7 @@ function setStatusBadge(el, run) {
 
 const collapsedFolders = new Set();
 function renderFileList() {
-  const { files, total, matched, offset, nextOffset, filter } = state.filePage;
+  const { files, total, matched, groupTotals, offset, nextOffset, filter } = state.filePage;
   const listEl = $("file-list");
   $("file-count").textContent = filter ? `${matched}/${total}` : String(total);
   $("file-pager").hidden = !offset && nextOffset == null;
@@ -305,7 +305,12 @@ function renderFileList() {
     });
     const label = depth === 0 && ROOT_LABELS[dirNode.name] ? ROOT_LABELS[dirNode.name] : dirNode.name;
     const summary = element("summary", label);
-    summary.append(element("span", countNodeFiles(dirNode), "count"));
+    const shownCount = countNodeFiles(dirNode);
+    const groupTotal = depth === 0 && !filter && Number.isInteger(groupTotals?.[dirNode.name])
+      ? groupTotals[dirNode.name]
+      : shownCount;
+    const countLabel = groupTotal > shownCount ? `${shownCount}/${groupTotal}` : String(shownCount);
+    summary.append(element("span", countLabel, "count"));
     const childList = element("ul", null, "folder-files");
     const subDirs = [...dirNode.dirs.values()].sort((a, b) => a.name.localeCompare(b.name, "ko"));
     for (const sub of subDirs) {
