@@ -35,6 +35,21 @@ export function createOutlookController({
   switchTab,
   onSelectExportedForIngest,
 }) {
+  let visibleFolders = [];
+  let visibleMessages = [];
+  let loadedQuery = null;
+  let seededFolders = false;
+
+  function readQueryOptions() {
+    const days = $("email-days-select").value;
+    const limit = $("email-limit-select").value;
+    return {
+      days: days === "all" ? null : Number(days),
+      limit: limit === "all" ? null : Number(limit || 100),
+      subfolders: $("email-subfolders-checkbox").checked,
+    };
+  }
+
   function renderOcrStatus() {
     const engine = state.health?.extraction?.ocr;
     const config = state.llmConfig || state.health?.llm;
@@ -55,55 +70,107 @@ export function createOutlookController({
     const selectedCount = state.emailSelected.size;
     const exportedCount = state.emailMessages.filter(m => m.alreadyExported).length;
     $("email-refresh-folders-btn").disabled = busy;
-    $("email-folder-select").disabled = busy || !hasFolders;
-    $("email-days-select").disabled = busy || !hasFolders;
-    $("email-limit-select").disabled = busy || !hasFolders;
-    $("email-subfolders-checkbox").disabled = busy || !hasFolders;
-    $("email-load-btn").disabled = busy || !available || !hasFolders || !$("email-folder-select").value;
-    $("email-select-new-btn").disabled = busy || !hasMessages;
-    $("email-select-all-btn").disabled = busy || !hasMessages;
+    for (const id of [
+      "email-folder-search", "email-folder-sort", "email-folder-hide-empty-checkbox",
+      "email-days-select", "email-limit-select", "email-subfolders-checkbox",
+    ]) {
+      $(id).disabled = busy || !hasFolders;
+    }
+    $("email-folder-list").inert = busy;
+    $("email-message-list").inert = busy;
+    $("email-folder-select-visible-btn").disabled = busy || !visibleFolders.some(
+      folder => !state.emailSelectedFolders.has(folder.fullPath),
+    );
+    $("email-folder-clear-btn").disabled = busy || !hasFolders || !state.emailSelectedFolders.size;
+    const selectedMailTotal = state.emailFolders.reduce(
+      (sum, folder) => sum + (state.emailSelectedFolders.has(folder.fullPath) ? (Number(folder.itemCount) || 0) : 0),
+      0,
+    );
+    $("email-folder-selected-count").textContent = state.emailSelectedFolders.size
+      ? `${state.emailSelectedFolders.size}개 폴더 선택 · 총 ${selectedMailTotal}통`
+      : "0개 폴더 선택";
+    $("email-load-btn").disabled = busy || !available || !hasFolders || !state.emailSelectedFolders.size;
+    $("email-message-filter").disabled = busy || !hasMessages;
+    $("email-select-new-btn").disabled = busy || !visibleMessages.some(msg => !msg.alreadyExported);
+    $("email-select-all-btn").disabled = busy || !visibleMessages.length;
     $("email-clear-selection-btn").disabled = busy || !selectedCount;
     $("email-save-images-checkbox").disabled = busy;
     $("email-ocr-checkbox").disabled = busy;
     $("email-export-btn").disabled = busy || !available || !selectedCount;
     $("email-export-wiki-btn").disabled = busy || !available || !selectedCount;
     const totalCount = state.emailMessages.length;
-    $("email-selected-count").textContent = !totalCount
-      ? "0통 선택"
-      : exportedCount
-      ? `${selectedCount}통 선택 · 이미 저장됨 ${exportedCount}통 · 전체 ${totalCount}통`
-      : `${selectedCount}통 선택 · 전체 ${totalCount}통`;
+    const visibleSelected = visibleMessages.filter(msg => state.emailSelected.has(msg.dedupKey)).length;
+    $("email-selected-count").textContent = [
+      `${selectedCount}통 선택`,
+      visibleMessages.length !== totalCount && `표시 ${visibleMessages.length}통 (선택 ${visibleSelected}통)`,
+      exportedCount > 0 && `이미 저장됨 ${exportedCount}통`,
+      totalCount > 0 && `전체 ${totalCount}통`,
+    ].filter(Boolean).join(" · ");
   }
 
   function renderEmailFolderOptions() {
-    const select = $("email-folder-select");
-    const prev = select.value;
-    select.replaceChildren();
-    if (!state.emailFolders.length) {
-      select.append(new Option("조회된 Outlook 폴더가 없습니다", ""));
-      updateEmailControls();
-      return;
+    const host = $("email-folder-list");
+    const query = state.emailFolderQuery.trim().toLowerCase();
+    const tree = state.emailFolderSort === "tree" && !query;
+    visibleFolders = state.emailFolders.filter(folder =>
+      (!state.emailFolderHideEmpty || folder.itemCount > 0) &&
+      `${folder.name} ${folder.fullPath}`.toLowerCase().includes(query),
+    );
+    const selected = folder => Number(state.emailSelectedFolders.has(folder.fullPath));
+    const byName = (a, b) => a.name.localeCompare(b.name, "ko");
+    const sort = {
+      count: (a, b) => b.itemCount - a.itemCount || byName(a, b),
+      unread: (a, b) => b.unreadCount - a.unreadCount || byName(a, b),
+      name: byName,
+      selected: (a, b) => selected(b) - selected(a),
+    }[state.emailFolderSort];
+    if (sort) visibleFolders.sort(sort);
+    clearElement(host);
+    const fragment = document.createDocumentFragment();
+    const checkboxes = new Map();
+    if (!visibleFolders.length) {
+      fragment.append(element("p", "표시할 Outlook 폴더가 없습니다.", "doc-meta"));
     }
-    const byStore = new Map();
-    for (const folder of state.emailFolders) {
+    let previousStore;
+    for (const folder of visibleFolders) {
       const store = folder.storeName || "Outlook";
-      if (!byStore.has(store)) byStore.set(store, []);
-      byStore.get(store).push(folder);
-    }
-    let defaultPath = "";
-    for (const [store, folders] of byStore) {
-      const group = document.createElement("optgroup");
-      group.label = store;
-      for (const folder of folders) {
-        const label = `${folder.fullPath} (${folder.itemCount}통)`;
-        group.append(new Option(label, folder.fullPath));
-        if (!defaultPath && /(받은 편지함|inbox)$/i.test(folder.name)) defaultPath = folder.fullPath;
+      if (tree && previousStore !== store) {
+        fragment.append(element("div", store, "email-folder-store"));
+        previousStore = store;
       }
-      select.append(group);
+      const row = element("label", null, "email-folder-row");
+      const checkbox = element("input");
+      checkbox.type = "checkbox";
+      checkbox.value = folder.fullPath;
+      checkboxes.set(folder.fullPath, checkbox);
+      checkbox.checked = Boolean(selected(folder));
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) state.emailSelectedFolders.add(folder.fullPath);
+        else state.emailSelectedFolders.delete(folder.fullPath);
+        if (state.emailFolderSort === "selected") {
+          renderEmailFolderOptions().get(folder.fullPath)?.focus();
+        } else {
+          updateEmailControls();
+        }
+      });
+      const description = element("span");
+      description.append(element("span", folder.name, "email-folder-name"));
+      if (tree) {
+        row.dataset.depth = String(Math.min(4, Math.max(0, folder.depth ?? folder.fullPath.split("/").length - 1)));
+      } else {
+        description.append(element("span", folder.fullPath, "email-folder-path doc-meta"));
+      }
+      const counts = element("span", null, "email-folder-counts");
+      if (folder.unreadCount > 0) {
+        counts.append(element("span", `안 읽음 ${folder.unreadCount}`, "badge badge-warn"));
+      }
+      counts.append(element("span", `${folder.itemCount}통`));
+      row.append(checkbox, description, counts);
+      fragment.append(row);
     }
-    const exists = state.emailFolders.some(f => f.fullPath === prev);
-    select.value = exists ? prev : (defaultPath || state.emailFolders[0].fullPath);
+    host.append(fragment);
     updateEmailControls();
+    return checkboxes;
   }
 
   function renderEmailMessageList() {
@@ -112,13 +179,24 @@ export function createOutlookController({
     $("email-dest-label").textContent = state.emailOutputRelDir
       ? `저장 위치 · ${state.emailOutputRelDir}/`
       : "저장 위치 · raw/outlook/";
-    if (!state.emailMessages.length) {
-      host.append(element("p", "조회된 메일이 없습니다. 폴더나 조회 기간을 변경해 보세요.", "doc-meta"));
+    const query = state.emailMessageFilter.trim().toLowerCase();
+    visibleMessages = state.emailMessages.filter(msg =>
+      [msg.subject, msg.senderName, msg.senderEmail, msg.folderPath].some(value => value?.toLowerCase().includes(query)),
+    );
+    const durationMs = state.emailQueryTiming?.durationMs;
+    $("email-query-timing").textContent = loadedQuery
+      ? [`${state.emailMessages.length}통`, Number.isFinite(durationMs) && `${(durationMs / 1000).toFixed(2)}초`]
+        .filter(Boolean).join(" · ")
+      : "";
+    if (!visibleMessages.length) {
+      host.append(element("p", state.emailMessages.length ? "필터에 맞는 메일이 없습니다." : "조회된 메일이 없습니다.", "doc-meta"));
       updateEmailControls();
       return;
     }
     const frag = document.createDocumentFragment();
-    for (const msg of state.emailMessages) {
+    const folders = loadedQuery?.folders || [];
+    const showFolderBadges = folders.length > 1 || new Set(state.emailMessages.map(msg => msg.folderPath)).size > 1;
+    for (const msg of visibleMessages) {
       const row = element("div", null, "email-row");
       const left = element("label", null, "email-row-left");
       const checkbox = element("input");
@@ -140,15 +218,20 @@ export function createOutlookController({
         sender,
         msg.imageCount > 0 && `이미지 ${msg.imageCount}`,
         msg.attachmentCount > 0 && `첨부 ${msg.attachmentCount}`,
+        !msg.imageCount && !msg.attachmentCount && msg.hasAttachments && "첨부 있음",
       ].filter(Boolean).join(" · ");
       body.append(element("span", extras, "email-row-meta"));
+      if (msg.folderPath && (showFolderBadges || msg.folderPath !== folders[0])) {
+        body.append(element("span", msg.folderPath, "email-folder-badge"));
+      }
       left.append(checkbox, body);
 
       const right = element("div", null, "email-row-right");
       right.append(element("span", msg.alreadyExported ? "저장됨" : "신규",
         msg.alreadyExported ? "badge badge-success" : "badge badge-warn"));
-      if (msg.alreadyExported && msg.exportedFile && state.emailOutputRelDir) {
-        const relPath = `${state.emailOutputRelDir}/${msg.exportedFile}`;
+      const outputRelDir = msg.outputRelDir || state.emailOutputRelDir;
+      if (msg.alreadyExported && msg.exportedFile && outputRelDir) {
+        const relPath = `${outputRelDir}/${msg.exportedFile}`;
         right.append(actionButton("열기", () => openDocument(relPath), "btn-sm"));
       }
       row.append(left, right);
@@ -177,6 +260,15 @@ export function createOutlookController({
       }
       const data = await apiGet("/api/v2/outlook/folders");
       state.emailFolders = data.folders || [];
+      const existing = new Set(state.emailFolders.map(folder => folder.fullPath));
+      state.emailSelectedFolders = new Set([...state.emailSelectedFolders].filter(path => existing.has(path)));
+      if (!seededFolders && state.emailFolders.length) {
+        const initial = state.emailFolders.find(folder => /^(받은 편지함|inbox)$/i.test(folder.name))
+          || state.emailFolders.find(folder => folder.itemCount > 0)
+          || state.emailFolders[0];
+        state.emailSelectedFolders.add(initial.fullPath);
+        seededFolders = true;
+      }
       $("email-status-badge").className = "badge badge-success";
       $("email-status-badge").textContent = `연결됨 · 폴더 ${state.emailFolders.length}개`;
       renderEmailFolderOptions();
@@ -194,21 +286,20 @@ export function createOutlookController({
 
   async function loadOutlookMessages(event) {
     event?.preventDefault();
-    const folder = $("email-folder-select").value;
-    if (!folder || state.emailBusy) return;
+    const folders = [...state.emailSelectedFolders];
+    if (!folders.length || state.emailBusy) return;
     state.emailBusy = true;
     $("email-load-btn").textContent = "불러오는 중…";
     updateEmailControls();
     try {
-      const rawDays = $("email-days-select").value;
-      const days = rawDays === "all" ? null : Number(rawDays);
-      const rawLimit = $("email-limit-select").value;
-      const limit = rawLimit === "all" ? null : Number(rawLimit || 100);
-      const subfolders = $("email-subfolders-checkbox").checked;
-      const res = await apiPost("/api/v2/outlook/messages", { folder, days, limit, subfolders });
+      const query = { folders, ...readQueryOptions() };
+      const res = await apiPost("/api/v2/outlook/messages", query);
       if (!res.ok) throw new Error(res.body.error || `HTTP ${res.status}`);
+      loadedQuery = { ...query, folders: res.body.folders || folders };
       state.emailMessages = res.body.messages || [];
       state.emailOutputRelDir = res.body.outputRelDir || "";
+      state.emailOutputRelDirs = res.body.outputRelDirs || {};
+      state.emailQueryTiming = res.body.timings || null;
       state.emailSelected = new Set(state.emailMessages.filter(m => !m.alreadyExported).map(m => m.dedupKey));
       renderEmailMessageList();
       if (res.body.errors?.length) {
@@ -339,8 +430,7 @@ export function createOutlookController({
   }
 
   async function exportSelectedEmails(openInWikiTab = false) {
-    const folder = $("email-folder-select").value;
-    if (!folder || !state.emailSelected.size || state.emailBusy) return;
+    if (!loadedQuery || !state.emailSelected.size || state.emailBusy) return;
     state.emailBusy = true;
     const activeBtn = openInWikiTab ? $("email-export-wiki-btn") : $("email-export-btn");
     const originalLabel = activeBtn.textContent;
@@ -351,15 +441,13 @@ export function createOutlookController({
     let lastProgress = { processed: 0, total: dedupKeys.length, exported: 0, imagesSaved: 0, subject: "" };
     showEmailExportProgress({ ...lastProgress, startedAt });
     try {
-      const rawDays = $("email-days-select").value;
-      const days = rawDays === "all" ? null : Number(rawDays);
-      const rawLimit = $("email-limit-select").value;
-      const limit = rawLimit === "all" ? null : Number(rawLimit || 100);
-      const subfolders = $("email-subfolders-checkbox").checked;
       const saveImages = $("email-save-images-checkbox").checked;
       const enableOcr = $("email-ocr-checkbox").checked;
+      const items = state.emailMessages
+        .filter(msg => state.emailSelected.has(msg.dedupKey))
+        .map(({ entryId, storeId, folderPath, dedupKey }) => ({ entryId, storeId, folderPath, dedupKey }));
       const result = await runEmailExportRequest(
-        { folder, days, limit, subfolders, saveImages, enableOcr, dedupKeys },
+        { ...loadedQuery, saveImages, enableOcr, dedupKeys, ...(items.length <= 2000 ? { items } : {}) },
         (type, evt) => {
           if (type === "start") {
             lastProgress = { ...lastProgress, total: evt.total ?? dedupKeys.length };
@@ -386,7 +474,13 @@ export function createOutlookController({
         const savedRel = exportedByKey[msg.dedupKey];
         if (savedRel) {
           msg.alreadyExported = true;
-          msg.exportedFile = savedRel.split("/").pop();
+          const lastSlash = savedRel.lastIndexOf("/");
+          if (lastSlash > 0) {
+            msg.outputRelDir = savedRel.slice(0, lastSlash);
+            msg.exportedFile = savedRel.slice(lastSlash + 1);
+          } else {
+            msg.exportedFile = savedRel;
+          }
         }
       }
       state.emailSelected.clear();
@@ -413,14 +507,38 @@ export function createOutlookController({
 
   function bindEvents() {
     $("email-refresh-folders-btn").addEventListener("click", () => void loadOutlookFolders());
-    $("email-folder-select").addEventListener("change", updateEmailControls);
+    for (const [id, event, field, property] of [
+      ["email-folder-search", "input", "emailFolderQuery", "value"],
+      ["email-folder-sort", "change", "emailFolderSort", "value"],
+      ["email-folder-hide-empty-checkbox", "change", "emailFolderHideEmpty", "checked"],
+    ]) {
+      $(id).addEventListener(event, () => {
+        state[field] = $(id)[property];
+        renderEmailFolderOptions();
+      });
+    }
+    $("email-folder-select-visible-btn").addEventListener("click", () => {
+      for (const folder of visibleFolders) state.emailSelectedFolders.add(folder.fullPath);
+      renderEmailFolderOptions();
+    });
+    $("email-folder-clear-btn").addEventListener("click", () => {
+      state.emailSelectedFolders.clear();
+      renderEmailFolderOptions();
+    });
     $("email-query-form").addEventListener("submit", event => void loadOutlookMessages(event));
+    $("email-message-filter").addEventListener("input", () => {
+      state.emailMessageFilter = $("email-message-filter").value;
+      renderEmailMessageList();
+    });
     $("email-select-new-btn").addEventListener("click", () => {
-      state.emailSelected = new Set(state.emailMessages.filter(m => !m.alreadyExported).map(m => m.dedupKey));
+      for (const msg of visibleMessages) {
+        if (msg.alreadyExported) state.emailSelected.delete(msg.dedupKey);
+        else state.emailSelected.add(msg.dedupKey);
+      }
       renderEmailMessageList();
     });
     $("email-select-all-btn").addEventListener("click", () => {
-      state.emailSelected = new Set(state.emailMessages.map(m => m.dedupKey));
+      for (const msg of visibleMessages) state.emailSelected.add(msg.dedupKey);
       renderEmailMessageList();
     });
     $("email-clear-selection-btn").addEventListener("click", () => {

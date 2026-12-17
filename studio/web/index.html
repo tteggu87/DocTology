@@ -303,12 +303,26 @@
             <div class="card-header">
               <h3>폴더 및 기간 선택</h3>
             </div>
-            <div class="email-query-grid">
-              <label class="email-field email-field-folder">Outlook 폴더
-                <select id="email-folder-select" aria-label="Outlook 폴더 선택" disabled>
-                  <option value="">폴더를 불러오는 중…</option>
+            <div class="email-folder-picker">
+              <div class="email-folder-toolbar">
+                <input id="email-folder-search" type="search" placeholder="폴더 이름·경로 검색…" aria-label="Outlook 폴더 검색" disabled />
+                <select id="email-folder-sort" aria-label="폴더 정렬" disabled>
+                  <option value="tree">기본 순서 (계층)</option>
+                  <option value="count">메일 많은 순</option>
+                  <option value="unread">안 읽은 메일 순</option>
+                  <option value="name">이름순</option>
+                  <option value="selected">선택한 폴더 먼저</option>
                 </select>
-              </label>
+              </div>
+              <div class="email-folder-actions">
+                <button id="email-folder-select-visible-btn" class="btn-sm" type="button" disabled>표시된 폴더 선택</button>
+                <button id="email-folder-clear-btn" class="btn-sm" type="button" disabled>선택 해제</button>
+                <label class="checkbox-label"><input id="email-folder-hide-empty-checkbox" type="checkbox" disabled /> 빈 폴더 숨기기</label>
+                <output id="email-folder-selected-count">0개 폴더 선택</output>
+              </div>
+              <div id="email-folder-list" class="email-folder-list" role="group" aria-label="Outlook 폴더 목록"></div>
+            </div>
+            <div class="email-query-grid">
               <label class="email-field">조회 기간
                 <select id="email-days-select" aria-label="조회 기간">
                   <option value="7">최근 7일</option>
@@ -327,8 +341,6 @@
                   <option value="all">무제한 (전체)</option>
                 </select>
               </label>
-            </div>
-            <div class="email-query-foot">
               <label class="checkbox-label">
                 <input id="email-subfolders-checkbox" type="checkbox" />
                 하위 폴더 포함
@@ -340,9 +352,13 @@
           <section id="email-list-card" class="card email-list-card">
             <div class="card-header">
               <h3>메일 선택</h3>
-              <span id="email-dest-label" class="doc-meta">저장 위치 · raw/outlook/</span>
+              <div class="email-query-meta doc-meta">
+                <span id="email-query-timing" role="status"></span>
+                <span id="email-dest-label">저장 위치 · raw/outlook/</span>
+              </div>
             </div>
-            <div class="bulk-select-bar" role="group" aria-label="메일 일괄 선택">
+            <input id="email-message-filter" type="search" placeholder="제목·발신자·폴더 필터…" aria-label="불러온 메일 필터" disabled />
+            <div class="bulk-select-bar" role="group" aria-label="표시된 메일 일괄 선택">
               <button id="email-select-new-btn" class="btn-sm" type="button" disabled>새 메일만 선택</button>
               <button id="email-select-all-btn" class="btn-sm" type="button" disabled>전체 선택</button>
               <button id="email-clear-selection-btn" class="btn-sm" type="button" disabled>해제</button>

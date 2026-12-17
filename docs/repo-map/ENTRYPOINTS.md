@@ -1,15 +1,15 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-16
+last_updated: 2026-12-17
 superseded_by: N/A
 ---
 
 # Entrypoints
 
-- [Classic Outlook import](../../studio/core/outlook_mail.py) is available both inside Studio v2's **이메일** tab (`/api/v2/outlook/{status,folders,messages,export,export/stream}`) and via the [CLI wrapper](../../scripts/outlook_to_markdown.py) (`folders`, `export --folder <path> --out <workspace>/raw/outlook`). The [Windows instructions](../../studio/README.md) describe date filters, image handling and retry behavior.
+- [Classic Outlook import](../../studio/core/outlook_mail.py) is available both inside Studio v2's **이메일** tab (`/api/v2/outlook/{status,folders,messages,export,export/stream}`, accepting multi-folder `folders` and direct-reference `items` as well as legacy single `folder`) and via the [CLI wrapper](../../scripts/outlook_to_markdown.py) (`folders`, `export --folder <path> --out <workspace>/raw/outlook`). The [Windows instructions](../../studio/README.md#outlook-이메일-가져오기) describe multi-folder selection, date filters, image handling, and fallback behavior.
 
-- Studio Outlook export refreshes the [raw FTS index and any configured secondary vectors](../../studio/api/intake.py) after writing Markdown. The response reports index errors separately from the saved mail result.
+- Studio Outlook export refreshes the [raw FTS index and any configured secondary vectors](../../studio/api/intake.py) once per batch when at least one new Markdown file is written. The response reports index errors separately from the saved mail result.
 
 - [Studio-v2.bat](../../Studio-v2.bat) starts the [source launcher](../../scripts/run_studio.py) on a free port. The [browser](../../studio/web/app.js) starts with `GET /api/v2/session` and supports older servers through health and graph discovery. [Windows startup verification](../../.github/workflows/studio-windows-startup.yml) drives the actual BAT and Edge.
 

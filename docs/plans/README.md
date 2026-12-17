@@ -12,3 +12,4 @@ Use this directory for real multi-stage work. Do not create placeholder plans.
 - [Studio v2 전용 멀티모달 LLM OCR 연동 계획](2026-12-15-studio-v2-vision-llm-ocr.md) (completed)
 - [Repo Docs 계층형 CLI와 기능별 검증 설계](2026-12-15-repo-docs-pstack-cli-and-slim-agents.md) (completed)
 - [Repo Docs CLI 회귀 대조·누락 검토·검증 교훈 확장 계획](2026-12-16-repo-docs-harness-regression-gaps-and-lessons.md) (completed)
+- [Studio v2 Outlook 다중 폴더 선택 및 불러오기·저장 성능 최적화 계획](2026-12-17-studio-v2-outlook-multifolder-and-optimization.md) (completed)

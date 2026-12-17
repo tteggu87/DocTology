@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-16
+last_updated: 2026-12-17
 superseded_by: N/A
 ---
 
@@ -60,7 +60,32 @@ and a workflow snippet when preserving an existing `AGENTS.md`. See the
 - `tests/test_studio_v2_raw_refresh.py`
 - `wiki/_meta/log.md`
 
-## Changed
+## Studio v2 Outlook multi-folder import
+
+Added multi-folder search, sorting, and selection to the [Outlook tab](../studio/web/outlook.js), backed by UTC MAPI table previews, direct item lookup with folder-scan fallback, and stamp-verified destination indexes. See [the implementation plan and verification record](plans/2026-12-17-studio-v2-outlook-multifolder-and-optimization.md), [user usage](../studio/README.md#outlook-이메일-가져오기), and [data flow](repo-map/DATA_FLOW.md).
+
+### Changed files (Studio v2 Outlook multi-folder import)
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/plans/2026-12-17-studio-v2-outlook-multifolder-and-optimization.md`
+- `docs/plans/README.md`
+- `docs/repo-map/DATA_FLOW.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `studio/README.md`
+- `studio/api/routes_outlook.py`
+- `studio/core/outlook_mail.py`
+- `studio/web/app.js`
+- `studio/web/index.html`
+- `studio/web/outlook.js`
+- `studio/web/styles.css`
+- `tests/studio_outlook_frontend.mjs`
+- `tests/test_outlook_to_markdown.py`
+- `tests/test_studio_v2_outlook_tab.py`
+- `wiki/_meta/log.md`
+
+## Studio v2 ingest prompt cache files
 
 - `docs/CURRENT_STATE.md`
 - `docs/IMPACT_SUMMARY.md`

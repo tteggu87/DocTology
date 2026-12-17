@@ -4,9 +4,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -25,6 +28,11 @@ from tests.test_outlook_to_markdown import (
 
 
 class TestStudioV2OutlookTab(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_outlook_frontend_controller_and_csp(self):
+        root = Path(__file__).resolve().parents[1]
+        subprocess.run(["node", "tests/studio_outlook_frontend.mjs"], cwd=root, check=True)
+
     def _fixture_stores(self) -> list[_FakeFolder]:
         now = datetime.now(timezone.utc)
         m1 = _FakeMailItem(
@@ -55,7 +63,9 @@ class TestStudioV2OutlookTab(unittest.TestCase):
         store = _FakeFolder("user@company.com", store_id="STORE-TAB", subfolders=[inbox])
         return [store]
 
-    def _start_server(self, root: Path, *, mode: str = "wiki", fake_com: _FakePythonCom | None = None):
+    def _start_server(
+        self, root: Path, *, mode: str = "wiki", fake_com: _FakePythonCom | None = None, outlook_app=None,
+    ):
         stores = self._fixture_stores()
         com = fake_com or _FakePythonCom()
         app = StudioServerApp(
@@ -64,7 +74,7 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             llm=CallableLLMClient(lambda _: "ok"),
             outlook_factory=lambda: OutlookMailService(
                 coinitialize=True,
-                app_factory=lambda: _FakeOutlookApp(stores),
+                app_factory=lambda: outlook_app if outlook_app is not None else _FakeOutlookApp(stores),
                 pythoncom_module=com,
             ),
         )
@@ -109,7 +119,7 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             with urlopen(base, timeout=5) as resp:
                 html = resp.read().decode("utf-8")
             for marker in (
-                "tab-email", "view-email", "email-folder-select", "email-days-select",
+                "tab-email", "view-email", "email-folder-list", "email-folder-search", "email-days-select",
                 "email-message-list", "email-export-btn", "email-export-wiki-btn",
                 "email-export-progress-wrap", "email-export-progress-bar", "email-export-progress-eta",
             ):
@@ -258,6 +268,154 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             done_payload = events[-1][1]
             self.assertEqual((done_payload["exported"], done_payload["imagesSaved"]), (2, 1))
             self.assertEqual(len(done_payload["exportedPaths"]), 2)
+
+    def test_multi_folder_preview_and_direct_stream_with_prechecked_skip(self):
+        now = datetime.now(timezone.utc)
+        old = _FakeMailItem(entry_id="A", store_id="S", subject="first", received=now - timedelta(days=1))
+        newest = _FakeMailItem(entry_id="B", store_id="S", subject="newest", received=now)
+        other = _FakeMailItem(entry_id="C", store_id="S", subject="other", received=now - timedelta(minutes=30))
+        child = _FakeFolder("Child", store_id="S", items=[newest])
+        inbox = _FakeFolder("Inbox", store_id="S", items=[old], subfolders=[child])
+        sent = _FakeFolder("Sent", store_id="S", items=[other])
+        outlook_app = _FakeOutlookApp([_FakeFolder("Account", store_id="S", subfolders=[inbox, sent])])
+        by_id = {msg.EntryID: msg for msg in (old, newest, other)}
+        lookup = Mock(side_effect=lambda entry, store: by_id[entry])
+        outlook_app._ns.GetItemFromID = lookup
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "wiki").mkdir()
+        app, base, _ = self._start_server(root, outlook_app=outlook_app)
+        folder_body = {
+            "folders": ["Account/Inbox/Child", "Account/Inbox", "account/INBOX", "Account/Sent"],
+            "limit": 2, "subfolders": True, "expectedRoot": str(root),
+        }
+        code, preview = self._post(f"{base}/api/v2/outlook/messages", app.token, folder_body)
+        self.assertEqual(code, 200)
+        self.assertEqual(preview["folders"], ["Account/Inbox", "Account/Sent"])
+        self.assertEqual(preview["outputRelDir"], "raw/outlook")
+        self.assertEqual(preview["outputRelDirs"]["Account/Inbox/Child"], "raw/outlook/Inbox_Child")
+        self.assertEqual([msg["entryId"] for msg in preview["messages"]], ["B", "C"])
+        self.assertEqual(preview["timings"]["mode"], "items")
+        items = [{key: msg[key] for key in ("entryId", "storeId", "folderPath", "dedupKey")}
+                 for msg in preview["messages"]]
+
+        with patch("studio.api.routes_outlook._refresh_after_intake") as refresh:
+            code, saved = self._post(f"{base}/api/v2/outlook/export", app.token,
+                                     {"items": items[:1], "expectedRoot": str(root)})
+            self.assertEqual(code, 200)
+            self.assertTrue(saved["exportedPaths"][0].startswith("raw/outlook/Inbox_Child/"))
+        refresh.assert_called_once()
+        lookup.assert_called_once_with("B", "S")
+        lookup.reset_mock()
+
+        req = Request(
+            f"{base}/api/v2/outlook/export/stream",
+            data=json.dumps({**folder_body, "items": items}).encode(),
+            headers={"X-Studio-Token": app.token, "Content-Type": "application/json"},
+        )
+        with patch("studio.api.routes_outlook._refresh_after_intake") as refresh, \
+                patch.object(app, "invalidate_raw_board_cache", wraps=app.invalidate_raw_board_cache) as invalidate, \
+                patch.object(OutlookMailService, "iter_messages", side_effect=AssertionError("unexpected scan")), \
+                urlopen(req, timeout=10) as resp:
+            frames = [frame.splitlines() for frame in resp.read().decode().strip().split("\n\n")]
+        events = [(frame[0].split(": ", 1)[1], json.loads(frame[1].split(": ", 1)[1])) for frame in frames]
+        self.assertEqual([name for name, _ in events], ["start", "progress", "progress", "phase", "done"])
+        self.assertEqual([(event["processed"], event["skipped"], event["exported"]) for _, event in events[1:3]],
+                         [(1, 1, 0), (2, 1, 1)])
+        result = events[-1][1]
+        self.assertEqual((result["scanned"], result["skipped"], result["exported"]), (2, 1, 1))
+        self.assertTrue(result["exportedByKey"][items[1]["dedupKey"]].startswith("raw/outlook/Sent/"))
+        lookup.assert_has_calls([call("C", "S")])
+        self.assertEqual(lookup.call_count, 1)
+        refresh.assert_called_once()
+        invalidate.assert_called_once()
+
+    def test_refs_fall_back_to_folder_scans_and_legacy_skip_preserves_destination(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "wiki").mkdir()
+        app, base, _ = self._start_server(root)
+        folder = "user@company.com/받은 편지함"
+        code, saved = self._post(f"{base}/api/v2/outlook/export", app.token, {
+            "items": [{"entryId": "TAB-001", "storeId": "STORE-TAB", "folderPath": folder}],
+            "folder": folder, "targetSubdir": "custom", "expectedRoot": str(root),
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(saved["exported"], 1)
+        self.assertTrue(saved["exportedPaths"][0].startswith("raw/outlook/custom/"))
+
+        with patch.object(OutlookMailService, "_extract_mail_item", side_effect=AssertionError("already exported")):
+            code, saved = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                "folder": folder, "dedupKeys": ["TAB-001"], "targetSubdir": "custom", "expectedRoot": str(root),
+            })
+        self.assertEqual(code, 200)
+        self.assertEqual((saved["scanned"], saved["skipped"], saved["failed"]), (1, 1, 0))
+
+        for suffix, payload in [
+            ("messages", {"folder": folder, "folders": []}),
+            ("messages", {"folders": [folder, "Other"], "targetSubdir": "custom"}),
+            ("export", {"items": [{"entryId": "A", "storeId": 1, "folderPath": folder}]}),
+            ("export", {"items": [{"entryId": "A", "storeId": "", "folderPath": folder}] * 2001}),
+        ]:
+            with self.subTest(suffix=suffix):
+                code, _ = self._post(f"{base}/api/v2/outlook/{suffix}", app.token,
+                                     {**payload, "expectedRoot": str(root)})
+                self.assertEqual(code, 400)
+
+    def test_direct_not_implemented_fallback_and_legacy_parent_subdir_compatibility(self):
+        now = datetime.now(timezone.utc)
+        first = _FakeMailItem(entry_id="M1", store_id="S", subject="first", received=now)
+        second = _FakeMailItem(entry_id="M2", store_id="S", subject="second", received=now - timedelta(minutes=5))
+        child_msg = _FakeMailItem(entry_id="C1", store_id="S", subject="legacy-child", received=now - timedelta(minutes=10))
+        child = _FakeFolder("Child", store_id="S", items=[child_msg])
+        inbox = _FakeFolder("Inbox", store_id="S", items=[first, second], subfolders=[child])
+        outlook_app = _FakeOutlookApp([_FakeFolder("Account", store_id="S", subfolders=[inbox])])
+        # 1st ref succeeds via GetItemFromID, 2nd raises NotImplementedError -> only M2 falls back to folder scan.
+        outlook_app._ns.GetItemFromID = Mock(side_effect=[first, NotImplementedError("provider rejects item")])
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "wiki").mkdir()
+        app, base, _ = self._start_server(root, outlook_app=outlook_app)
+
+        code, saved = self._post(f"{base}/api/v2/outlook/export", app.token, {
+            "items": [
+                {"entryId": "M1", "storeId": "S", "folderPath": "Account/Inbox"},
+                {"entryId": "M2", "storeId": "S", "folderPath": "Account/Inbox"},
+            ],
+            "expectedRoot": str(root),
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual((saved["exported"], saved["failed"]), (2, 0))
+
+        # Legacy single-folder export with subfolders=True writes child mail into parent dir (raw/outlook/Inbox/).
+        outlook_app._ns.GetItemFromID = None
+        code, legacy = self._post(f"{base}/api/v2/outlook/export", app.token, {
+            "folder": "Account/Inbox",
+            "subfolders": True,
+            "dedupKeys": ["C1"],
+            "expectedRoot": str(root),
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(legacy["exported"], 1)
+        self.assertTrue(legacy["exportedPaths"][0].startswith("raw/outlook/Inbox/"))
+
+        # Multi-folder preview and export recognize the legacy parent export and do not duplicate it into Inbox_Child/.
+        code, preview = self._post(f"{base}/api/v2/outlook/messages", app.token, {
+            "folders": ["Account/Inbox"],
+            "subfolders": True,
+            "expectedRoot": str(root),
+        })
+        self.assertEqual(code, 200)
+        child_preview = next(m for m in preview["messages"] if m["entryId"] == "C1")
+        self.assertTrue(child_preview["alreadyExported"])
+        self.assertEqual(child_preview["outputRelDir"], "raw/outlook/Inbox")
+
+        code, reexport = self._post(f"{base}/api/v2/outlook/export", app.token, {
+            "items": [{"entryId": "C1", "storeId": "S", "folderPath": "Account/Inbox/Child"}],
+            "expectedRoot": str(root),
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual((reexport["exported"], reexport["skipped"]), (0, 1))
+        self.assertFalse((root / "raw" / "outlook" / "Inbox_Child").exists())
 
     def test_outlook_unlimited_messages_fetches_past_500_and_exports_tail(self) -> None:
         now = datetime.now(timezone.utc)

@@ -1,11 +1,20 @@
 """HTTP/SSE route handlers for Classic Outlook email browsing and export."""
 from __future__ import annotations
 
+from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from studio.api.intake import _bool_option, _intake_segment, _refresh_after_intake
-from studio.core.outlook_mail import export_messages_to_raw, target_subdir_for_folder
+from studio.core.outlook_mail import (
+    EmailMessage,
+    ExportResult,
+    _dedup_key_for,
+    dedupe_folder_paths,
+    export_messages_to_raw,
+    load_destination_index,
+    target_subdir_for_folder,
+)
 
 if TYPE_CHECKING:
     from studio.api.server import StudioServerApp
@@ -49,184 +58,369 @@ def handle_outlook_get(handler: Any, app: "StudioServerApp", route: str) -> bool
     return False
 
 
-def handle_outlook_post(handler: Any, app: "StudioServerApp", route: str) -> bool:
-    if route == "/api/v2/outlook/messages":
-        body = handler._read_json_body()
-        if body is None:
-            return True
-        folder = body.get("folder")
-        if not isinstance(folder, str) or not folder.strip():
-            handler._send_json({"error": "folder is required"}, code=400)
-            return True
-        days = body.get("days")
-        if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0 or days > 36500):
-            handler._send_json({"error": "days must be a non-negative integer or null"}, code=400)
-            return True
-        limit = body.get("limit", 100)
-        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
-            handler._send_json({"error": "limit must be a positive integer or null"}, code=400)
-            return True
-        try:
-            subfolders = _bool_option(body, "subfolders", default=False)
-            subdir_override = body.get("targetSubdir", "")
-            if not isinstance(subdir_override, str):
-                raise ValueError("targetSubdir must be a string")
-            dest_dir, rel_dir = _outlook_destination(app.workspace_root, folder, subdir_override)
-        except ValueError as exc:
-            handler._send_json({"error": str(exc)}, code=400)
-            return True
-        try:
-            with app._outlook_lock, app.create_outlook_service() as svc:
-                previews = svc.list_message_previews(
-                    folder,
-                    since_days=days,
-                    limit=limit,
-                    include_subfolders=subfolders,
-                    existing_dir=dest_dir,
-                )
-                fetch_errors = list(svc.fetch_errors)
-        except FileNotFoundError as exc:
-            handler._send_json({"error": str(exc)}, code=404)
-            return True
-        except RuntimeError as exc:
-            handler._send_json({"error": str(exc)}, code=503)
-            return True
-        except ValueError as exc:
-            handler._send_json({"error": str(exc)}, code=400)
-            return True
-        handler._send_json(
-            {
-                "folder": folder,
-                "outputRelDir": rel_dir,
-                "messages": previews,
-                "errors": fetch_errors,
-            }
-        )
-        return True
+def _folder_paths(body: dict, *, required: bool = True) -> list[str]:
+    if "folders" in body:
+        folders = body["folders"]
+        if not isinstance(folders, list) or not folders or not all(
+            isinstance(folder, str) and folder.strip() for folder in folders
+        ):
+            raise ValueError("folders must be a non-empty list of strings")
+        return dedupe_folder_paths(folders)
+    folder = body.get("folder")
+    if folder is None and not required:
+        return []
+    if not isinstance(folder, str) or not folder.strip():
+        raise ValueError("folder is required")
+    return dedupe_folder_paths([folder])
 
-    if route in {"/api/v2/outlook/export", "/api/v2/outlook/export/stream"}:
-        stream_mode = route.endswith("/stream")
-        body = handler._read_json_body()
-        if body is None:
-            return True
-        if app.mode != "wiki":
-            handler._send_json({"error": "Outlook export is disabled in read-only/project mode"}, code=403)
-            return True
-        folder = body.get("folder")
-        if not isinstance(folder, str) or not folder.strip():
-            handler._send_json({"error": "folder is required"}, code=400)
-            return True
-        days = body.get("days")
-        if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0 or days > 36500):
-            handler._send_json({"error": "days must be a non-negative integer or null"}, code=400)
-            return True
-        limit = body.get("limit")
-        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 2000):
-            handler._send_json({"error": "limit must be between 1 and 2000"}, code=400)
-            return True
-        dedup_keys_raw = body.get("dedupKeys")
-        dedup_keys: set[str] | None = None
-        if dedup_keys_raw is not None:
-            if not isinstance(dedup_keys_raw, list) or not all(isinstance(k, str) and k.strip() for k in dedup_keys_raw):
-                handler._send_json({"error": "dedupKeys must be a list of strings"}, code=400)
-                return True
-            dedup_keys = {k.strip() for k in dedup_keys_raw}
-        min_img = body.get("minImageBytes", 1024)
-        if isinstance(min_img, bool) or not isinstance(min_img, int) or not 0 <= min_img <= 5_000_000:
-            handler._send_json({"error": "minImageBytes must be between 0 and 5000000"}, code=400)
-            return True
-        try:
-            subfolders = _bool_option(body, "subfolders", default=False)
-            save_images = _bool_option(body, "saveImages", default=True)
-            enable_ocr = _bool_option(body, "enableOcr", default=False)
-            subdir_override = body.get("targetSubdir", "")
-            if not isinstance(subdir_override, str):
-                raise ValueError("targetSubdir must be a string")
-            dest_dir, rel_dir = _outlook_destination(app.workspace_root, folder, subdir_override)
-        except ValueError as exc:
-            handler._send_json({"error": str(exc)}, code=400)
-            return True
 
-        expected_total = len(dedup_keys) if dedup_keys is not None else limit
+def _item_refs(body: dict) -> list[dict[str, str]] | None:
+    if "items" not in body:
+        return None
+    items = body["items"]
+    if not isinstance(items, list) or not 1 <= len(items) <= 2000:
+        raise ValueError("items must be a list of 1 to 2000 Outlook item references")
+    refs = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Each Outlook item must be an object")
+        entry_id, store_id, path = (item.get(key) for key in ("entryId", "storeId", "folderPath"))
+        if not isinstance(store_id, str) or not all(
+            isinstance(value, str) and value.strip() for value in (entry_id, path)
+        ):
+            raise ValueError("items require non-empty entryId and folderPath, and a string storeId")
+        if "dedupKey" in item and (not isinstance(item["dedupKey"], str) or not item["dedupKey"].strip()):
+            raise ValueError("dedupKey must be a non-empty string")
+        refs.append({"entryId": entry_id.strip(), "storeId": store_id.strip(),
+                     "folderPath": dedupe_folder_paths([path])[0]})
+    return refs
+
+
+def _target_override(body: dict, folders: list[str]) -> str:
+    override = body.get("targetSubdir", "")
+    if not isinstance(override, str):
+        raise ValueError("targetSubdir must be a string")
+    if override.strip() and (len(folders) > 1 or isinstance(body.get("folders"), list) and len(body["folders"]) > 1):
+        raise ValueError("targetSubdir is only supported for a single folder")
+    return override.strip()
+
+
+def _query_options(body: dict, *, export: bool = False) -> dict[str, Any]:
+    days = body.get("days")
+    if days is not None and (type(days) is not int or not 0 <= days <= 36500):
+        raise ValueError("days must be a non-negative integer or null")
+    limit = body.get("limit", None if export else 100)
+    if limit is not None:
+        if export and (type(limit) is not int or not 1 <= limit <= 2000):
+            raise ValueError("limit must be between 1 and 2000")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer or null")
+    return {"since_days": days, "limit": limit, "include_subfolders": _bool_option(body, "subfolders", default=False)}
+
+
+def _preview_messages(body: dict, app: "StudioServerApp") -> dict[str, Any]:
+    folders = _folder_paths(body)
+    query = _query_options(body)
+    override = _target_override(body, folders)
+    folders = dedupe_folder_paths(folders, include_subfolders=query["include_subfolders"])
+    per_folder = "folders" in body and not override
+    destinations = {path: _outlook_destination(app.workspace_root, path, override) for path in folders}
+
+    def resolve(path: str) -> tuple[Path, str]:
+        if path not in destinations:
+            destinations[path] = _outlook_destination(app.workspace_root, path)
+        return destinations[path]
+
+    with app._outlook_lock, app.create_outlook_service() as svc:
+        first_dir, first_rel = destinations[folders[0]]
+        multi_preview = getattr(svc, "list_multi_folder_previews", None)
+        if len(folders) > 1 and not callable(multi_preview):
+            raise RuntimeError("Outlook service does not support multi-folder previews")
+        if callable(multi_preview) and (len(folders) > 1 or per_folder and query["include_subfolders"]):
+            previews = multi_preview(folders, **query, existing_dir_resolver=resolve)
+        else:
+            previews = svc.list_message_previews(folders[0], **query, existing_dir=first_dir)
+            for preview in previews:
+                preview["outputRelDir"] = first_rel
+        return {
+            "folder": folders[0],
+            "folders": folders,
+            "outputRelDir": first_rel if len(folders) == 1 else "raw/outlook",
+            "outputRelDirs": {path: rel for path, (_, rel) in destinations.items()},
+            "messages": previews,
+            "errors": list(svc.fetch_errors),
+            "timings": getattr(svc, "last_preview_meta", {}),
+        }
+
+
+def _ref_keys(ref: dict[str, str]) -> tuple[str, str]:
+    return _dedup_key_for(ref["storeId"], ref["entryId"]), f'legacy:{ref["entryId"]}'
+
+
+def _export_batches(
+    handler: Any, app: "StudioServerApp", body: dict, *, stream_mode: bool,
+) -> None:
+    refs = _item_refs(body)
+    folders = _folder_paths(body, required=refs is None)
+    query = _query_options(body, export=True)
+    override = _target_override(body, folders or dedupe_folder_paths(ref["folderPath"] for ref in refs or ()))
+    if override and refs and len({ref["folderPath"].casefold() for ref in refs}) > 1:
+        raise ValueError("targetSubdir is only supported for a single folder")
+
+    dedup_keys = body.get("dedupKeys")
+    if dedup_keys is not None:
+        if not isinstance(dedup_keys, list) or not all(isinstance(k, str) and k.strip() for k in dedup_keys):
+            raise ValueError("dedupKeys must be a list of strings")
+        dedup_keys = {key.strip() for key in dedup_keys}
+    min_img = body.get("minImageBytes", 1024)
+    if type(min_img) is not int or not 0 <= min_img <= 5_000_000:
+        raise ValueError("minImageBytes must be between 0 and 5000000")
+    save_images = _bool_option(body, "saveImages", default=True)
+    enable_ocr = _bool_option(body, "enableOcr", default=False)
+    per_folder = "folders" in body and not override
+    folders = dedupe_folder_paths(folders, include_subfolders=query["include_subfolders"])
+    root = app.workspace_root
+    requested_paths = dedupe_folder_paths(ref["folderPath"] for ref in refs) if refs else folders
+    destinations = {path: _outlook_destination(root, path, override) for path in requested_paths}
+    rel_dir = next(iter(destinations.values()))[1] if len(destinations) == 1 else "raw/outlook"
+
+    # A selected reference is authoritative. Date and limit control folder scans.
+    expected_total = len(refs) if refs is not None else len(dedup_keys) if dedup_keys is not None else query["limit"]
+    if not refs and dedup_keys is None and (per_folder and query["include_subfolders"] or len(folders) > 1):
+        expected_total = None
+
+    provider = app.active_ocr_provider() if enable_ocr else None
+    ocr_fn = (lambda path: provider.ocr_image(path)[0]) if provider and provider.identity != "off" else None
+    totals = ExportResult(output_dir=(root / rel_dir).resolve().as_posix()).to_dict()
+    count_fields = ("exported", "skipped", "failed", "imagesSaved")
+    index_errors = []
+    if stream_mode:
+        handler._start_sse()
+        handler._send_sse_event("start", {"total": expected_total, "outputRelDir": rel_dir})
+
+    def emit_progress(info: dict) -> None:
         if stream_mode:
-            handler._start_sse()
-            handler._send_sse_event("start", {"total": expected_total, "outputRelDir": rel_dir})
+            handler._send_sse_event("progress", {**info, "total": expected_total})
 
-        def _emit_progress(info: dict[str, Any]) -> None:
-            if stream_mode:
-                handler._send_sse_event("progress", {**info, "total": expected_total})
+    def fail(error: dict) -> None:
+        totals["failed"] += 1
+        totals["scanned"] += 1
+        totals["errors"].append(error)
+        emit_progress({
+            **{field: totals[field] for field in count_fields},
+            "processed": totals["scanned"], "status": "failed", "subject": error.get("subject", ""),
+        })
 
-        try:
-            with app._outlook_lock, app.create_outlook_service() as svc:
-                stream = svc.iter_messages(
-                    folder,
-                    since_days=days,
-                    limit=limit,
-                    include_subfolders=subfolders,
-                    save_images=save_images,
-                    dedup_keys=dedup_keys,
-                )
-                provider = app.active_ocr_provider() if enable_ocr else None
-                # None preserves the standalone exporter's local OCR fallback.
+    try:
+        with app._outlook_lock, app.create_outlook_service() as svc:
+            grouped: dict[Path, list[tuple[str, dict | None]]] = {}
+            if refs is not None:
+                canonical_paths = {path.casefold(): path for path in destinations}
+                for ref in refs:
+                    path = canonical_paths[ref["folderPath"].casefold()]
+                    grouped.setdefault(destinations[path][0], []).append((path, ref))
+            else:
+                for path in folders:
+                    paths = [path]
+                    if per_folder and query["include_subfolders"] and callable(getattr(svc, "iter_folder_paths", None)):
+                        paths = list(svc.iter_folder_paths(path))
+                    for actual in paths:
+                        if actual not in destinations:
+                            destinations[actual] = _outlook_destination(root, actual)
+                        grouped.setdefault(destinations[actual][0], []).append((actual, None))
+
+            parent_index_cache: dict[Path, set[str]] = {}
+
+            def legacy_parent_keys(paths_in_group: Iterable[str], dest_dir: Path) -> set[str]:
+                if override:
+                    return set()
+                keys: set[str] = set()
+                seen_dirs: set[Path] = {dest_dir.resolve()}
+                for folder_path in paths_in_group:
+                    parts = folder_path.split("/")
+                    # Check ancestor folders within the same store (skip bare store root).
+                    for depth in range(2, len(parts)):
+                        ancestor = "/".join(parts[:depth])
+                        try:
+                            anc_dir, _ = _outlook_destination(root, ancestor)
+                        except ValueError:
+                            continue
+                        resolved_anc = anc_dir.resolve()
+                        if resolved_anc in seen_dirs or not anc_dir.exists():
+                            continue
+                        seen_dirs.add(resolved_anc)
+                        if resolved_anc not in parent_index_cache:
+                            try:
+                                parent_index_cache[resolved_anc] = set(load_destination_index(anc_dir))
+                            except (OSError, ValueError):
+                                parent_index_cache[resolved_anc] = set()
+                        keys.update(parent_index_cache[resolved_anc])
+                return keys
+
+            def export_group(dest_dir: Path, selections: list[tuple[str, dict | None]]) -> None:
+                index = load_destination_index(dest_dir)
+                skip_keys = set(index) | legacy_parent_keys((path for path, _ in selections), dest_dir)
+                options = {"save_images": save_images, "min_image_bytes": min_img, "skip_dedup_keys": skip_keys}
+                pre_skipped = 0
+                current = dict.fromkeys((*count_fields, "processed"), 0)
+                fetch_errors: list[dict] = []
+
+                def progress(info: dict) -> None:
+                    current.update(info)
+                    emit_progress({
+                        **info, **{field: totals[field] + info[field] for field in count_fields},
+                        "processed": totals["scanned"] + info["processed"] + pre_skipped,
+                        "skipped": totals["skipped"] + info["skipped"] + pre_skipped,
+                    })
+
+                def skip(_entry_id: str, _store_id: str) -> None:
+                    nonlocal pre_skipped
+                    pre_skipped += 1
+                    progress({**current, "status": "skipped", "subject": ""})
+
+                def messages() -> Iterator[EmailMessage]:
+                    pending: dict[str, list[dict]] = {}
+                    direct = getattr(svc, "iter_messages_by_refs", None)
+                    if refs is not None:
+                        for path, ref in selections:
+                            if any(key in skip_keys for key in _ref_keys(ref)):
+                                skip(ref["entryId"], ref["storeId"])
+                            else:
+                                pending.setdefault(path, []).append(ref)
+                        if not pending:
+                            return
+                        if callable(direct):
+                            handled: set[str] = set()
+
+                            def direct_skip(entry_id: str, store_id: str) -> None:
+                                handled.update((entry_id, _dedup_key_for(store_id, entry_id)))
+                                skip(entry_id, store_id)
+
+                            try:
+                                for msg in direct(chain.from_iterable(pending.values()), **options, on_skip=direct_skip):
+                                    handled.update((msg.entry_id, msg.dedup_key))
+                                    yield msg
+                            except NotImplementedError:
+                                fetch_errors.extend(svc.fetch_errors)
+                                remaining: dict[str, list[dict]] = {}
+                                for path, group_refs in pending.items():
+                                    unhandled = [
+                                        ref for ref in group_refs
+                                        if not ({ref["entryId"], _ref_keys(ref)[0]} & handled)
+                                    ]
+                                    if unhandled:
+                                        remaining[path] = unhandled
+                                pending = remaining
+                                if not pending:
+                                    return
+                            else:
+                                fetch_errors.extend(svc.fetch_errors)
+                                return
+                    for path in pending if refs is not None else (path for path, _ in selections):
+                        scan_query = dict(query)
+                        keys = dedup_keys
+                        if refs is not None:
+                            scan_query = {"include_subfolders": False}
+                            keys = {_ref_keys(ref)[0] if ref["storeId"] else ref["entryId"] for ref in pending[path]}
+                        elif per_folder and callable(getattr(svc, "iter_folder_paths", None)):
+                            scan_query["include_subfolders"] = False
+                        found: set[str] = set()
+
+                        def scan_skip(entry_id: str, store_id: str) -> None:
+                            found.update((entry_id, _dedup_key_for(store_id, entry_id)))
+                            skip(entry_id, store_id)
+
+                        try:
+                            for msg in svc.iter_messages(path, **scan_query, **options, dedup_keys=keys, on_skip=scan_skip):
+                                found.update((msg.entry_id, msg.dedup_key))
+                                yield msg
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            if len(requested_paths) == 1 and not current["processed"] and not pre_skipped:
+                                raise
+                            fetch_errors.append({"folder": path, "error": str(exc)})
+                            continue
+                        fetch_errors.extend(svc.fetch_errors)
+                        if refs is not None:
+                            errored = {err.get("entryId") for err in svc.fetch_errors}
+                            for ref in pending[path]:
+                                key = _ref_keys(ref)[0] if ref["storeId"] else ref["entryId"]
+                                if key not in found and ref["entryId"] not in errored:
+                                    fetch_errors.append({
+                                        "entryId": ref["entryId"], "folder": path, "error": "Outlook item not found",
+                                    })
+
                 result = export_messages_to_raw(
-                    stream,
-                    dest_dir,
-                    save_images=save_images,
-                    min_image_bytes=min_img,
-                    enable_ocr=enable_ocr,
-                    ocr_fn=(lambda path: provider.ocr_image(path)[0]) if provider and provider.identity != "off" else None,
-                    on_progress=_emit_progress if stream_mode else None,
-                )
-                fetch_errors = list(svc.fetch_errors)
-        except FileNotFoundError as exc:
-            if stream_mode:
-                handler._send_sse_event("error", {"error": str(exc)})
-            else:
-                handler._send_json({"error": str(exc)}, code=404)
-            return True
-        except RuntimeError as exc:
-            if stream_mode:
-                handler._send_sse_event("error", {"error": str(exc)})
-            else:
-                handler._send_json({"error": str(exc)}, code=503)
-            return True
-        except (OSError, ValueError) as exc:
-            if stream_mode:
-                handler._send_sse_event("error", {"error": str(exc)})
-            else:
-                handler._send_json({"error": str(exc)}, code=400)
-            return True
+                    messages(), dest_dir, save_images=save_images, min_image_bytes=min_img,
+                    enable_ocr=enable_ocr, ocr_fn=ocr_fn,
+                    on_progress=progress, existing_index=index,
+                ).to_dict()
+                for field in count_fields:
+                    totals[field] += result[field]
+                totals["scanned"] += result["scanned"] + pre_skipped
+                totals["skipped"] += pre_skipped
+                totals["errors"].extend(result["errors"])
+                totals["exportedFiles"].extend(result["exportedFiles"])
+                totals["exportedByKey"].update(result["exportedByKey"])
+                if result["indexError"]:
+                    index_errors.append(result["indexError"])
+                for error in fetch_errors:
+                    fail(error)
 
-        payload = result.to_dict()
-        if fetch_errors:
-            payload["scanned"] += len(fetch_errors)
-            payload["failed"] += len(fetch_errors)
-            payload["errors"] = [*payload["errors"], *fetch_errors]
-        resolved_root = app.workspace_root.resolve()
-        exported_rel: list[str] = []
-        for abs_file in payload.get("exportedFiles", []):
-            try:
-                exported_rel.append(Path(abs_file).resolve().relative_to(resolved_root).as_posix())
-            except ValueError:
-                pass
-        exported_rel_by_key: dict[str, str] = {}
-        for dkey, abs_file in (payload.get("exportedByKey") or {}).items():
-            try:
-                exported_rel_by_key[dkey] = Path(abs_file).resolve().relative_to(resolved_root).as_posix()
-            except ValueError:
-                pass
-        payload["outputRelDir"] = rel_dir
-        payload["exportedPaths"] = exported_rel
-        payload["exportedByKey"] = exported_rel_by_key
-        if payload["exported"] > 0:
-            app.invalidate_raw_board_cache()
-            if stream_mode:
-                handler._send_sse_event("phase", {"phase": "indexing", "message": "검색 색인 갱신 중…"})
-            _refresh_after_intake(app.workspace_root, payload)
+            for dest, selections in grouped.items():
+                try:
+                    export_group(dest, selections)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if len(grouped) == 1:
+                        raise
+                    fail({"folder": selections[0][0], "error": str(exc)})
+    except (OSError, RuntimeError, ValueError) as exc:
+        if not stream_mode:
+            raise
+        handler._send_sse_event("error", {"error": str(exc)})
+        return
+
+    resolved_root = root.resolve()
+    def relative(path: str) -> str:
+        resolved = Path(path).resolve()
+        return resolved.relative_to(resolved_root).as_posix() if resolved.is_relative_to(resolved_root) else ""
+
+    totals["outputRelDir"] = rel_dir
+    totals["outputRelDirs"] = {path: rel for path, (_, rel) in destinations.items()}
+    totals["exportedPaths"] = [rel for path in totals["exportedFiles"] if (rel := relative(path))]
+    totals["exportedByKey"] = {
+        key: rel for key, path in totals["exportedByKey"].items() if (rel := relative(path))
+    }
+    totals["indexError"] = "\n".join(index_errors)
+    if totals["exported"] > 0:
+        app.invalidate_raw_board_cache()
         if stream_mode:
-            handler._send_sse_event("done", payload)
-            return True
-        handler._send_json(payload, code=200)
-        return True
+            handler._send_sse_event("phase", {"phase": "indexing", "message": "검색 색인 갱신 중…"})
+        _refresh_after_intake(root, totals)
+    if stream_mode:
+        handler._send_sse_event("done", totals)
+    else:
+        handler._send_json(totals, code=200)
 
-    return False
+
+def handle_outlook_post(handler: Any, app: "StudioServerApp", route: str) -> bool:
+    preview = route == "/api/v2/outlook/messages"
+    if not preview and route not in {"/api/v2/outlook/export", "/api/v2/outlook/export/stream"}:
+        return False
+    body = handler._read_json_body()
+    if body is None:
+        return True
+    if not preview and app.mode != "wiki":
+        handler._send_json({"error": "Outlook export is disabled in read-only/project mode"}, code=403)
+        return True
+    try:
+        if preview:
+            handler._send_json(_preview_messages(body, app))
+        else:
+            _export_batches(handler, app, body, stream_mode=route.endswith("/stream"))
+    except FileNotFoundError as exc:
+        handler._send_json({"error": str(exc)}, code=404)
+    except RuntimeError as exc:
+        handler._send_json({"error": str(exc)}, code=503)
+    except (OSError, ValueError) as exc:
+        handler._send_json({"error": str(exc)}, code=400)
+    return True

@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-12-14
+last_updated: 2026-12-17
 superseded_by: N/A
 ---
 
@@ -10,6 +10,8 @@ superseded_by: N/A
 [Chat](../../studio/graphs/chat_graph.py) assigns source IDs to the documents actually opened in the current turn. [Citation verification](../../studio/core/citations.py) expands explicit IDs and checks locations against those excerpts. [Conversation storage](../../studio/core/store.py) associates read paths and search metrics with each assistant message separately from verified citations.
 
 [Studio v2](../../studio/README.md) checks the current source path, digest, extraction status and board status before transferring a health finding to the selection. The user starts drafting separately. A stop request waits for active calls and retains completed unit drafts. Resume validates inputs and regenerates merges. A successful publication refreshes any existing health report.
+
+The [Outlook tab](../../studio/web/outlook.js) sends selected folder paths to the [Outlook API](../../studio/api/routes_outlook.py). [MAPI](../../studio/core/outlook_mail.py) reads UTC table rows (`0x0E060040`, `GetNextRow()`, falling back to `Items`) and merges previews by received time while checking both per-folder and legacy parent destination indexes. Export prefers direct `EntryID`/`StoreID` lookup (`GetItemFromID`, falling back to folder scan for unsupported providers or selections over 2,000 items), skips already-exported mail before extraction, and saves Markdown under each source folder's destination in `raw/outlook/`. One SSE stream reports cumulative progress across folders and triggers a single search refresh when at least one new file is written.
 
 `source skill directories -> manage_skills install -> target skill root`
 

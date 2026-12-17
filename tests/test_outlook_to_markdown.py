@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from urllib.parse import quote
 from urllib.request import urlopen
 
@@ -29,6 +29,7 @@ from scripts.outlook_to_markdown import (
 )
 from studio.api.server import StudioServerApp, _build_raw_source_board, create_server
 from studio.core.llm import CallableLLMClient
+from studio.core import outlook_mail
 from studio.core.units import split_source_units
 from studio.graphs.lint_graph import WikiLintGraph
 
@@ -172,6 +173,69 @@ class _FakePythonCom:
 
     def CoUninitialize(self) -> None:
         self.events.append(("uninit", threading.get_ident()))
+
+
+_EXPECTED_TABLE_COLUMNS = (
+    "EntryID",
+    "Subject",
+    "SenderName",
+    "http://schemas.microsoft.com/mapi/proptag/0x0E060040",
+    "MessageClass",
+    "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B",
+    "http://schemas.microsoft.com/mapi/proptag/0x5D01001F",
+    "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F",
+    "http://schemas.microsoft.com/mapi/proptag/0x0C1E001F",
+)
+
+
+class _FakeTableRow:
+    def __init__(self, values: tuple) -> None:
+        self._values = values
+
+    def GetValues(self) -> tuple:
+        return self._values
+
+
+class _FakeTable:
+    """Independent COM Table double exposing GetNextRow() -> Row.GetValues()."""
+
+    def __init__(self, rows: list[tuple]) -> None:
+        self._rows = iter(rows)
+        self._remaining = len(rows)
+        self.Columns = Mock()
+        self.Sort = Mock()
+
+    @property
+    def EndOfTable(self) -> bool:
+        return self._remaining == 0
+
+    def GetNextRow(self) -> _FakeTableRow:
+        self._remaining -= 1
+        return _FakeTableRow(next(self._rows))
+
+
+class _ColumnMajorArrayTable:
+    """Independent COM Table double exposing column-major 2D SAFEARRAY GetArray() only."""
+
+    def __init__(self, rows: list[tuple]) -> None:
+        self._rows = list(rows)
+        self._offset = 0
+        self.Columns = Mock()
+        self.Sort = Mock()
+        self.array_calls: list[int] = []
+
+    @property
+    def EndOfTable(self) -> bool:
+        return self._offset >= len(self._rows)
+
+    def GetArray(self, count: int) -> tuple:
+        self.array_calls.append(count)
+        chunk = self._rows[self._offset : self._offset + count]
+        self._offset += len(chunk)
+        if not chunk:
+            return ()
+        ncols = len(chunk[0])
+        return tuple(tuple(row[c] for row in chunk) for c in range(ncols))
 
 
 class TestOutlookToMarkdown(unittest.TestCase):
@@ -566,6 +630,216 @@ class TestOutlookToMarkdown(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 self.assertIn("image/", resp.headers.get("Content-Type", ""))
                 self.assertTrue(resp.read().startswith(b"\x89PNG"))
+
+    def test_mail_folder_counts_batch_and_fallback(self):
+        inbox = _FakeFolder("Inbox")
+
+        class FastFolder:
+            Name = "Fast"
+            DefaultItemType = 0
+            PropertyAccessor = Mock(GetProperties=Mock(return_value=(31, 4)))
+
+            @property
+            def Items(self):
+                raise AssertionError("Items should not be read")
+
+        fast = FastFolder()
+        calendar = _FakeFolder("Calendar")
+        calendar.DefaultItemType = 1
+        slow = _FakeFolder("Slow", items=[object()], unread=1)
+        slow.PropertyAccessor = Mock(GetProperties=Mock(return_value=(True, -2147221233)))
+        root = _FakeFolder("Store", subfolders=[calendar, inbox, fast, slow])
+        root.DefaultItemType = 1
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([root])) as svc:
+            folders = [folder.to_dict() for folder in svc.list_folders()]
+        self.assertEqual([(f["name"], f["itemCount"], f["unreadCount"], f["depth"]) for f in folders],
+                         [("Inbox", 0, 0, 1), ("Fast", 31, 4, 1), ("Slow", 1, 1, 1)])
+        fast.PropertyAccessor.GetProperties.assert_called_once_with([
+            outlook_mail.PR_CONTENT_COUNT, outlook_mail.PR_CONTENT_UNREAD,
+        ])
+
+    def test_sender_item_properties_and_exchange_cache(self):
+        now = datetime.now(timezone.utc)
+        messages = [_FakeMailItem(entry_id=str(i), store_id="S", subject="mail", received=now) for i in range(4)]
+        messages[0].Sender = Mock(GetExchangeUser=Mock(side_effect=AssertionError("GAL accessed")))
+        messages[0].PropertyAccessor = _FakePropertyAccessor({
+            "http://schemas.microsoft.com/mapi/proptag/0x5D01001F": "direct@x",
+        })
+        # Delegate / SentRepresenting SMTP (0x5D02001F) must NOT overwrite the actual sender's address.
+        messages[1].PropertyAccessor = _FakePropertyAccessor({
+            "http://schemas.microsoft.com/mapi/proptag/0x5D01001F": -2147221233,
+            "http://schemas.microsoft.com/mapi/proptag/0x5D02001F": "delegate-mailbox@x",
+        })
+        messages[1].SenderEmailAddress = "/O=EXCHANGELABS/CN=DELEGATE"
+        messages[1].Sender = Mock(GetExchangeUser=Mock(return_value=_FakeExchangeUser("actual-sender@x")))
+        for item in messages[2:]:
+            item.SenderEmailAddress = "/O=EXCHANGELABS/CN=OTHER"
+        sender = Mock(GetExchangeUser=Mock(return_value=_FakeExchangeUser("gal@x")))
+        messages[2].Sender = messages[3].Sender = sender
+        folder = _FakeFolder("Mail", items=messages)
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([folder])) as svc:
+            rows = svc.list_message_previews("Mail")
+            self.assertEqual([m["senderEmail"] for m in rows], ["direct@x", "actual-sender@x", "gal@x", "gal@x"])
+            self.assertEqual(svc._ex_smtp_cache[messages[3].SenderEmailAddress], "gal@x")
+            list(svc.iter_messages("Mail", save_images=False))
+        sender.GetExchangeUser.assert_called_once_with()
+        messages[0].Sender.GetExchangeUser.assert_not_called()
+
+        sender.GetExchangeUser.side_effect = RuntimeError("offline")
+        sender.PropertyAccessor = _FakePropertyAccessor({})
+        cache = {}
+        self.assertEqual(outlook_mail._resolve_sender_email(messages[2], cache), messages[2].SenderEmailAddress)
+        self.assertEqual(outlook_mail._resolve_sender_email(messages[3], cache), messages[3].SenderEmailAddress)
+        self.assertEqual(sender.GetExchangeUser.call_count, 2)
+
+    def test_table_preview_exact_boundaries_and_provider_fallbacks(self):
+        since = datetime(2026, 3, 8, 1, 30, tzinfo=timezone(timedelta(hours=-8)))
+        until = datetime(2026, 3, 8, 3, 30, tzinfo=timezone(timedelta(hours=-7)))
+
+        def row(entry, received, cls="IPM.Note", has_attach=True):
+            return (entry, entry, "홍길동", received, cls, has_attach, "table@x", "raw@x", "EX")
+
+        rows = [
+            row("too-new", until + timedelta(seconds=1)),
+            row("upper", until, "ipm.note.SMIME", True),
+            row("calendar", until, "IPM.Appointment", True),
+            row("lower", since, "", -2147221233),
+            row("too-old", since - timedelta(seconds=1)),
+        ]
+        table = _FakeTable(rows)
+        fast = _FakeFolder("Fast")
+        del fast.Items
+        fast.GetTable = Mock(return_value=table)
+        slow = _FakeFolder("Slow", items=[
+            _FakeMailItem(entry_id="slow", store_id="STORE-1", subject="slow", received=since,
+                          attachments=[_FakeAttachment("a.png", _PNG_BYTES)]),
+        ])
+        bad_table = _FakeTable(rows)
+        bad_table.Columns.Add.side_effect = RuntimeError("column unavailable")
+        slow.GetTable = Mock(return_value=bad_table)
+        root = _FakeFolder("Account", subfolders=[fast, slow])
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([root])) as svc:
+            with patch.object(outlook_mail, "_load_export_index", return_value={}) as load_index:
+                result = svc.list_multi_folder_previews(
+                    ["Account/Fast", "Account/Slow"], since=since, until=until,
+                    existing_dir_resolver=lambda path: (self.out, "raw/" + path),
+                )
+                load_index.assert_called_once()
+            self.assertEqual(svc.last_preview_meta["mode"], "mixed")
+            self.assertGreaterEqual(svc.last_preview_meta["durationMs"], 0)
+            fast.GetTable.assert_called_once_with()
+            table.Columns.RemoveAll.assert_called_once()
+            self.assertEqual(table.Columns.Add.call_args_list, [call(name) for name in _EXPECTED_TABLE_COLUMNS])
+            table.Sort.assert_called_once_with("http://schemas.microsoft.com/mapi/proptag/0x0E060040", True)
+            self.assertEqual([msg["entryId"] for msg in result], ["upper", "lower", "slow"])
+            self.assertEqual(result[0]["senderEmail"], "table@x")
+            self.assertEqual(result[0]["outputRelDir"], "raw/Account/Fast")
+            self.assertTrue(result[0]["hasAttachments"])
+            self.assertFalse(result[1]["hasAttachments"])
+            self.assertFalse(result[0]["attachmentDetailsAvailable"])
+            self.assertTrue(result[2]["attachmentDetailsAvailable"])
+            self.assertEqual(result[2]["imageCount"], 1)
+
+            # Column-major GetArray() fallback works for 1, 9 (square), and 11 rows.
+            for count in (1, 9, 11):
+                col_rows = [
+                    row(f"cm-{i}", until - timedelta(minutes=i), "IPM.Note", i % 2 == 0)
+                    for i in range(count)
+                ]
+                col_table = _ColumnMajorArrayTable(col_rows)
+                fast.GetTable = Mock(return_value=col_table)
+                got = svc.list_message_previews("Account/Fast", limit=20)
+                self.assertEqual([msg["entryId"] for msg in got], [f"cm-{i}" for i in range(count)])
+                self.assertEqual(svc.last_preview_meta["mode"], "table")
+
+    def test_index_opens_only_unindexed_markdown_and_recovers_replaced_files(self):
+        self.out.mkdir(parents=True)
+        keyed = EmailMessage("indexed", "S", "folder", "indexed")
+        orphan = EmailMessage("orphan", "S", "folder", "orphan")
+        replaced = EmailMessage("replaced", "S", "folder", "replaced")
+        for msg in (keyed, orphan):
+            (self.out / f"{msg.entry_id}.md").write_text(f"---\noutlook_dedup_key: {msg.dedup_key}\n---\nbody")
+        outlook_mail._save_export_index(self.index, {keyed.dedup_key: "indexed.md"})
+        opened = []
+        original_open = Path.open
+
+        def track(path, *args, **kwargs):
+            opened.append(path.name)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", track):
+            index = outlook_mail._load_export_index(self.index, self.out)
+        self.assertEqual(index, {keyed.dedup_key: "indexed.md", orphan.dedup_key: "orphan.md"})
+        self.assertEqual(opened, [self.index.name, "orphan.md"])
+
+        # Replacing an already-indexed filename with a different document invalidates its stamp and recovers the new key.
+        (self.out / "indexed.md").write_text(
+            f"---\noutlook_dedup_key: {replaced.dedup_key}\n---\nreplaced body with longer content"
+        )
+        refreshed = outlook_mail._load_export_index(self.index, self.out)
+        self.assertNotIn(keyed.dedup_key, refreshed)
+        self.assertEqual(refreshed[replaced.dedup_key], "indexed.md")
+        self.assertEqual(refreshed[orphan.dedup_key], "orphan.md")
+
+    def test_extraction_skips_tiny_images_reuses_temp_and_preserves_plain_body(self):
+        now = datetime.now(timezone.utc)
+        tiny = _FakeAttachment("tiny.png", _TINY_PIXEL)
+        tiny.SaveAsFile = Mock(side_effect=AssertionError("tiny image saved"))
+        big = _FakeAttachment("big.png", _PNG_BYTES)
+        paths = []
+        save = big.SaveAsFile
+        big.SaveAsFile = lambda path: (paths.append(Path(path)), save(path))
+
+        class HtmlOnly(_FakeMailItem):
+            def __getattribute__(self, name):
+                if name == "Body":
+                    raise AssertionError("plain Body should not be read")
+                return super().__getattribute__(name)
+
+        rich = HtmlOnly(entry_id="rich", store_id="S", subject="rich", received=now,
+                        html_body="<p>body</p>", attachments=[tiny, big, big])
+        plain = _FakeMailItem(entry_id="plain", store_id="S", subject="plain", received=now,
+                              html_body="<head><meta><link></head><style>.secret{}</style><p>&nbsp;</p>",
+                              text_body="plain fallback", attachments=[big])
+        folder = _FakeFolder("Mail", items=[rich, plain])
+        factory = tempfile.TemporaryDirectory
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([folder])) as svc, \
+                patch.object(outlook_mail.tempfile, "TemporaryDirectory", wraps=factory) as temp:
+            result = export_messages_to_raw(svc.iter_messages("Mail"), self.out)
+        temp.assert_called_once_with(prefix="outlook_att_")
+        tiny.SaveAsFile.assert_not_called()
+        self.assertEqual((result.exported, result.images_saved), (2, 3))
+        self.assertEqual([path.name for path in paths], ["att_1.png", "att_2.png", "att_0.png"])
+        self.assertEqual(len({path.parent for path in paths}), 1)
+        self.assertFalse(paths[0].parent.exists())
+        self.assertIn("plain fallback", Path(result.exported_files[1]).read_text())
+
+    def test_direct_refs_and_scan_skips_before_extraction(self):
+        now = datetime.now(timezone.utc)
+        saved = _FakeMailItem(entry_id="saved", store_id="S", subject="saved", received=now)
+        fresh = _FakeMailItem(entry_id="fresh", store_id="S", subject="fresh", received=now)
+        folder = _FakeFolder("Mail", items=[saved, fresh])
+        app = _FakeOutlookApp([folder])
+        refs = [
+            {"folderPath": "Mail", "entryId": "saved", "storeId": "S"},
+            {"folderPath": "Mail", "entryId": "fresh", "storeId": ""},
+        ]
+        app._ns.GetItemFromID = Mock(return_value=fresh)
+        skip = {"legacy:saved"}
+        with OutlookMailService(app_factory=lambda: app) as svc:
+            with patch.object(svc, "resolve_folder", side_effect=AssertionError("scan called")):
+                direct = list(svc.iter_messages_by_refs(refs, skip_dedup_keys=skip))
+            self.assertEqual([msg.entry_id for msg in direct], ["fresh"])
+            app._ns.GetItemFromID.assert_called_once_with("fresh")
+            with patch.object(svc, "_extract_mail_item", wraps=svc._extract_mail_item) as extract:
+                scanned = list(svc.iter_messages("Mail", skip_dedup_keys=skip))
+            self.assertEqual([msg.entry_id for msg in scanned], ["fresh"])
+            extract.assert_called_once()
+            self.assertIs(extract.call_args.args[0], fresh)
+            # GetItemFromID raising NotImplementedError must propagate to trigger caller fallback.
+            app._ns.GetItemFromID = Mock(side_effect=NotImplementedError("unsupported"))
+            with self.assertRaises(NotImplementedError):
+                list(svc.iter_messages_by_refs([refs[1]]))
 
     def test_sanitize_filename_windows_safety(self) -> None:
         self.assertTrue(sanitize_filename("CON.md").startswith("_"))

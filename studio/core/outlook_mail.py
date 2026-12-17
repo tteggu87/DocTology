@@ -27,11 +27,13 @@ import stat
 import sys
 import tempfile
 import threading
+from time import perf_counter
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import unquote
 
 # MAPI constants & property tags (Classic Outlook Object Model)
 OL_CLASS_MAIL = 43
+OL_MAIL_ITEM = 0
 OL_ATTACH_BY_VALUE = 1
 OL_ATTACH_EMBEDDED_ITEM = 5
 OL_ATTACH_OLE = 6
@@ -39,6 +41,18 @@ PR_ATTACH_CONTENT_ID = "http://schemas.microsoft.com/mapi/proptag/0x3712001F"
 PR_ATTACH_CONTENT_LOCATION = "http://schemas.microsoft.com/mapi/proptag/0x3713001F"
 PR_ATTACH_FLAGS = "http://schemas.microsoft.com/mapi/proptag/0x37140003"
 PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
+PR_CONTENT_COUNT = "http://schemas.microsoft.com/mapi/proptag/0x36020003"
+PR_CONTENT_UNREAD = "http://schemas.microsoft.com/mapi/proptag/0x36030003"
+PR_MESSAGE_DELIVERY_TIME = "http://schemas.microsoft.com/mapi/proptag/0x0E060040"
+PR_HASATTACH = "http://schemas.microsoft.com/mapi/proptag/0x0E1B000B"
+PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
+PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
+PR_SENDER_ADDRTYPE = "http://schemas.microsoft.com/mapi/proptag/0x0C1E001F"
+
+_PREVIEW_COLUMNS = (
+    "EntryID", "Subject", "SenderName", PR_MESSAGE_DELIVERY_TIME, "MessageClass", PR_HASATTACH,
+    PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_ADDRTYPE,
+)
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 MAX_MARKDOWN_BYTES = 2_000_000  # Studio v2 retrieval's UTF-8 document limit.
@@ -49,6 +63,11 @@ _WINDOWS_RESERVED = frozenset({
 })
 _UNSAFE_FS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_INVISIBLE_HTML_RE = re.compile(
+    r"<!--.*?(?:-->|$)|<(head|script|style|noscript|title)\b[^>]*>.*?(?:</\1\s*>|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"""<(?:[^>"']|"[^"]*"|'[^']*')*>""")
 _SRC_ATTR_RE = re.compile(
     r"""(?<![\w-])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
     re.IGNORECASE,
@@ -74,6 +93,7 @@ class FolderInfo:
     unread_count: int = 0
     entry_id: str = ""
     store_id: str = ""
+    depth: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +104,7 @@ class FolderInfo:
             "unreadCount": self.unread_count,
             "entryId": self.entry_id,
             "storeId": self.store_id,
+            "depth": self.depth,
         }
 
 
@@ -252,6 +273,21 @@ def _normalize_folder_path(path: str) -> str:
     return "/".join(parts)
 
 
+def dedupe_folder_paths(folder_paths: Iterable[str], *, include_subfolders: bool = False) -> list[str]:
+    paths: dict[str, str] = {}
+    for folder_path in folder_paths:
+        normalized = _normalize_folder_path(folder_path)
+        if not normalized:
+            raise ValueError("Folder path must not be empty")
+        paths.setdefault(normalized.casefold(), normalized)
+    if not include_subfolders:
+        return list(paths.values())
+    return [
+        path for key, path in paths.items()
+        if not any(key[:index] in paths for index, char in enumerate(key) if char == "/")
+    ]
+
+
 def _check_output_path(path: Path, *, directory: bool = False) -> bool:
     """Reject symlinks and Windows reparse points, including junctions on Python 3.11."""
     try:
@@ -329,25 +365,165 @@ def _safe_com_prop(accessor: Any, prop_tag: str, default: Any = "") -> Any:
         return default
 
 
-def _resolve_sender_email(item: Any) -> str:
-    sender_type = str(getattr(item, "SenderEmailType", "") or "").upper()
-    raw_addr = str(getattr(item, "SenderEmailAddress", "") or "").strip()
-    if sender_type == "EX":
+def _text_property(value: Any) -> str:
+    # MAPI can return a numeric error in place of a missing string.
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _resolve_sender_email(item: Any, ex_cache: dict[str, str] | None = None) -> str:
+    sender_type = _text_property(getattr(item, "SenderEmailType", "")).upper()
+    raw_addr = _text_property(getattr(item, "SenderEmailAddress", ""))
+    if sender_type != "EX":
+        return raw_addr
+
+    try:
+        accessor = getattr(item, "PropertyAccessor", None)
+    except Exception:
+        accessor = None
+    smtp = _text_property(_safe_com_prop(accessor, PR_SENDER_SMTP_ADDRESS))
+    if smtp:
+        return smtp
+    if ex_cache is not None and raw_addr and raw_addr in ex_cache:
+        return ex_cache[raw_addr]
+    sender = None
+    try:
+        sender = item.Sender
+        smtp = _text_property(sender.GetExchangeUser().PrimarySmtpAddress)
+    except Exception:
+        pass
+    if sender is not None and not smtp:
         try:
-            sender = getattr(item, "Sender", None)
-            if sender is not None:
-                ex_user = sender.GetExchangeUser()
-                if ex_user is not None:
-                    smtp = str(getattr(ex_user, "PrimarySmtpAddress", "") or "").strip()
-                    if smtp:
-                        return smtp
-                accessor = getattr(sender, "PropertyAccessor", None)
-                smtp = str(_safe_com_prop(accessor, PR_SMTP_ADDRESS, "") or "").strip()
-                if smtp:
-                    return smtp
+            smtp = _text_property(_safe_com_prop(sender.PropertyAccessor, PR_SMTP_ADDRESS))
         except Exception:
             pass
-    return raw_addr
+    resolved = smtp or raw_addr
+    if ex_cache is not None and raw_addr:
+        ex_cache[raw_addr] = resolved
+    return resolved
+
+
+def _folder_counts(folder: Any) -> tuple[int, int]:
+    try:
+        total, unread = folder.PropertyAccessor.GetProperties([PR_CONTENT_COUNT, PR_CONTENT_UNREAD])
+        if all(type(count) is int and 0 <= count <= 0x7FFFFFFF for count in (total, unread)):
+            return total, unread
+    except Exception:
+        pass
+    try:
+        total = int(folder.Items.Count)
+    except Exception:
+        total = 0
+    try:
+        unread = int(getattr(folder, "UnReadItemCount", 0) or 0)
+    except Exception:
+        unread = 0
+    return total, unread
+
+
+def _is_mail_folder(folder: Any) -> bool:
+    try:
+        item_type = getattr(folder, "DefaultItemType", None)
+    except Exception:
+        return True
+    return not isinstance(item_type, int) or item_type == OL_MAIL_ITEM
+
+
+def _date_cutoffs(
+    since_days: int | None, since: datetime | None, until: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    if since_days is not None:
+        if since_days < 0:
+            raise ValueError("since_days must be >= 0")
+        if since is not None:
+            raise ValueError("Specify either since_days or since, not both")
+        since = datetime.now(timezone.utc) - timedelta(days=since_days)
+    return _normalize_dt(since), _normalize_dt(until)
+
+
+def _within_cutoffs(received: datetime | None, since: datetime | None, until: datetime | None) -> bool:
+    if received is None:
+        return since is None and until is None
+    return (since is None or since <= received) and (until is None or received <= until)
+
+
+def _preview_table(folder: Any) -> Any:
+    """Open an unfiltered MAPI table with explicit UTC delivery-time and sender columns."""
+    table = folder.GetTable()
+    columns = table.Columns
+    columns.RemoveAll()
+    for name in _PREVIEW_COLUMNS:
+        columns.Add(name)
+    return table
+
+
+def _row_values(row: Any) -> tuple[Any, ...]:
+    get_values = getattr(row, "GetValues", None)
+    if callable(get_values):
+        values = tuple(get_values())
+        if len(values) == len(_PREVIEW_COLUMNS):
+            return values
+    item_getter = getattr(row, "Item", None)
+    if callable(item_getter):
+        return tuple(item_getter(name) for name in _PREVIEW_COLUMNS)
+    if callable(row):
+        return tuple(row(name) for name in _PREVIEW_COLUMNS)
+    return tuple(row[name] for name in _PREVIEW_COLUMNS)
+
+
+def _normalize_table_batch(batch: Any) -> list[tuple[Any, ...]]:
+    """Transpose Microsoft Outlook Table.GetArray() column-major 2D SAFEARRAYs into row tuples."""
+    ncols = len(_PREVIEW_COLUMNS)
+    if not batch:
+        return []
+    seq = tuple(batch)
+    if len(seq) != ncols or not all(isinstance(col, (tuple, list)) for col in seq):
+        raise ValueError("Unexpected Outlook Table.GetArray() column-major shape")
+    col_lengths = {len(col) for col in seq}
+    if len(col_lengths) != 1:
+        raise ValueError("Inconsistent column lengths in Outlook Table.GetArray()")
+    nrows = next(iter(col_lengths))
+    return [tuple(seq[c][r] for c in range(ncols)) for r in range(nrows)]
+
+
+def _table_rows(table: Any) -> Iterator[tuple[Any, ...]]:
+    """Prefer Row.GetValues() via GetNextRow() to avoid COM SAFEARRAY layout ambiguity."""
+    get_next = getattr(table, "GetNextRow", None)
+    if callable(get_next):
+        while not table.EndOfTable:
+            row = get_next()
+            if row is None:
+                break
+            yield _row_values(row)
+        return
+    get_array = getattr(table, "GetArray", None)
+    if callable(get_array):
+        while not table.EndOfTable:
+            batch = get_array(128)
+            rows = _normalize_table_batch(batch)
+            if not rows:
+                break
+            yield from rows
+        return
+    raise NotImplementedError("Outlook table exposes neither GetNextRow nor GetArray")
+
+
+def _sort_received(collection: Any, *, table: bool = False) -> bool:
+    candidates = (PR_MESSAGE_DELIVERY_TIME, "ReceivedTime", "[ReceivedTime]") if table else ("[ReceivedTime]",)
+    for prop in candidates:
+        try:
+            collection.Sort(prop, True)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _item_identity(item: Any) -> tuple[str, str]:
+    parent = getattr(item, "Parent", None)
+    return (
+        str(getattr(item, "EntryID", "") or ""),
+        str(getattr(parent, "StoreID", "") or getattr(item, "StoreID", "") or ""),
+    )
 
 
 class _FallbackHTMLToMarkdown(HTMLParser):
@@ -589,6 +765,8 @@ class OutlookMailService:
         self._namespace: Any = None
         self._closed = False
         self.fetch_errors: list[dict[str, str]] = []
+        self.last_preview_meta: dict[str, Any] = {}
+        self._ex_smtp_cache: dict[str, str] = {}
 
     def _check_thread(self) -> None:
         if threading.current_thread() is not self._owner_thread:
@@ -659,20 +837,12 @@ class OutlookMailService:
         ns = self._ensure_connected()
         results: list[FolderInfo] = []
 
-        def _walk(folder: Any, store_name: str, prefix: str) -> None:
+        def _walk(folder: Any, store_name: str, prefix: str, depth: int) -> None:
             name = str(getattr(folder, "Name", "") or "")
             full_path = f"{prefix}/{name}" if prefix else name
-            try:
-                items = getattr(folder, "Items", None)
-                item_count = int(getattr(items, "Count", 0)) if items is not None else 0
-            except Exception:
-                item_count = 0
-            try:
-                unread_count = int(getattr(folder, "UnReadItemCount", 0) or 0)
-            except Exception:
-                unread_count = 0
-            results.append(
-                FolderInfo(
+            if _is_mail_folder(folder):
+                item_count, unread_count = _folder_counts(folder)
+                results.append(FolderInfo(
                     store_name=store_name,
                     full_path=full_path,
                     name=name,
@@ -680,19 +850,19 @@ class OutlookMailService:
                     unread_count=unread_count,
                     entry_id=str(getattr(folder, "EntryID", "") or ""),
                     store_id=str(getattr(folder, "StoreID", "") or ""),
-                )
-            )
+                    depth=depth,
+                ))
+            elif depth:
+                return
             try:
-                subfolders = getattr(folder, "Folders", None)
-                if subfolders is not None:
-                    for sub in subfolders:
-                        _walk(sub, store_name, full_path)
+                for sub in getattr(folder, "Folders", ()) or ():
+                    _walk(sub, store_name, full_path, depth + 1)
             except Exception:
                 return
 
         for root_folder in ns.Folders:
             store_name = str(getattr(root_folder, "Name", "") or "")
-            _walk(root_folder, store_name, "")
+            _walk(root_folder, store_name, "", 0)
         return results
 
     def resolve_folder(self, folder_path: str) -> Any:
@@ -727,6 +897,18 @@ class OutlookMailService:
         """Collect iter_messages for small callers. Inspect fetch_errors after completion."""
         return list(self.iter_messages(folder_path, **options))
 
+    def _walk_folders(self, folder: Any, path: str, recursive: bool) -> Iterator[tuple[Any, str]]:
+        yield folder, path
+        if recursive:
+            for child in getattr(folder, "Folders", ()) or ():
+                if _is_mail_folder(child):
+                    yield from self._walk_folders(child, f"{path}/{child.Name}", recursive)
+
+    def iter_folder_paths(self, folder_path: str) -> Iterator[str]:
+        """Enumerate a selected folder and its mail descendants without counting items."""
+        for _, path in self._walk_folders(self.resolve_folder(folder_path), folder_path, True):
+            yield path
+
     def list_message_previews(
         self,
         folder_path: str,
@@ -738,106 +920,162 @@ class OutlookMailService:
         include_subfolders: bool = False,
         existing_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
-        """Fast metadata-only listing for Studio UI selection without reading HTMLBody or saving files."""
+        return self.list_multi_folder_previews(
+            [folder_path], since_days=since_days, since=since, until=until, limit=limit,
+            include_subfolders=include_subfolders,
+            existing_dir_resolver=(lambda _: (existing_dir, "")) if existing_dir is not None else None,
+        )
+
+    def list_multi_folder_previews(
+        self,
+        folder_paths: Iterable[str],
+        *,
+        since_days: int | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int | None = 100,
+        include_subfolders: bool = False,
+        existing_dir_resolver: Callable[[str], tuple[Path, str]] | None = None,
+    ) -> list[dict[str, Any]]:
         self._check_thread()
         self.fetch_errors.clear()
-        if since_days is not None and since_days < 0:
-            raise ValueError("since_days must be >= 0")
-        if since is not None and since_days is not None:
-            raise ValueError("Specify either since_days or since, not both")
+        self.last_preview_meta.clear()
+        start = perf_counter()
+        cutoff_since, cutoff_until = _date_cutoffs(since_days, since, until)
         if limit is not None and limit < 1:
             raise ValueError("limit must be >= 1")
 
-        cutoff_since = _normalize_dt(since)
-        if since_days is not None:
-            cutoff_since = datetime.now(timezone.utc) - timedelta(days=since_days)
-        cutoff_until = _normalize_dt(until)
-
-        existing: dict[str, str] = {}
-        if existing_dir is not None and existing_dir.exists():
-            try:
-                if _check_output_path(existing_dir, directory=True):
-                    existing = _load_export_index(existing_dir / _INDEX_FILENAME, existing_dir)
-            except (OSError, ValueError):
-                existing = {}
-
-        root_folder = self.resolve_folder(folder_path)
-        normalized_root = _normalize_folder_path(folder_path)
-        previews: list[dict[str, Any]] = []
-
-        def _collect(folder: Any, current_path: str) -> None:
-            items = folder.Items
-            sorted_desc = False
-            try:
-                items.Sort("[ReceivedTime]", True)
-                sorted_desc = True
-            except Exception:
-                pass
-            for item in items:
-                if limit is not None and len(previews) >= limit:
-                    return
+        indexes: dict[Path, dict[str, str]] = {}
+        previews: dict[str, dict[str, Any]] = {}
+        modes: set[str] = set()
+        def _cached_index(directory: Path) -> dict[str, str]:
+            key = directory.resolve()
+            if key not in indexes:
                 try:
-                    if getattr(item, "Class", None) != OL_CLASS_MAIL:
-                        continue
-                    received = _normalize_dt(getattr(item, "ReceivedTime", None))
-                    if received is None:
-                        if cutoff_since is not None or cutoff_until is not None:
-                            continue
-                    elif cutoff_until is not None and received > cutoff_until:
-                        continue
-                    elif cutoff_since is not None and received < cutoff_since:
-                        if sorted_desc:
-                            break
-                        continue
-                    entry_id = str(getattr(item, "EntryID", "") or "")
-                    parent = getattr(item, "Parent", None)
-                    store_id = str(getattr(parent, "StoreID", "") or getattr(item, "StoreID", "") or "")
+                    indexes[key] = load_destination_index(directory)
+                except (OSError, ValueError):
+                    indexes[key] = {}
+            return indexes[key]
+
+        for root_path in dedupe_folder_paths(folder_paths, include_subfolders=include_subfolders):
+            root = self.resolve_folder(root_path)
+            root_rel_dir = ""
+            root_existing: dict[str, str] = {}
+            if existing_dir_resolver is not None:
+                root_dir, root_rel_dir = existing_dir_resolver(root_path)
+                root_existing = _cached_index(root_dir)
+            for folder, path in self._walk_folders(root, root_path, include_subfolders):
+                rel_dir = ""
+                existing: dict[str, str] = {}
+                if existing_dir_resolver is not None:
+                    directory, rel_dir = existing_dir_resolver(path)
+                    existing = _cached_index(directory)
+
+                try:
+                    rows = self._table_previews(folder, cutoff_since, cutoff_until, limit)
+                    modes.add("table")
+                except Exception:
+                    rows = self._item_previews(folder, path, cutoff_since, cutoff_until, limit)
+                    modes.add("items")
+
+                for row in rows:
+                    entry_id, store_id = row["entryId"], row["storeId"]
                     dedup_key = _dedup_key_for(store_id, entry_id)
-                    image_count = 0
-                    attachment_count = 0
-                    raw_atts = getattr(item, "Attachments", None)
-                    if raw_atts is not None:
-                        for att in raw_atts:
-                            if int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE) != OL_ATTACH_BY_VALUE:
-                                continue
-                            fname = str(getattr(att, "FileName", "") or getattr(att, "DisplayName", "") or "")
-                            if Path(fname).suffix.lower() in IMAGE_EXTS:
-                                image_count += 1
-                            else:
-                                attachment_count += 1
-                    already = dedup_key in existing or (entry_id and f"legacy:{entry_id}" in existing)
-                    previews.append({
-                        "entryId": entry_id,
-                        "storeId": store_id,
-                        "dedupKey": dedup_key,
-                        "folderPath": current_path,
-                        "subject": str(getattr(item, "Subject", "") or "(제목 없음)").strip() or "(제목 없음)",
-                        "senderName": str(getattr(item, "SenderName", "") or "").strip(),
-                        "senderEmail": _resolve_sender_email(item),
-                        "receivedAt": received.isoformat() if received else "",
-                        "imageCount": image_count,
-                        "attachmentCount": attachment_count,
-                        "alreadyExported": bool(already),
-                        "exportedFile": existing.get(dedup_key) or existing.get(f"legacy:{entry_id}") or "",
+                    exported = existing.get(dedup_key) or existing.get(f"legacy:{entry_id}") or ""
+                    resolved_rel = rel_dir
+                    if not exported and path != root_path and root_existing:
+                        legacy_exported = root_existing.get(dedup_key) or root_existing.get(f"legacy:{entry_id}") or ""
+                        if legacy_exported:
+                            exported = legacy_exported
+                            resolved_rel = root_rel_dir
+                    previews.setdefault(dedup_key, {
+                        **row, "dedupKey": dedup_key, "folderPath": path, "outputRelDir": resolved_rel,
+                        "alreadyExported": bool(exported), "exportedFile": exported,
                     })
-                except Exception as exc:
-                    error = {"folder": current_path, "error": str(exc)}
-                    try:
-                        error["entryId"] = str(item.EntryID)
-                    except Exception:
-                        pass
-                    self.fetch_errors.append(error)
-                finally:
-                    del item
+        self.last_preview_meta = {
+            "durationMs": round((perf_counter() - start) * 1000),
+            "mode": "mixed" if len(modes) > 1 else next(iter(modes), "items"),
+        }
+        return sorted(previews.values(), key=lambda row: row["receivedAt"], reverse=True)[:limit]
 
-            if include_subfolders and (limit is None or len(previews) < limit):
-                for sub in folder.Folders:
-                    _collect(sub, f"{current_path}/{sub.Name}")
-                    if limit is not None and len(previews) >= limit:
-                        return
+    def _table_previews(
+        self, folder: Any, since: datetime | None, until: datetime | None, limit: int | None,
+    ) -> list[dict[str, Any]]:
+        if not callable(getattr(folder, "GetTable", None)):
+            raise NotImplementedError("GetTable unavailable")
+        table = _preview_table(folder)
+        sorted_desc = _sort_received(table, table=True)
+        store_id = _text_property(getattr(folder, "StoreID", ""))
+        previews = []
+        for entry, subject, name, date, message_class, has_attach, smtp, addr, _ in _table_rows(table):
+            cls = _text_property(message_class).casefold()
+            if cls and cls != "ipm.note" and not cls.startswith("ipm.note."):
+                continue
+            received = _normalize_dt(date)
+            if sorted_desc and received is not None and since and received < since:
+                break
+            if not _within_cutoffs(received, since, until) or not _text_property(entry):
+                continue
+            has_attachments = (has_attach is True) or (type(has_attach) is int and has_attach in (1, -1))
+            previews.append({
+                "entryId": entry, "storeId": store_id, "subject": _text_property(subject) or "(제목 없음)",
+                "senderName": _text_property(name),
+                "senderEmail": _text_property(smtp) or _text_property(addr),
+                "receivedAt": received.isoformat() if received else "",
+                "imageCount": 0, "attachmentCount": 0, "attachmentDetailsAvailable": False,
+                "hasAttachments": has_attachments,
+            })
+            if sorted_desc and limit is not None and len(previews) >= limit:
+                break
+        return sorted(previews, key=lambda row: row["receivedAt"], reverse=True)[:limit]
 
-        _collect(root_folder, normalized_root)
-        return previews
+    def _item_previews(
+        self, folder: Any, path: str, since: datetime | None, until: datetime | None, limit: int | None,
+    ) -> list[dict[str, Any]]:
+        items = folder.Items
+        sorted_desc = _sort_received(items)
+        previews = []
+        for item in items:
+            try:
+                if getattr(item, "Class", None) != OL_CLASS_MAIL:
+                    continue
+                received = _normalize_dt(getattr(item, "ReceivedTime", None))
+                if sorted_desc and received is not None and since and received < since:
+                    break
+                if not _within_cutoffs(received, since, until):
+                    continue
+                entry_id, store_id = _item_identity(item)
+                image_count = attachment_count = 0
+                for att in getattr(item, "Attachments", None) or ():
+                    if int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE) != OL_ATTACH_BY_VALUE:
+                        continue
+                    filename = str(getattr(att, "FileName", "") or getattr(att, "DisplayName", "") or "")
+                    if Path(filename).suffix.lower() in IMAGE_EXTS:
+                        image_count += 1
+                    else:
+                        attachment_count += 1
+                previews.append({
+                    "entryId": entry_id, "storeId": store_id,
+                    "subject": _text_property(getattr(item, "Subject", "")) or "(제목 없음)",
+                    "senderName": _text_property(getattr(item, "SenderName", "")),
+                    "senderEmail": _resolve_sender_email(item, self._ex_smtp_cache),
+                    "receivedAt": received.isoformat() if received else "",
+                    "imageCount": image_count, "attachmentCount": attachment_count,
+                    "hasAttachments": bool(image_count or attachment_count), "attachmentDetailsAvailable": True,
+                })
+            except Exception as exc:
+                self._record_item_error(item, path, exc)
+            if sorted_desc and limit is not None and len(previews) >= limit:
+                break
+        return sorted(previews, key=lambda row: row["receivedAt"], reverse=True)[:limit]
+
+    def _record_item_error(self, item: Any, path: str, exc: Exception) -> None:
+        error = {"folder": path, "error": str(exc)}
+        try:
+            error["entryId"] = str(item.EntryID)
+        except Exception:
+            pass
+        self.fetch_errors.append(error)
 
     def iter_messages(
         self,
@@ -849,82 +1087,105 @@ class OutlookMailService:
         limit: int | None = None,
         include_subfolders: bool = False,
         save_images: bool = True,
+        min_image_bytes: int = 1024,
         dedup_keys: set[str] | None = None,
+        skip_dedup_keys: set[str] | None = None,
+        on_skip: Callable[[str, str], None] | None = None,
     ) -> Iterator[EmailMessage]:
         """Yield detached mail on this thread, excluding undated items only for bounded periods."""
         self._check_thread()
         self.fetch_errors.clear()
-        if since_days is not None and since_days < 0:
-            raise ValueError("since_days must be >= 0")
-        if since is not None and since_days is not None:
-            raise ValueError("Specify either since_days or since, not both")
-
-        cutoff_since = _normalize_dt(since)
-        if since_days is not None:
-            cutoff_since = datetime.now(timezone.utc) - timedelta(days=since_days)
-        cutoff_until = _normalize_dt(until)
-
-        root_folder = self.resolve_folder(folder_path)
-        normalized_root = _normalize_folder_path(folder_path)
-        emitted = 0
-
-        def _collect(folder: Any, current_path: str) -> Iterator[EmailMessage]:
-            nonlocal emitted
-            items = folder.Items
-            sorted_desc = False
-            try:
-                items.Sort("[ReceivedTime]", True)
-                sorted_desc = True
-            except Exception:
-                pass  # A provider without Sort must scan the full collection.
-
-            for item in items:
-                if limit is not None and emitted >= limit:
-                    return
-                try:
-                    if getattr(item, "Class", None) != OL_CLASS_MAIL:
-                        continue
-                    received = _normalize_dt(getattr(item, "ReceivedTime", None))
-                    if received is None:
-                        if cutoff_since is not None or cutoff_until is not None:
-                            continue
-                    elif cutoff_until is not None and received > cutoff_until:
-                        continue
-                    elif cutoff_since is not None and received < cutoff_since:
-                        if sorted_desc:
-                            break
-                        continue
-                    if dedup_keys is not None:
-                        item_entry_id = str(getattr(item, "EntryID", "") or "")
-                        item_parent = getattr(item, "Parent", None)
-                        item_store_id = str(getattr(item_parent, "StoreID", "") or getattr(item, "StoreID", "") or "")
-                        if _dedup_key_for(item_store_id, item_entry_id) not in dedup_keys and item_entry_id not in dedup_keys:
-                            continue
-                    message = self._extract_mail_item(item, current_path, received, save_images=save_images)
-                except Exception as exc:
-                    error = {"folder": current_path, "error": str(exc)}
+        cutoff_since, cutoff_until = _date_cutoffs(since_days, since, until)
+        root = self.resolve_folder(folder_path)
+        processed = 0
+        with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
+            for folder, path in self._walk_folders(root, _normalize_folder_path(folder_path), include_subfolders):
+                items = folder.Items
+                sorted_desc = _sort_received(items)
+                for item in items:
+                    if limit is not None and processed >= limit:
+                        return
                     try:
-                        error["entryId"] = str(item.EntryID)
-                    except Exception:
-                        pass  # The item itself may be unreadable.
-                    self.fetch_errors.append(error)
+                        if getattr(item, "Class", None) != OL_CLASS_MAIL:
+                            continue
+                        received = _normalize_dt(getattr(item, "ReceivedTime", None))
+                        if sorted_desc and received is not None and cutoff_since and received < cutoff_since:
+                            break
+                        if not _within_cutoffs(received, cutoff_since, cutoff_until):
+                            continue
+                        identity = _item_identity(item)
+                        entry_id, store_id = identity
+                        dedup_key = _dedup_key_for(store_id, entry_id)
+                        if dedup_keys is not None and not ({dedup_key, entry_id} & dedup_keys):
+                            continue
+                        if skip_dedup_keys and ({dedup_key, f"legacy:{entry_id}"} & skip_dedup_keys):
+                            processed += 1
+                            if on_skip is not None:
+                                on_skip(entry_id, store_id)
+                            continue
+                        message = self._extract_mail_item(
+                            item, path, received, save_images=save_images, min_image_bytes=min_image_bytes,
+                            temp_dir=Path(tmp), identity=identity,
+                        )
+                    except Exception as exc:
+                        self._record_item_error(item, path, exc)
+                        continue
+                    finally:
+                        del item
+                    processed += 1
+                    yield message
+                    del message
+                    self._ensure_connected()
+                if limit is not None and processed >= limit:
+                    return
+
+    def iter_messages_by_refs(
+        self,
+        refs: Iterable[dict[str, str]],
+        *,
+        save_images: bool = True,
+        min_image_bytes: int = 1024,
+        skip_dedup_keys: set[str] | None = None,
+        on_skip: Callable[[str, str], None] | None = None,
+    ) -> Iterator[EmailMessage]:
+        """Look up selected mail directly by EntryID and optional StoreID."""
+        ns = self._ensure_connected()
+        self.fetch_errors.clear()
+        get_item = getattr(ns, "GetItemFromID", None)
+        if not callable(get_item):
+            raise NotImplementedError("GetItemFromID unavailable")
+        with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
+            for ref in refs:
+                entry_id, store_id, path = ref["entryId"], ref.get("storeId", ""), ref["folderPath"]
+                if skip_dedup_keys and ({_dedup_key_for(store_id, entry_id), f"legacy:{entry_id}"} & skip_dedup_keys):
+                    if on_skip is not None:
+                        on_skip(entry_id, store_id)
+                    continue
+                item = None
+                try:
+                    item = get_item(entry_id, store_id) if store_id else get_item(entry_id)
+                    if getattr(item, "Class", None) != OL_CLASS_MAIL:
+                        raise ValueError("Outlook item is not a mail message")
+                    actual_entry, actual_store = _item_identity(item)
+                    identity = (actual_entry or entry_id, actual_store or store_id)
+                    if skip_dedup_keys and _dedup_key_for(identity[1], identity[0]) in skip_dedup_keys:
+                        if on_skip is not None:
+                            on_skip(*identity)
+                        continue
+                    message = self._extract_mail_item(
+                        item, path, _normalize_dt(getattr(item, "ReceivedTime", None)),
+                        save_images=save_images, min_image_bytes=min_image_bytes, temp_dir=Path(tmp), identity=identity,
+                    )
+                except NotImplementedError:
+                    raise
+                except Exception as exc:
+                    self.fetch_errors.append({"folder": path, "entryId": entry_id, "error": str(exc)})
                     continue
                 finally:
                     del item
-                emitted += 1
                 yield message
                 del message
-                self._ensure_connected()  # Reject resuming a suspended iterator on another thread.
-                if limit is not None and emitted >= limit:
-                    return
-
-            if include_subfolders:
-                for sub in folder.Folders:
-                    yield from _collect(sub, f"{current_path}/{sub.Name}")
-                    if limit is not None and emitted >= limit:
-                        return
-
-        yield from _collect(root_folder, normalized_root)
+                self._ensure_connected()
 
     def _extract_mail_item(
         self,
@@ -933,31 +1194,43 @@ class OutlookMailService:
         received_at: datetime | None,
         *,
         save_images: bool = True,
+        min_image_bytes: int = 1024,
+        temp_dir: Path | None = None,
+        identity: tuple[str, str] | None = None,
     ) -> EmailMessage:
-        entry_id = str(getattr(item, "EntryID", "") or "")
-        parent = getattr(item, "Parent", None)
-        store_id = str(getattr(parent, "StoreID", "") or getattr(item, "StoreID", "") or "")
+        if temp_dir is None and save_images:
+            with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
+                return self._extract_mail_item(
+                    item, folder_path, received_at, save_images=save_images, min_image_bytes=min_image_bytes,
+                    temp_dir=Path(tmp), identity=identity,
+                )
+        entry_id, store_id = identity or _item_identity(item)
         attachments: list[AttachmentData] = []
         raw_attachments = getattr(item, "Attachments", None)
         if raw_attachments is not None:
-            for att in raw_attachments:
+            for idx, att in enumerate(raw_attachments):
                 att_type = int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE)
                 if att_type != OL_ATTACH_BY_VALUE:
                     continue
-                accessor = getattr(att, "PropertyAccessor", None)
-                content_id = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_ID, "") or "").strip()
-                content_loc = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_LOCATION, "") or "").strip()
-                flags = _safe_com_prop(accessor, PR_ATTACH_FLAGS, 0)
-                is_inline = bool(content_id or content_loc or (isinstance(flags, int) and (flags & 4)))
                 fname = str(getattr(att, "FileName", "") or getattr(att, "DisplayName", "") or "attachment")
                 size = int(getattr(att, "Size", 0) or 0)
                 raw_bytes = None
                 ext = Path(fname).suffix.lower()
                 if save_images and ext in IMAGE_EXTS:
-                    with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
-                        destination = Path(tmp) / ("image" + ext)
+                    if 0 < size < min_image_bytes:
+                        continue
+                    assert temp_dir is not None
+                    destination = temp_dir / f"att_{idx}{ext}"
+                    try:
                         att.SaveAsFile(str(destination))
                         raw_bytes = destination.read_bytes()
+                    finally:
+                        destination.unlink(missing_ok=True)
+                accessor = getattr(att, "PropertyAccessor", None)
+                content_id = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_ID, "") or "").strip()
+                content_loc = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_LOCATION, "") or "").strip()
+                flags = _safe_com_prop(accessor, PR_ATTACH_FLAGS, 0)
+                is_inline = bool(content_id or content_loc or (isinstance(flags, int) and (flags & 4)))
                 attachments.append(
                     AttachmentData(
                         filename=fname,
@@ -970,33 +1243,53 @@ class OutlookMailService:
                     )
                 )
 
+        body_html = str(getattr(item, "HTMLBody", "") or "")
+        visible_html = _INVISIBLE_HTML_RE.sub("", body_html)
+        has_visible_body = (
+            any(
+                any(value and value.strip() for value in src.groups())
+                for tag in _IMG_TAG_RE.findall(visible_html) if (src := _SRC_ATTR_RE.search(tag))
+            )
+            or unescape(_HTML_TAG_RE.sub("", visible_html)).strip()
+        )
         return EmailMessage(
             entry_id=entry_id,
             store_id=store_id,
             folder_path=folder_path,
             subject=str(getattr(item, "Subject", "") or "(제목 없음)").strip() or "(제목 없음)",
             sender_name=str(getattr(item, "SenderName", "") or "").strip(),
-            sender_email=_resolve_sender_email(item),
+            sender_email=_resolve_sender_email(item, self._ex_smtp_cache),
             to=str(getattr(item, "To", "") or "").strip(),
             cc=str(getattr(item, "CC", "") or "").strip(),
             received_at=received_at,
             conversation_id=str(getattr(item, "ConversationID", "") or "").strip(),
             conversation_topic=str(getattr(item, "ConversationTopic", "") or "").strip(),
-            body_html=str(getattr(item, "HTMLBody", "") or ""),
-            body_text=str(getattr(item, "Body", "") or ""),
+            body_html=body_html,
+            body_text="" if has_visible_body else str(getattr(item, "Body", "") or ""),
             attachments=attachments,
         )
+
+
+def _file_stamp(path: Path) -> list[int] | None:
+    """Return [size, mtime_ns] for a validated regular file, or None if missing."""
+    if not _check_output_path(path):
+        return None
+    info = path.lstat()
+    return [int(info.st_size), int(info.st_mtime_ns)]
 
 
 def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
     """Use store-qualified keys only. Bare EntryIDs are for legacy headers without a key."""
     mapping: dict[str, str] = {}
+    indexed_names: set[str] = set()
     if _check_output_path(index_path):
         try:
             payload = json.loads(index_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             payload = {}
         entries = payload.get("entries") if isinstance(payload, dict) else None
+        raw_stamps = payload.get("stamps") if isinstance(payload, dict) else None
+        stamps = raw_stamps if isinstance(raw_stamps, dict) else {}
         if isinstance(entries, dict):
             for key, name in entries.items():
                 if not (re.fullmatch(r"sha256:[a-f0-9]{64}", key)
@@ -1005,13 +1298,25 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
                         and not name.startswith(".")):
                     continue
                 try:
-                    if _check_output_path(target_dir / name):
+                    current_stamp = _file_stamp(target_dir / name)
+                    if current_stamp is None:
+                        continue
+                    saved_stamp = stamps.get(name)
+                    if (
+                        isinstance(saved_stamp, list)
+                        and len(saved_stamp) == 2
+                        and all(type(part) is int for part in saved_stamp)
+                        and saved_stamp == current_stamp
+                    ):
                         mapping[key] = name
+                        indexed_names.add(name)
                 except (OSError, ValueError):
                     continue
 
-    # Recover committed documents after a lost or interrupted index write.
+    # Recover committed or externally replaced documents whose stamp is missing or changed.
     for md_file in target_dir.glob("*.md"):
+        if md_file.name in indexed_names:
+            continue
         try:
             if not _check_output_path(md_file):
                 continue
@@ -1030,11 +1335,27 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
     return mapping
 
 
+def load_destination_index(target_dir: Path) -> dict[str, str]:
+    _check_output_dir(target_dir)
+    return _load_export_index(target_dir / _INDEX_FILENAME, target_dir)
+
+
 def _save_export_index(index_path: Path, mapping: dict[str, str]) -> None:
+    target_dir = index_path.parent
+    entries = {k: v for k, v in mapping.items() if k.startswith("sha256:")}
+    stamps: dict[str, list[int]] = {}
+    for name in set(entries.values()):
+        try:
+            stamp = _file_stamp(target_dir / name)
+            if stamp is not None:
+                stamps[name] = stamp
+        except (OSError, ValueError):
+            continue
     payload = {
         "version": 1,
         "updatedAt": datetime.now(timezone.utc).isoformat(),
-        "entries": {k: v for k, v in mapping.items() if k.startswith("sha256:")},
+        "entries": entries,
+        "stamps": stamps,
     }
     atomic_write_text(index_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
@@ -1126,6 +1447,7 @@ def export_messages_to_raw(
     ocr_fn: Callable[[Path], str] | None = None,
     dry_run: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    existing_index: dict[str, str] | None = None,
 ) -> ExportResult:
     """Export normalized emails into `output_dir` (e.g. `<wiki>/raw/outlook/<folder>`)."""
     target_dir = Path(os.path.abspath(output_dir))
@@ -1133,7 +1455,7 @@ def export_messages_to_raw(
     assets_dir = target_dir / "assets"
     _check_output_path(assets_dir, directory=True)
     index_path = target_dir / _INDEX_FILENAME
-    existing = _load_export_index(index_path, target_dir)
+    existing = _load_export_index(index_path, target_dir) if existing_index is None else existing_index.copy()
 
     scanned = 0
     exported = 0
@@ -1277,7 +1599,7 @@ def export_messages_to_raw(
             _notify("failed", msg.subject)
 
     index_error = ""
-    if not dry_run and (exported or (skipped and not index_path.exists())):
+    if not dry_run and (exported or (existing and not index_path.exists())):
         try:
             _save_export_index(index_path, existing)
         except (OSError, ValueError) as exc:
@@ -1349,6 +1671,7 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
             include_subfolders=args.subfolders,
             save_images=not args.no_images,
+            min_image_bytes=max(0, args.min_image_bytes),
         )
         result = export_messages_to_raw(
             messages,
