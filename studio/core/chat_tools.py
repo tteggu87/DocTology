@@ -664,10 +664,12 @@ _BULK_GENERIC = frozenset("""
     전체 전부 모두 모든 요약 정리 모아 위키 원문 문서 자료 메일 이메일 타임라인 위클리 주간 월간 보고 보고서 종합
     브리핑 다관점 날짜 기간 최근 이후 이전 부터 까지 기준 오늘 어제 최신 내용 관련 대한 대해 에서 에 대해
     해줘 주세요 요약해줘 정리해줘 보여줘 알려줘 정리해주세요 요약해주세요 부탁해 및 그리고
+    그럼 그러면 그래서 그건 그것 그 아까 방금 위에서 해당 이어서 계속 다음 저건 저것
     all every everything wiki documents document files file mail mails email emails outlook summary summaries
     summarize summarise aggregate recap weekly monthly daily report briefing timeline newest latest recent
     today yesterday week month days day a an the for about of on in by from to and between after since
     before until through please give me show list create related regarding
+    then that this it its those these them continue next more
 """.split())
 _BULK_WORD = re.compile(r"[\w]+(?:[.-][\w]+)*")
 _BULK_KOREAN_SUFFIX = re.compile(r"(?:에서|으로|에는|에게|부터|까지|은|는|이|가|을|를|의|에)$")

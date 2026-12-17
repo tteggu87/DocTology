@@ -7,6 +7,8 @@ updated: 2026-12-17
 
 # Maintenance log
 
+- 2026-12-17 — Studio v2 멀티턴 후속 질문과 Sleek SCR-Lite 연동을 보강하고 Codex(`gpt-6.2-sol`, `high`) 리뷰 지적 8건(타 제품 오판 차단, 연속 후속 질문·주제 전환 판별, 스코프 경계 차단 및 `chat_context` `readPaths` 포함, Lane 3 참조형 집계 주제 승계, 경계 인식 `missingEntities` 누적·필터링, `<conversation_context>` 이력 격리 및 체크포인트 재개 보존)을 반영·검증했다. [현재 상태](../../docs/CURRENT_STATE.md#studio-v2-experiment) · [회귀 테스트](../../tests/test_studio_v2_agentic_lanes.py).
+
 - 2026-12-17 — Studio v2 LangGraph 채팅의 감사·독립 리뷰 15건을 반영했다. 재개 선점 및 재시작 복구, 삭제 후 실행 무효화, 일괄 분석의 주제 우선순위, HTTP 취소, 체크포인트 이전, 증거 파일 검증과 작업 한도, Outlook 분류, 인용 및 브라우저 재시도·열람 목록을 회귀 테스트로 확인했다. [현재 상태](../../docs/CURRENT_STATE.md#studio-v2-experiment) · [채팅 경로 테스트](../../tests/test_studio_v2_agentic_lanes.py) · [API 및 UI 테스트](../../tests/test_studio_v2_agentic_ui_and_api.py).
 
 - 2026-12-17 — Studio v2 채팅에 자동·빠른·심층 탐색(Bounded ReAct)을 추가하고 `paperthin:sip` 감사 및 독립 리뷰 후속 패치를 마쳤다. 재검색은 선택한 근거 범위·라운드 예산·시도 포커스 이력을 따르며, `expanded_match`는 2라운드 이후 신규 발췌문에만 허용하고 원 질문 식별자와 지정 구간의 직접 인용문(`quote_not_found`)을 검증한다. 플래너 400/422 추론 파라미터 거부 자동 재시도, 긴 문서 구간별 원본 `ReadReceipt` 인용, 실시간·재열기 탐색 모드(`자동`/`빠른`/`심층`) 및 `재열람` 표시를 단위 테스트와 실제 헤드리스 Chromium(`1440×900`/`390×844`, 넘침·오류 0건)으로 확인했다. [구현 계획](../../docs/plans/2026-12-17-studio-v2-adaptive-react-chat.md) · [현재 상태](../../docs/CURRENT_STATE.md#studio-v2-experiment) · [데이터 흐름](../../docs/repo-map/DATA_FLOW.md) · [회귀 테스트](../../tests/test_studio_v2_adaptive_react_chat.py).

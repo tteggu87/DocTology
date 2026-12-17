@@ -9,6 +9,20 @@ superseded_by: N/A
 
 ## Changed
 
+Studio v2 chat carries scoped referential follow-up subjects (stopping at scope-filtered boundaries) into 1st-round Sleek search, bipartite PPR, evidence checks, and checkpointed Lane 3 bulk aggregation; forwards boundary-checked unresolved SCR-Lite `missingEntities` to `plan_followup`; preserves `readPaths` in `StudioStore.chat_context`; and passes sanitized prior conversation turns in `<conversation_context>` across bulk and resumed runs. [Graph regressions](../tests/test_studio_v2_agentic_lanes.py)
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/MODULES.md`
+- `studio/core/chat_tools.py`
+- `studio/core/store.py`
+- `studio/graphs/chat_agent_lanes.py`
+- `studio/graphs/chat_graph.py`
+- `tests/test_studio_v2_agentic_lanes.py`
+- `wiki/_meta/log.md`
+
+## Studio v2 LangGraph 1.x Agentic Engine hardening
+
 Studio v2 LangGraph chat validates and recovers interrupted runs, invalidates deleted conversations, prioritizes topic hits in bulk selections, and cancels stalled upstream responses. Investigation tools bound file reads and preserve verified evidence windows. The planner uses document IDs, the citation verifier checks every direct quote, and the browser keeps scope retry and read-path state in sync. [API and browser regressions](../tests/test_studio_v2_agentic_ui_and_api.py) · [Graph regressions](../tests/test_studio_v2_agentic_lanes.py) · [Investigation tool regressions](../tests/test_studio_v2_chat_tools_and_ppr.py)
 
 - `docs/CURRENT_STATE.md`

@@ -361,7 +361,12 @@ class StudioStore:
                 ]
                 if paths and all(path_matches_source_scope(p, scope_cfg) for p in paths):
                     filtered.append({"role": row["role"], "content": row["content"], "receipts": json.loads(row["receipts_json"])})
-                    filtered.append({"role": assistant["role"], "content": assistant["content"], "receipts": receipts})
+                    filtered.append({
+                        "role": assistant["role"],
+                        "content": assistant["content"],
+                        "receipts": receipts,
+                        "readPaths": [p for p in read_paths if isinstance(p, str) and p],
+                    })
                 idx += 2
             else:
                 idx += 1

@@ -285,6 +285,9 @@ class _MapReduceState(TypedDict, total=False):
     run_id: str
     conversation_id: str
     query: str
+    search_query: str
+    followup_subject: list[str]
+    history_context: list[dict]
     mode_kind: str
     source_scope: dict[str, bool]
     candidate_metas: list[dict]
@@ -343,14 +346,15 @@ def _prepare_batches(state: _MapReduceState, runtime: BulkRuntime) -> dict:
     check_cancel(runtime.cancel_event)
     scope = state["source_scope"]
     scope_name = "wiki" if not scope["raw"] else ("raw" if not scope["wiki"] else "all")
-    topic, email = bulk_query_terms(state["query"])
+    search_query = state.get("search_query") or state["query"]
+    topic, email = bulk_query_terms(search_query)
     inv = runtime.inv
     if email:
         inv = DocumentInventory(runtime.retrieval, {
             path: file for path, file in inv.items()
             if is_outlook_path(path) or path in runtime.legacy_email_targets
         })
-    result = runtime.retrieval.search(topic or state["query"], limit=BULK_MAX_DOCS,
+    result = runtime.retrieval.search(topic or search_query, limit=BULK_MAX_DOCS,
                                       scope=scope_name, inventory=inv) if inv and (topic or email) else None
     rank = {candidate.path: index for index, candidate in enumerate(result.candidates)} if result else {}
     filters = {key: runtime.directives[key] for key in META_FILTERS}
@@ -426,7 +430,8 @@ def _map_worker(task: _MapWorkerInput, runtime: BulkRuntime) -> dict:
                     continue
                 receipt = runtime.retrieval.read_document(
                     path, limit=BULK_DOC_CHAR_LIMIT, inventory=runtime.inv,
-                    focus_query=runtime.state.query, resolve_links=False, verify_extracted=True,
+                    focus_query=runtime.directives.get("search_query") or runtime.state.query,
+                    resolve_links=False, verify_extracted=True,
                 )
                 if receipt.excerpt.strip():
                     receipts.append(receipt)
