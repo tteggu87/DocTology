@@ -155,7 +155,10 @@ class AdaptiveChatTests(unittest.TestCase):
         document = first + ("filler evidence.\n" * 1200) + later
 
         def plan(request):
-            self.assertTrue(json.loads(request.messages[-1].content)["readDocuments"][0]["truncated"])
+            planner_doc = json.loads(request.messages[-1].content)["readDocuments"][0]
+            self.assertTrue(planner_doc["truncated"])
+            self.assertIn("docId", planner_doc)
+            self.assertNotIn("path", planner_doc)
             if mutate:
                 self.write(FIRST, document.replace("Opening capacitor", "Revised capacitor"))
             return search_plan("Yield", targets=[(FIRST, "Later Yield")])

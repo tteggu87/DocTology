@@ -7,7 +7,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import datetime as dt
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
+from functools import partial
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+import io
 import ipaddress
 import json
 import math
@@ -22,7 +24,7 @@ import time
 from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPSHandler, Request, build_opener, urlopen
 
 from studio.core.reasoning import reasoning_fields, reasoning_profile, validate_format
 
@@ -36,7 +38,69 @@ _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
 
 
 class LLMCancelledError(RuntimeError):
-    """Raised when a queued or backing-off LLM call is cancelled by the caller."""
+    """Raised when the caller cancels an LLM request."""
+
+
+class _CancellableSocketReader(io.RawIOBase):
+    def __init__(self, sock, cancel_check: Callable[[], bool]) -> None:
+        super().__init__()
+        self._socket = sock
+        # Keep ownership of the socket descriptor after urllib closes its
+        # connection handle. Read directly to retry polling timeouts safely.
+        self._owner = sock.makefile("rb", buffering=0)
+        self._cancel_check = cancel_check
+        self._timeout = sock.gettimeout()
+        sock.settimeout(min(0.1, self._timeout) if self._timeout is not None else 0.1)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        started = time.monotonic()
+        while True:
+            if self._cancel_check():
+                raise LLMCancelledError("LLM request cancelled")
+            try:
+                return self._socket.recv_into(buffer)
+            except TimeoutError:
+                if self._timeout is not None and time.monotonic() - started >= self._timeout:
+                    raise
+
+    def close(self) -> None:
+        self._owner.close()
+        super().close()
+
+
+class _CancellableResponse(HTTPResponse):
+    def __init__(self, sock, *, cancel_check, **kwargs):
+        super().__init__(sock, **kwargs)
+        owner = self.fp
+        self.fp = io.BufferedReader(_CancellableSocketReader(sock, cancel_check))
+        owner.close()
+
+    def begin(self) -> None:
+        try:
+            super().begin()
+        except BaseException:
+            self.close()
+            raise
+
+
+def _open_cancellable(request: Request, timeout: float, cancel_check: Callable[[], bool]):
+    def connection(kind, host, **kwargs):
+        conn = kind(host, **kwargs)
+        conn.response_class = partial(_CancellableResponse, cancel_check=cancel_check)
+        return conn
+
+    class CancellableHTTPHandler(HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(partial(connection, HTTPConnection), req)
+
+    class CancellableHTTPSHandler(HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(partial(connection, HTTPSConnection), req, context=self._context)
+
+    return build_opener(CancellableHTTPHandler(), CancellableHTTPSHandler()).open(request, timeout=timeout)
 
 
 @dataclass(frozen=True, slots=True)
@@ -955,23 +1019,29 @@ class OpenAICompatibleClient:
                         http_req = _without_prompt_cache_key(http_req)
                         sent_cache_key = False
                 if request.cancel_check is not None and request.cancel_check():
-                    limiter.release(res_id)
                     raise LLMCancelledError("LLM request cancelled")
                 if abort_check():
                     limiter.release(res_id)
                     raise RuntimeError("LLM configuration changed while request was waiting")
-                resp = urlopen(http_req, timeout=self.timeout)
+                resp = (
+                    _open_cancellable(http_req, self.timeout, request.cancel_check) if request.cancel_check is not None
+                    else urlopen(http_req, timeout=self.timeout)
+                )
                 return resp, http_req, limiter, res_id
+            except LLMCancelledError:
+                limiter.release(res_id)
+                raise
             except HTTPError as exc:
-                if sent_cache_key and exc.code in (400, 422) and _rejects_prompt_cache_key(exc):
-                    limiter.release(res_id)
-                    exc.close()
-                    with self._lock:
-                        self._unsupported_cache_key_urls.add(base_url)
-                    continue
+                limiter.release(res_id)
+                if sent_cache_key and exc.code in (400, 422):
+                    with exc:
+                        rejects_cache_key = _rejects_prompt_cache_key(exc)
+                    if rejects_cache_key:
+                        with self._lock:
+                            self._unsupported_cache_key_urls.add(base_url)
+                        continue
                 if exc.code == 429:
                     retry_after = _parse_retry_after(exc.headers)
-                    limiter.release(res_id)
                     delay = limiter.record_rate_limit(endpoint, rate_limit_attempts, retry_after)
                     if (
                         rate_limit_attempts < self.max_retries_429
@@ -996,7 +1066,6 @@ class OpenAICompatibleClient:
                     raise _provider_error(exc, http_req) from None
                 if exc.code in _RETRYABLE_STATUSES and transient_attempts < self.max_retries_transient:
                     retry_after = _parse_retry_after(exc.headers)
-                    limiter.release(res_id)
                     if (retry_after is None or retry_after <= _MAX_RETRY_WAIT_SECONDS) and not abort_check():
                         exc.close()
                         delay = (
@@ -1018,7 +1087,6 @@ class OpenAICompatibleClient:
                         _sleep_cancellable(delay, request.cancel_check, abort_check=abort_check)
                         continue
                     raise _provider_error(exc, http_req) from None
-                limiter.release(res_id)
                 raise _provider_error(exc, http_req) from None
             except (URLError, TimeoutError, HTTPException, ConnectionError) as exc:
                 limiter.release(res_id)

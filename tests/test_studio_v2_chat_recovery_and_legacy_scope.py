@@ -149,7 +149,7 @@ class StudioChatRecoveryAndLegacyScopeTests(unittest.TestCase):
                 )
                 app = self.app(client)
                 with (
-                    patch("studio.core.llm.urlopen", side_effect=[_stream_without_answer(), _completion("복구 답변")]) as send,
+                    patch("studio.core.llm._open_cancellable", side_effect=[_stream_without_answer(), _completion("복구 답변")]) as send,
                     patch.object(client, "complete", wraps=client.complete) as complete,
                 ):
                     events = self.post_chat(app)
@@ -173,7 +173,7 @@ class StudioChatRecoveryAndLegacyScopeTests(unittest.TestCase):
                 yield event, state
 
         with (
-            patch("studio.core.llm.urlopen", side_effect=[_stream_without_answer(), _completion(" \n")]),
+            patch("studio.core.llm._open_cancellable", side_effect=[_stream_without_answer(), _completion(" \n")]),
             patch.object(WikiChatGraph, "run_stream", observe_run),
         ):
             events = self.post_chat(app)
@@ -194,7 +194,7 @@ class StudioChatRecoveryAndLegacyScopeTests(unittest.TestCase):
             with self.subTest(status=status):
                 error = HTTPError("http://localhost:9999", status, "invalid", {}, None)
                 with (
-                    patch("studio.core.llm.urlopen", side_effect=[_stream_without_answer(), error, _completion(content)]) as send,
+                    patch("studio.core.llm._open_cancellable", side_effect=[_stream_without_answer(), error, _completion(content)]) as send,
                     patch.object(client, "complete", wraps=client.complete) as complete,
                 ):
                     events = self.post_chat(app, conversation=f"chat-{status}")

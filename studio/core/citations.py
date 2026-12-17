@@ -329,7 +329,7 @@ class _WindowCitationIndex:
         quotes = _claim_quotes(claims)
         if quotes:
             section_text = "\n".join(line.text for line in lines).casefold()
-            if not any(quote in section_text for quote in quotes):
+            if not all(quote in section_text for quote in quotes):
                 return {}, "quote_not_found"
 
         def score(line: _Line) -> tuple[int, int, int]:

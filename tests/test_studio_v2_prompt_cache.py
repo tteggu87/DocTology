@@ -179,12 +179,12 @@ class PromptCacheClientTests(unittest.TestCase):
     def test_cancellation_between_rejection_and_fallback_prevents_dispatch(self):
         cancelled = False
 
-        def reject_and_cancel(request, timeout):
+        def reject_and_cancel(request, _timeout, _cancel_check):
             nonlocal cancelled
             cancelled = True
             raise self._http_error(request, 400, "Unknown field prompt_cache_key")
 
-        with patch.object(llm, "urlopen", side_effect=reject_and_cancel) as upstream:
+        with patch.object(llm, "_open_cancellable", side_effect=reject_and_cancel) as upstream:
             with self.assertRaises(llm.LLMCancelledError):
                 self.client.complete(replace(self.request, cancel_check=lambda: cancelled))
             upstream.assert_called_once()

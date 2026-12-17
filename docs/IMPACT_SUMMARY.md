@@ -9,6 +9,43 @@ superseded_by: N/A
 
 ## Changed
 
+Studio v2 LangGraph chat validates and recovers interrupted runs, invalidates deleted conversations, prioritizes topic hits in bulk selections, and cancels stalled upstream responses. Investigation tools bound file reads and preserve verified evidence windows. The planner uses document IDs, the citation verifier checks every direct quote, and the browser keeps scope retry and read-path state in sync. [API and browser regressions](../tests/test_studio_v2_agentic_ui_and_api.py) · [Graph regressions](../tests/test_studio_v2_agentic_lanes.py) · [Investigation tool regressions](../tests/test_studio_v2_chat_tools_and_ppr.py)
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/plans/2026-12-17-studio-v2-langgraph-agentic-engine-design.md`
+- `docs/plans/2026-12-17-studio-v2-langgraph-agentic-engine-master-plan.md`
+- `docs/plans/README.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `studio/api/routes_graphs.py`
+- `studio/api/server.py`
+- `studio/core/chat_tools.py`
+- `studio/core/checkpoint.py`
+- `studio/core/citations.py`
+- `studio/core/extractors.py`
+- `studio/core/llm.py`
+- `studio/core/retrieval.py`
+- `studio/core/sleek_ranking.py`
+- `studio/core/store.py`
+- `studio/graphs/chat_agent_lanes.py`
+- `studio/graphs/chat_graph.py`
+- `studio/graphs/state.py`
+- `studio/web/chat.js`
+- `studio/web/styles.css`
+- `tests/test_studio_v2_adaptive_react_chat.py`
+- `tests/test_studio_v2_agentic_lanes.py`
+- `tests/test_studio_v2_agentic_ui_and_api.py`
+- `tests/test_studio_v2_chat_recovery_and_legacy_scope.py`
+- `tests/test_studio_v2_chat_tools_and_ppr.py`
+- `tests/test_studio_v2_citations.py`
+- `tests/test_studio_v2_llm_settings.py`
+- `tests/test_studio_v2_prompt_cache.py`
+- `wiki/_meta/log.md`
+
+## Previous adaptive chat hardening
+
 Studio v2 chat supports bounded Auto and Deep retrieval while Fast preserves the five-stage path. Post-review hardening restricts `expanded_match` to newly read round-2+ excerpts, enforces direct-quote presence inside the cited window (`quote_not_found`), retries planner HTTP 400/422 reasoning rejections without `reasoning_effort`, tracks tried re-read focuses across rounds, accumulates multi-round retrieval flags, and displays search mode badges and section re-read labels in the live and reopened trace. Verified with unit tests and real headless Chromium (`1440×900` and `390×844`, 0px overflow, 0 console/CSP errors); live corporate gateway latency remains unverified. [Implementation plan](plans/2026-12-17-studio-v2-adaptive-react-chat.md) · [Regression tests](../tests/test_studio_v2_adaptive_react_chat.py)
 
 - `docs/CURRENT_STATE.md`

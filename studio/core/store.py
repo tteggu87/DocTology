@@ -12,6 +12,12 @@ import uuid
 
 
 _MAX_SAFE_TIMING_INT = (1 << 53) - 1
+_CHAT_TOOLS = ("filter_meta", "grep_literal", "peek_outline", "read_lines", "traverse_links")
+_DRILLDOWN_KINDS = ("identifier", "unread_doc", "truncated_section", "expand_scope")
+
+
+def _nonnegative_counts(data: dict[str, Any], *keys: str) -> dict[str, int]:
+    return {key: data[key] for key in keys if type(data.get(key)) is int and data[key] >= 0}
 
 
 def _safe_timing_int(value: Any) -> bool:
@@ -20,10 +26,9 @@ def _safe_timing_int(value: Any) -> bool:
 
 def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
     """Persist only display metrics, never candidate lists or document bodies."""
-    summary = {}
-    for key in ("scanCount", "scanTotal", "scanLimit", "readCalls", "passageHits"):
-        if type(usage.get(key)) is int and usage[key] >= 0:
-            summary[key] = usage[key]
+    summary: dict[str, Any] = _nonnegative_counts(
+        usage, "scanCount", "scanTotal", "scanLimit", "readCalls", "passageHits"
+    )
     for key in ("onnxUsed", "scanLimited"):
         if isinstance(usage.get(key), bool):
             summary[key] = usage[key]
@@ -54,6 +59,51 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
         keys = ("general", "email", "wiki", "raw")
         if all(type(source_scope.get(k)) is bool for k in keys):
             summary["sourceScope"] = {k: source_scope[k] for k in keys}
+    run_id = usage.get("runId")
+    if isinstance(run_id, str) and run_id.strip():
+        summary["runId"] = run_id.strip()[:64]
+    lane = usage.get("lane")
+    if lane in ("fast", "investigate", "map_reduce", "drill_down"):
+        summary["lane"] = lane
+    tools = usage.get("toolsUsed")
+    if isinstance(tools, list):
+        summary["toolsUsed"] = [
+            {"tool": item["tool"], "summary": item["summary"][:100], "hits": item["hits"],
+             "durationMs": item["durationMs"]}
+            for item in tools
+            if isinstance(item, dict) and item.get("tool") in _CHAT_TOOLS
+            and isinstance(item.get("summary"), str)
+            and type(item.get("hits")) is int and item["hits"] >= 0
+            and _safe_timing_int(item.get("durationMs"))
+        ][:12]
+    notebook = usage.get("notebook")
+    if isinstance(notebook, dict):
+        clean_notebook: dict[str, Any] = _nonnegative_counts(notebook, "cluesCount", "conflictsCount")
+        slots = notebook.get("slots")
+        if isinstance(slots, list):
+            clean_notebook["slots"] = [
+                {"label": item["label"][:40], "status": item["status"]}
+                for item in slots
+                if isinstance(item, dict) and isinstance(item.get("label"), str)
+                and item.get("status") in ("covered", "open")
+            ][:4]
+        summary["notebook"] = clean_notebook
+    map_reduce = usage.get("mapReduce")
+    if isinstance(map_reduce, dict):
+        clean_map: dict[str, Any] = _nonnegative_counts(
+            map_reduce, "totalMatched", "selectedDocs", "batches", "docsProcessed", "failedBatches"
+        )
+        if map_reduce.get("mode") in ("aggregate", "briefing"):
+            clean_map["mode"] = map_reduce["mode"]
+        summary["mapReduce"] = clean_map
+    drilldowns = usage.get("drillDowns")
+    if isinstance(drilldowns, list):
+        summary["drillDowns"] = [
+            {"id": item["id"][:32], "kind": item["kind"], "label": item["label"][:80]}
+            for item in drilldowns
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+            and item.get("kind") in _DRILLDOWN_KINDS and isinstance(item.get("label"), str)
+        ][:3]
     timings = usage.get("timings")
     if isinstance(timings, dict):
         clean_timings: dict[str, Any] = {}
@@ -65,7 +115,8 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
             clean_nodes = {
                 key: nodes[key]
                 for key in ("classify_query", "hybrid_retrieve", "read_and_expand", "plan_followup",
-                            "synthesize_answer", "verify_citations")
+                            "execute_tools", "clarify_scope", "map_reduce", "synthesize_answer",
+                            "verify_citations")
                 if _safe_timing_int(nodes.get(key))
             }
             if clean_nodes:
@@ -73,7 +124,7 @@ def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
         channels = timings.get("channels")
         if isinstance(channels, dict):
             clean_channels: dict[str, dict[str, Any]] = {}
-            for key in ("inventory", "onnx", "fts", "scan", "fusion"):
+            for key in ("inventory", "onnx", "fts", "scan", "fusion", "ppr"):
                 entry = channels.get(key)
                 if not isinstance(entry, dict):
                     continue
@@ -256,6 +307,13 @@ class StudioStore:
             ],
         }
 
+    def conversation_has_turns(self, conversation_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM messages WHERE conversation_id = ? AND role = 'assistant' LIMIT 1",
+                (conversation_id,),
+            ).fetchone() is not None
+
     def chat_context(
         self,
         conversation_id: str,
@@ -309,11 +367,23 @@ class StudioStore:
                 idx += 1
         return filtered
 
-    def delete_conversation(self, conversation_id: str) -> bool:
+    def delete_conversation(self, conversation_id: str, *, run_ids: list[str] | None = None) -> bool:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
             cursor = self._conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
-            return cursor.rowcount > 0
+            rows = self._conn.execute(
+                "SELECT id, status FROM graph_runs WHERE graph_id = 'wiki_chat' AND conversation_id = ?",
+                (conversation_id,),
+            ).fetchall()
+            self._conn.execute(
+                """UPDATE graph_runs SET status = 'cancelled',
+                       state_json = json_set(state_json, '$.status', 'cancelled'), updated_at = ?
+                   WHERE graph_id = 'wiki_chat' AND conversation_id = ? AND status <> 'cancelled'""",
+                (time.time(), conversation_id),
+            )
+        if run_ids is not None:
+            run_ids.extend(row["id"] for row in rows)
+        return cursor.rowcount > 0 or any(row["status"] != "cancelled" for row in rows)
 
     def append_turn_atomic(
         self,
@@ -326,6 +396,7 @@ class StudioStore:
         warnings: list[str],
         run_record: dict[str, Any],
         title_if_new: str | None = None,
+        require_resuming: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
         user_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -339,6 +410,15 @@ class StudioStore:
 
         with self._lock:
             with self._conn:
+                if require_resuming:
+                    claimed = self._conn.execute(
+                        """UPDATE graph_runs SET updated_at = ?
+                           WHERE id = ? AND graph_id = 'wiki_chat' AND status = 'resuming'
+                             AND conversation_id = ? AND json_extract(state_json, '$.workspace_root') = ?""",
+                        (now, run_id, conversation_id, workspace_root),
+                    )
+                    if not claimed.rowcount:
+                        raise ValueError("Chat resume is no longer active")
                 existing = self._conn.execute(
                     "SELECT id, title FROM conversations WHERE id = ?",
                     (conversation_id,),
@@ -436,6 +516,73 @@ class StudioStore:
             "createdAt": row["created_at"],
             "updatedAt": row["updated_at"],
         }
+
+    def claim_interrupted_chat_run(
+        self, run_id: str, *, workspace_root: str, conversation_id: str, option_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        # Acquire SQLite's write transaction before inspecting the saved options,
+        # including when two StudioStore instances share this database.
+        eligible = """id = :run_id AND graph_id = 'wiki_chat' AND status = 'interrupted'
+            AND conversation_id = :conversation_id AND json_extract(state_json, '$.workspace_root') = :root
+            AND (EXISTS (SELECT 1 FROM conversations WHERE id = :conversation_id AND workspace_root = :root)
+                OR (NOT EXISTS (SELECT 1 FROM conversations WHERE id = :conversation_id)
+                    AND NOT COALESCE(json_extract(state_json, '$.conversation_has_turns'), 0)
+                    AND NOT EXISTS (SELECT 1 FROM graph_runs AS prior WHERE prior.graph_id = 'wiki_chat'
+                        AND prior.conversation_id = :conversation_id AND prior.status = 'completed')))"""
+        params = dict(run_id=run_id, conversation_id=conversation_id, root=workspace_root,
+                      option=option_id, now=time.time())
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                f"""UPDATE graph_runs SET status = 'resuming', updated_at = :now
+                    WHERE {eligible}
+                      AND (:option IS NULL OR EXISTS (
+                          SELECT 1 FROM json_each(state_json, '$.interrupt.options') AS option
+                          WHERE json_extract(CASE WHEN option.type = 'object' THEN option.value END,
+                                             '$.id') = :option))""",
+                params,
+            )
+            if updated.rowcount:
+                return self.get_graph_run(run_id)
+            if option_id is not None and self._conn.execute(
+                f"SELECT 1 FROM graph_runs WHERE {eligible}", params,
+            ).fetchone():
+                raise ValueError("Invalid resume option")
+            return None
+
+    def finish_resuming_chat_run(self, record: dict[str, Any], status: str) -> bool:
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                """UPDATE graph_runs SET status = ?, state_json = ?, updated_at = ?
+                   WHERE id = ? AND graph_id = 'wiki_chat' AND status = 'resuming'""",
+                (status, json.dumps({**record, "status": status}, ensure_ascii=False), time.time(), record["run_id"]),
+            )
+            return bool(updated.rowcount)
+
+    def recover_orphaned_resuming_chat_runs(self, *, workspace_root: str) -> int:
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                """UPDATE graph_runs SET (status, state_json, updated_at) = (
+                       SELECT recovered, json_set(state_json, '$.status', recovered,
+                                                  '$.resume_recovered', recovered = 'interrupted'), :now
+                       FROM (SELECT CASE WHEN EXISTS (SELECT 1 FROM conversations
+                           WHERE id = graph_runs.conversation_id AND workspace_root = :root)
+                           THEN 'interrupted' ELSE 'cancelled' END AS recovered))
+                   WHERE graph_id = 'wiki_chat' AND status = 'resuming'
+                     AND json_extract(state_json, '$.workspace_root') = :root""",
+                dict(root=workspace_root, now=time.time()),
+            )
+            return updated.rowcount
+
+    def cancel_interrupted_chat_runs(self, *, workspace_root: str, conversation_id: str) -> int:
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                """UPDATE graph_runs SET status = 'cancelled',
+                       state_json = json_set(state_json, '$.status', 'cancelled'), updated_at = ?
+                   WHERE graph_id = 'wiki_chat' AND status IN ('interrupted', 'resuming')
+                     AND conversation_id = ? AND json_extract(state_json, '$.workspace_root') = ?""",
+                (time.time(), conversation_id, workspace_root),
+            )
+            return updated.rowcount
 
     def ingest_sources_for_target(self, target_path: str, *, limit: int = 24) -> list[str]:
         """Find source documents mapped to this page, including older runs."""

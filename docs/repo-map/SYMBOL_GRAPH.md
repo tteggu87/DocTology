@@ -8,6 +8,8 @@ superseded_by: N/A
 # High-impact symbols
 
 - [`WikiChatGraph._route_after_read` and `_route_after_plan`](../../studio/graphs/chat_graph.py) gate the retrieval loop using live evidence, mode, round and read budget. [`assess_evidence`](../../studio/core/evidence_check.py) permits an expanded-term match only after checking the original query identifiers. [`CitationIndex.resolve`](../../studio/core/citations.py) selects a matching original window and returns its pointer with the citation snippet.
+- [`handle_chat_resume`](../../studio/api/routes_graphs.py) claims an interrupted run through [`StudioStore.claim_interrupted_chat_run`](../../studio/core/store.py). [`WikiChatGraph.resume_stream`](../../studio/graphs/chat_graph.py) reads the saved selection in the checkpoint and dispatches the [bulk workers](../../studio/graphs/chat_agent_lanes.py). Turn persistence checks the claim in the same transaction that saves the answer. [`OpenAICompatibleClient`](../../studio/core/llm.py) polls for cancellation during HTTP response reads.
+
 
 - [`WikiIngestGraph._route_fan_out_drafts`](../../studio/graphs/ingest_graph.py) orders pending units by folder, source and original chunk index. [`OpenAICompatibleClient._open_with_retry`](../../studio/core/llm.py) owns rejection detection and cache key fallback for the request's configured base URL.
 

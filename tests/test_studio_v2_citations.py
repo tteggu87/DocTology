@@ -66,6 +66,13 @@ class CitationTests(unittest.TestCase):
         result = self.verify("[A](wiki/report.md#Page-1)", part)
         self.assertEqual(result.invalidated_citations[0]["status"], "anchor_ambiguous")
 
+    def test_every_direct_quote_on_an_anchor_must_match(self):
+        anchor = "[변경](wiki/report.md#page-2)"
+        self.assertTrue(self.verify(f'“변경 예산 2억” {anchor}.').verified_citations)
+        result = self.verify(f'“변경 예산 2억” 및 “가짜 예산 8억” {anchor}.')
+        self.assertFalse(result.verified_citations)
+        self.assertEqual([item["reason"] for item in result.invalidated_citations], ["quote_not_found"])
+
     def test_mismatched_quantity_is_advisory_independent_of_provenance(self):
         result = self.verify("변경 예산 8억 [표](wiki/report.md#page-2)")
         self.assertEqual(result.verified_citations[0]["quantitiesToCheck"], ["8억"])

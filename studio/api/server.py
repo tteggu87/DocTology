@@ -128,11 +128,14 @@ class StudioServerApp:
             workspace_root=self.workspace_root,
             read_only_workspace=(mode == "project"),
         )
+        self.store.recover_orphaned_resuming_chat_runs(workspace_root=str(self.workspace_root))
         self.checkpointer = create_checkpointer(self.workspace_root, mode=self.mode)
         self.ingest_controls = IngestControls()
         self.token = token or secrets.token_urlsafe(24)
         self.registry = GraphRegistry.default(
-            lambda: WikiChatGraph(self.retrieval, self.llm, skills=self.skills, store=self.store),
+            lambda: WikiChatGraph(
+                self.retrieval, self.llm, skills=self.skills, store=self.store, checkpointer=self.checkpointer,
+            ),
             ingest_factory=self.create_ingest_graph,
             lint_factory=lambda: WikiLintGraph(
                 self.workspace_root,

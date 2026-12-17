@@ -9,6 +9,13 @@ CHAT_SEARCH_MODES = {
     "auto": (2, 20, 10, 56_000),
     "deep": (3, 26, 12, 64_000),
 }
+BULK_MAX_DOCS = 40
+BULK_BATCH_SIZE = 4
+BULK_MAX_WORKERS = 10
+BULK_WORKER_CONCURRENCY = 3
+BULK_DOC_CHAR_LIMIT = 3000
+BULK_MAP_NOTE_CHARS = 600
+BULK_REDUCE_MAX_CHARS = 36_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +71,9 @@ class ChatState:
     warnings: list[str] = field(default_factory=list)
     status: str = "pending"
     search_mode: str = "fast"
+    lane: str = "fast"
+    interrupt: dict[str, Any] | None = None
+    drill_down_options: list[dict[str, str]] = field(default_factory=list)
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -75,6 +85,9 @@ class ChatState:
             "query": self.query,
             "model": self.model,
             "search_mode": self.search_mode,
+            "lane": self.lane,
+            "interrupt": self.interrupt,
+            "drillDownOptions": list(self.drill_down_options),
             "intent": self.intent,
             "candidate_paths": list(self.candidate_paths),
             "read_receipts": list(self.read_receipts),

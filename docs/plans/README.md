@@ -14,3 +14,5 @@ Use this directory for real multi-stage work. Do not create placeholder plans.
 - [Repo Docs CLI 회귀 대조·누락 검토·검증 교훈 확장 계획](2026-12-16-repo-docs-harness-regression-gaps-and-lessons.md) (completed)
 - [Studio v2 Outlook 다중 폴더 선택 및 불러오기·저장 성능 최적화 계획](2026-12-17-studio-v2-outlook-multifolder-and-optimization.md) (completed)
 - [Studio v2 문서 대화 적응형 재검색 및 심층 탐색(Bounded ReAct) 설계 계획](2026-12-17-studio-v2-adaptive-react-chat.md) (completed)
+- [Studio v2 LangGraph 1.x 통합 에이전틱 리서치 엔진 마스터 플랜](2026-12-17-studio-v2-langgraph-agentic-engine-master-plan.md) (completed)
+- [Studio v2 LangGraph 1.x 통합 에이전틱 리서치 엔진 상세 구현 설계](2026-12-17-studio-v2-langgraph-agentic-engine-design.md) (completed)

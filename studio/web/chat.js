@@ -6,12 +6,13 @@ const CHAT_GRAPH_NODES = [
   { key: "classify_query", label: "질의 분류", short: "분류" },
   { key: "hybrid_retrieve", label: "하이브리드 검색", short: "검색" },
   { key: "read_and_expand", label: "본문 읽기", short: "읽기" },
-  { key: "plan_followup", label: "재검색 계획", short: "재검색" },
+  { key: "plan_followup", label: "재검색 계획", optional: true },
+  { key: "execute_tools", label: "도구 실행", optional: true },
+  { key: "clarify_scope", label: "범위 확인", optional: true },
+  { key: "map_reduce", label: "병렬 집계", optional: true },
   { key: "synthesize_answer", label: "답변 생성", short: "생성" },
   { key: "verify_citations", label: "인용 검증", short: "검증" },
 ];
-
-const NODE_LABELS = Object.fromEntries(CHAT_GRAPH_NODES.map(item => [item.key, item.short]));
 
 const INTENT_LABELS = {
   lookup: "조회",
@@ -19,7 +20,7 @@ const INTENT_LABELS = {
   source_check: "출처 확인",
 };
 
-const CHANNEL_ORDER = ["inventory", "onnx", "fts", "scan", "fusion"];
+const CHANNEL_ORDER = ["inventory", "onnx", "fts", "scan", "fusion", "ppr"];
 
 const CHANNEL_LABELS = {
   inventory: "목록 수집",
@@ -27,7 +28,16 @@ const CHANNEL_LABELS = {
   fts: "SQLite FTS",
   scan: "본문 스캔",
   fusion: "융합·그래프",
+  ppr: "이분 그래프 PPR",
 };
+
+const CHAT_TOOL_LABELS = new Map([
+  ["filter_meta", "메타 필터"],
+  ["grep_literal", "정밀 검색"],
+  ["peek_outline", "목차 스캔"],
+  ["read_lines", "구간 열람"],
+  ["traverse_links", "링크 추적"],
+]);
 
 const SOURCE_TAG_LABELS = {
   onnx_semantic: "벡터",
@@ -70,7 +80,7 @@ function channelResultText(key, entry) {
     if (entry.active === false) return "비활성";
     return `${entry.hits ?? 0}건`;
   }
-  if (key === "fts") return `${entry.hits ?? 0}건`;
+  if (key === "fts" || key === "ppr") return `${entry.hits ?? 0}건`;
   if (key === "scan") {
     const scanned = entry.scanned ?? 0;
     const hits = entry.hits ?? 0;
@@ -456,6 +466,82 @@ export function createChatController({
     return parts.join(" · ");
   }
 
+  function agenticStrips(host) {
+    const tools = element("div", null, "chat-dag-tools");
+    const notebook = element("div", null, "chat-dag-notebook");
+    const map = element("div", null, "chat-dag-mapreduce");
+    tools.setAttribute("aria-label", "도구 실행");
+    notebook.setAttribute("aria-label", "근거 체크리스트");
+    map.setAttribute("role", "status");
+    host.append(tools, notebook, map);
+
+    function tool(item) {
+      const label = CHAT_TOOL_LABELS.get(item?.tool);
+      if (!label || tools.children.length >= 12) return;
+      const summary = typeof item.summary === "string" ? item.summary.trim().slice(0, 100) : "";
+      const hitsText = Number.isInteger(item.hits) ? `${item.hits}건` : "";
+      const metrics = [summary, hitsText && summary !== hitsText ? hitsText : "", formatDurationMs(item.durationMs)];
+      const chip = element("span", [label, ...metrics.filter(Boolean)].join(" · "), "chat-dag-chip");
+      chip.dataset.tool = item.tool;
+      tools.append(chip);
+    }
+
+    function updateNotebook(data) {
+      const chips = [];
+      for (const slot of Array.isArray(data.slots) ? data.slots.slice(0, 4) : []) {
+        if (typeof slot?.label !== "string" || !["covered", "open"].includes(slot.status)) continue;
+        chips.push(element("span", `${slot.status === "covered" ? "☑" : "☐"} ${slot.label.slice(0, 40)}`, "chat-dag-chip"));
+      }
+      chips.push(element("span", `단서 ${data.cluesCount ?? 0}건`, "chat-dag-chip"));
+      if (data.conflictsCount > 0) {
+        chips.push(element("span", `⚠ 시점·수치 충돌 ${data.conflictsCount}건`, "chat-dag-chip chat-dag-conflicts"));
+      }
+      notebook.replaceChildren(...chips);
+    }
+
+    function mapProgress(data) {
+      const total = data.total ?? data.batches ?? 0;
+      const completed = Math.max(0, Math.min(data.completed ?? total, total));
+      const bar = element("progress", null, "chat-dag-progress");
+      bar.setAttribute("max", String(Math.max(1, total)));
+      bar.setAttribute("value", String(completed));
+      bar.setAttribute("aria-label", "병렬 분석 진행률");
+      const failed = data.failedBatches > 0 ? ` · 실패 ${data.failedBatches}배치` : "";
+      const selected = Number.isInteger(data.selectedDocs) && Number.isInteger(data.totalMatched)
+        ? ` · 대상 ${data.selectedDocs}/${data.totalMatched}건` : "";
+      map.replaceChildren(bar, element("span",
+        `병렬 분석 ${completed}/${total} 배치 · ${data.docsProcessed ?? 0}건${failed}${selected}`));
+    }
+
+    return {
+      tool,
+      notebook: updateNotebook,
+      mapProgress,
+      restore(usage) {
+        if (Array.isArray(usage?.toolsUsed)) {
+          tools.replaceChildren();
+          for (const item of usage.toolsUsed) tool(item);
+        }
+        if (usage?.notebook) updateNotebook(usage.notebook);
+        if (usage?.mapReduce) mapProgress(usage.mapReduce);
+      },
+    };
+  }
+
+  function appendDrillDowns(host, usage) {
+    if (!usage?.runId || !Array.isArray(usage.drillDowns) || !usage.drillDowns.length) return;
+    const row = element("div", null, "chat-drilldown-row");
+    for (const chip of usage.drillDowns.slice(0, 3)) {
+      if (typeof chip?.id !== "string" || typeof chip.label !== "string") continue;
+      row.append(actionButton(`+ ${chip.label}`, () => sendChatMessage(chip.label, {
+        searchMode: "auto",
+        continueFromRunId: usage.runId,
+        drillDownId: chip.id,
+      }), "drilldown-chip"));
+    }
+    if (row.children.length) host.append(row);
+  }
+
   function traceSummary(readPaths, receipts, usage) {
     const paths = [...new Set(readPaths || [])];
     const verifiedCount = Array.isArray(receipts) ? receipts.length : 0;
@@ -492,7 +578,7 @@ export function createChatController({
       const nodesRow = element("div", null, "chat-dag-nodes");
       for (const spec of CHAT_GRAPH_NODES) {
         const ms = timings.nodes[spec.key];
-        if (spec.key === "plan_followup" && !Number.isFinite(ms) && !round) continue;
+        if (spec.optional && !Number.isFinite(ms)) continue;
         const card = element("div", null, "chat-dag-node");
         card.dataset.node = spec.key;
         card.dataset.status = Number.isFinite(ms) ? "done" : "pending";
@@ -515,6 +601,7 @@ export function createChatController({
 
     const channelStrip = buildChannelChips(timings?.channels, element);
     if (channelStrip) body.append(channelStrip);
+    agenticStrips(body).restore(usage);
 
     const feed = element("div", null, "chat-dag-feed");
     if (paths.length) {
@@ -560,7 +647,8 @@ export function createChatController({
   function liveChatTrace(host, initialSearchMode = null) {
     disposeActiveTraceFn?.();
 
-    const startedAt = performance.now();
+    let startedAt = performance.now();
+    let pausedAt = null;
     let userToggled = false;
     let disposed = false;
     let activeNode = null;
@@ -578,7 +666,6 @@ export function createChatController({
     const followupQueries = new Set();
     const readPathsSeen = new Set();
     const nodeMs = {};
-    let latestChannels = null;
 
     const details = element("details", null, "chat-dag-trace");
     details.open = true;
@@ -614,12 +701,13 @@ export function createChatController({
       card.append(head, metaEl);
       const ui = { card, timeEl, metaEl, label: spec.label };
       nodeUi.set(spec.key, ui);
-      if (spec.key === "plan_followup") nodesRow.insertBefore(card, nodeUi.get("synthesize_answer")?.card || null);
-      else nodesRow.append(card);
+      const next = spec.optional && CHAT_GRAPH_NODES.slice(CHAT_GRAPH_NODES.indexOf(spec) + 1)
+        .find(item => nodeUi.has(item.key));
+      nodesRow.insertBefore(card, next ? nodeUi.get(next.key).card : null);
       return ui;
     }
     for (const spec of CHAT_GRAPH_NODES) {
-      if (spec.key !== "plan_followup") addNode(spec);
+      if (!spec.optional) addNode(spec);
     }
 
     const queryHost = element("div", null, "chat-dag-followup-host");
@@ -630,7 +718,9 @@ export function createChatController({
     const docList = element("ul", null, "chat-dag-doc-list");
     feed.append(statusFeed, docListLabel, docList);
 
-    body.append(nodesRow, queryHost, channelHost, feed);
+    body.append(nodesRow, queryHost, channelHost);
+    const strips = agenticStrips(body);
+    body.append(feed);
     details.append(summary, body);
     host.replaceChildren(details);
 
@@ -649,11 +739,11 @@ export function createChatController({
       roundEl?.remove();
       roundEl = roundBadge(round);
       summary.insertBefore(roundEl, totalClock);
-      ensurePlanNode();
     }
 
-    function ensurePlanNode() {
-      return nodeUi.get("plan_followup") || addNode(CHAT_GRAPH_NODES.find(spec => spec.key === "plan_followup"));
+    function ensureNode(name) {
+      const spec = CHAT_GRAPH_NODES.find(item => item.key === name && item.optional);
+      return nodeUi.get(name) || (spec && addNode(spec));
     }
 
     function showQueries(queries) {
@@ -684,13 +774,11 @@ export function createChatController({
 
     function renderChannels(channels) {
       if (!channels || typeof channels !== "object") return;
-      latestChannels = channels;
       const strip = buildChannelChips(channels, element);
       if (strip) channelHost.replaceChildren(strip);
     }
 
-    const tick = setInterval(() => {
-      if (disposed) return;
+    function tickClock() {
       const now = performance.now();
       totalClock.textContent = formatDurationMs(now - startedAt);
       if (activeNode && activeNodeStartedAt !== null) {
@@ -703,7 +791,8 @@ export function createChatController({
         if (ui) ui.metaEl.textContent = `첫 토큰 대기 ${waited}`;
         headline.textContent = `답변 준비 중 · LLM 첫 토큰 대기 (${waited})`;
       }
-    }, 100);
+    }
+    let tick = setInterval(tickClock, 100);
 
     function stopClock() {
       if (disposed) return;
@@ -744,11 +833,33 @@ export function createChatController({
     }
     disposeActiveTraceFn = abortOrDispose;
 
+    function appendReadRow(payload) {
+      const { path } = payload;
+      const isReRead = Boolean(payload.reRead);
+      const focus = typeof payload.focus === "string" ? payload.focus.trim() : "";
+      docListLabel.classList.remove("hidden");
+      docListLabel.textContent = `읽은 문서 (${readCount})`;
+      const row = element("li", null, "chat-dag-doc-item");
+      if (isReRead) row.dataset.reread = "true";
+      const btn = actionButton(path, () => openDocument(path), "read-path");
+      const meta = element("span", null, "chat-dag-doc-meta");
+      const bits = [];
+      if (isReRead && focus) bits.push(focus);
+      const srcTag = summarizeSourceTags(payload.sources);
+      if (srcTag) bits.push(srcTag);
+      if (Number.isFinite(payload.chars)) bits.push(formatCharsShort(payload.chars));
+      if (Number.isFinite(payload.durationMs)) bits.push(formatDurationMs(payload.durationMs));
+      meta.textContent = bits.join(" · ");
+      if (isReRead) row.append(btn, element("span", "재열람", "chat-dag-reread"), meta);
+      else row.append(btn, meta);
+      docList.append(row);
+    }
+
     return {
       nodeStart(nodeName, payload = {}) {
         if (disposed) return;
         showRound(payload.round);
-        const ui = nodeName === "plan_followup" ? ensurePlanNode() : nodeUi.get(nodeName);
+        const ui = ensureNode(nodeName);
         if (!ui) return;
         activeNode = nodeName;
         activeNodeStartedAt = performance.now();
@@ -767,12 +878,14 @@ export function createChatController({
           ui.metaEl.textContent = "근거 확인 중";
         } else if (nodeName === "verify_citations") {
           headline.textContent = "답변 마무리 · 인용 근거 검증 중…";
+        } else {
+          headline.textContent = `답변 준비 중 · ${ui.label} 중…`;
         }
       },
       nodeEnd(nodeName, payload = {}) {
         if (disposed) return;
         showRound(payload.round);
-        const ui = nodeName === "plan_followup" ? ensurePlanNode() : nodeUi.get(nodeName);
+        const ui = ensureNode(nodeName);
         if (!ui) return;
         const ms = Number.isFinite(payload.durationMs)
           ? payload.durationMs
@@ -837,7 +950,6 @@ export function createChatController({
         const path = payload.path;
         if (!path) return;
         const isReRead = Boolean(payload.reRead);
-        const focus = typeof payload.focus === "string" ? payload.focus.trim() : "";
         readPathsSeen.add(path);
         readCount = readPathsSeen.size;
         if (Number.isFinite(payload.chars)) totalReadChars += payload.chars;
@@ -853,22 +965,7 @@ export function createChatController({
           ? `답변 준비 중 · 추가 구간 재열람 · ${fileName}`
           : `답변 준비 중 · 본문 읽기 (${progress}) · ${fileName}`;
 
-        docListLabel.classList.remove("hidden");
-        docListLabel.textContent = `읽은 문서 (${readCount})`;
-        const row = element("li", null, "chat-dag-doc-item");
-        if (isReRead) row.dataset.reread = "true";
-        const btn = actionButton(path, () => openDocument(path), "read-path");
-        const meta = element("span", null, "chat-dag-doc-meta");
-        const bits = [];
-        if (isReRead && focus) bits.push(focus);
-        const srcTag = summarizeSourceTags(payload.sources);
-        if (srcTag) bits.push(srcTag);
-        if (Number.isFinite(payload.chars)) bits.push(formatCharsShort(payload.chars));
-        if (Number.isFinite(payload.durationMs)) bits.push(formatDurationMs(payload.durationMs));
-        meta.textContent = bits.join(" · ");
-        if (isReRead) row.append(btn, element("span", "재열람", "chat-dag-reread"), meta);
-        else row.append(btn, meta);
-        docList.append(row);
+        appendReadRow(payload);
       },
       llmStatus(payload = {}) {
         if (disposed) return;
@@ -939,6 +1036,51 @@ export function createChatController({
         refreshStreamingHeadline();
         if (!userToggled) details.open = false;
       },
+      tool(payload) {
+        if (!CHAT_TOOL_LABELS.has(payload.tool)) return;
+        showRound(payload.round);
+        ensureNode("execute_tools");
+        strips.tool(payload);
+      },
+      notebook(payload) {
+        showRound(payload.round);
+        strips.notebook(payload);
+      },
+      mapProgress(payload) {
+        ensureNode("map_reduce");
+        strips.mapProgress(payload);
+      },
+      interrupt() {
+        tickClock();
+        clearInterval(tick);
+        pausedAt ??= performance.now();
+        activeNode = null;
+        activeNodeStartedAt = null;
+        const clarify = ensureNode("clarify_scope");
+        clarify.card.dataset.status = "interrupted";
+        clarify.timeEl.textContent = "선택 대기";
+        details.dataset.state = "interrupted";
+        headline.textContent = "분석 범위 선택 대기";
+      },
+      resume() {
+        if (disposed) return;
+        startedAt += performance.now() - pausedAt;
+        pausedAt = null;
+        const clarify = ensureNode("clarify_scope");
+        clarify.card.dataset.status = "done";
+        clarify.timeEl.textContent = formatDurationMs(nodeMs.clarify_scope) || "완료";
+        details.dataset.state = "running";
+        headline.textContent = "분석 재개 중…";
+        tick = setInterval(tickClock, 100);
+      },
+      cancel() {
+        stopClock();
+        const clarify = ensureNode("clarify_scope");
+        clarify.card.dataset.status = "cancelled";
+        clarify.timeEl.textContent = "취소";
+        details.dataset.state = "cancelled";
+        headline.textContent = "분석 취소";
+      },
       finish({ readPaths = [], receipts = [], usage = null } = {}) {
         stopClock();
         showMode(usage?.searchMode);
@@ -949,7 +1091,7 @@ export function createChatController({
           for (const [key, ms] of Object.entries(timings.nodes)) {
             if (Number.isFinite(ms)) {
               nodeMs[key] = ms;
-              const ui = key === "plan_followup" ? ensurePlanNode() : nodeUi.get(key);
+              const ui = ensureNode(key);
               if (ui) {
                 ui.card.dataset.status = "done";
                 ui.timeEl.textContent = formatDurationMs(ms);
@@ -957,11 +1099,17 @@ export function createChatController({
             }
           }
         }
-        if (timings.channels && !latestChannels) renderChannels(timings.channels);
-        else if (timings.channels) renderChannels(timings.channels);
+        renderChannels(timings.channels);
+        strips.restore(usage);
         if (Number.isFinite(timings.ttftMs)) ttftMs = timings.ttftMs;
         const totalMs = Number.isFinite(timings.totalMs) ? timings.totalMs : Math.round(performance.now() - startedAt);
-        const uniqueReadCount = [...new Set(readPaths)].length;
+        for (const path of readPaths) {
+          if (readPathsSeen.has(path)) continue;
+          readPathsSeen.add(path);
+          readCount = readPathsSeen.size;
+          appendReadRow({ path });
+        }
+        const uniqueReadCount = new Set(readPaths).size;
         const verifiedCount = Array.isArray(receipts) ? receipts.length : 0;
 
         details.dataset.state = "done";
@@ -1027,7 +1175,7 @@ export function createChatController({
         }
       });
       trace = element("div", null, "chat-run-trace");
-      if (content && readPaths) trace.append(traceSummary(readPaths, receipts, usage));
+      if (content && (readPaths || usage)) trace.append(traceSummary(readPaths, receipts, usage));
       box.append(trace);
       actions = element("div", null, "msg-actions");
       actions.hidden = !content;
@@ -1043,6 +1191,7 @@ export function createChatController({
     if (receipts && receipts.length) {
       box.append(citationRow(receipts));
     }
+    if (role === "assistant") appendDrillDowns(box, usage);
 
     if (role === "assistant" && usage) appendUsageBar(box, usage);
     if (warnings && warnings.length) {
@@ -1099,37 +1248,26 @@ export function createChatController({
     pill.setAttribute("aria-label", pill.textContent + (status === "done" ? " 완료" : " 진행 중"));
   }
 
-  async function sendChatMessage(query) {
+  async function sendChatMessage(query, options = {}) {
     if (!query.trim() || state.activeAbort) return;
 
     const request = ++chatRequest;
     const chat = $("chat-messages");
     const followAtStart = nearChatBottom(chat);
-    const selectedSearchMode = $("chat-search-mode-select")?.value || "auto";
+    const isDrillDown = Boolean(options.continueFromRunId && options.drillDownId);
+    const selectedSearchMode = isDrillDown ? (options.searchMode || "auto") : ($("chat-search-mode-select")?.value || "auto");
     appendMessageElement("user", query);
     const assistantUi = appendMessageElement("assistant", "");
     const trace = liveChatTrace(assistantUi.trace, selectedSearchMode);
     if (followAtStart) chat.scrollTop = chat.scrollHeight;
 
-    state.activeScanPaths.clear();
-    state.isStreaming = true;
-    assistantUi.evidence.content = "";
-    assistantUi.selectAnswer();
     const statusBar = $("stream-status");
-    $("node-pills").replaceChildren(...Object.entries(NODE_LABELS).map(([key, text]) => {
-      const step = element("span", text, "node-pill");
-      step.dataset.node = key;
+    $("node-pills").replaceChildren(...CHAT_GRAPH_NODES.filter(spec => !spec.optional).map(spec => {
+      const step = element("span", spec.short, "node-pill");
+      step.dataset.node = spec.key;
       return step;
     }));
-    statusBar.classList.remove("hidden");
-    $("send-chat-btn").disabled = true;
-    $("stop-chat-btn").classList.remove("hidden");
 
-    const controller = new AbortController();
-    state.activeAbort = controller;
-    updatePromoteButtonVisibility();
-
-    let completed = false;
     let accumulated = "";
     let sawVisibleToken = false;
     let verifiedReceipts = [];
@@ -1169,146 +1307,248 @@ export function createChatController({
       }
     }
 
-    try {
-      const resp = await fetch("/api/v2/chat/stream", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Studio-Token": state.token,
-        },
-        body: JSON.stringify({
-          query,
-          conversationId: state.activeConversationId || undefined,
-          model: $("model-input").value.trim(),
-          reasoningEffort: state.reasoningEffort,
-          searchMode: selectedSearchMode,
-          sourceScope: state.mode === "wiki" ? { ...state.sourceScope } : undefined,
-          expectedRoot: state.workspaceRoot,
-        }),
-        signal: controller.signal,
-      });
+    let phase;
+    function renderInterrupt(payload) {
+      const conversationId = state.activeConversationId;
+      const workspaceRoot = state.workspaceRoot;
+      const card = element("div", null, "chat-interrupt-card");
+      card.dataset.state = "interrupted";
+      const message = element("p", `일치하는 문서 ${payload.totalMatched ?? 0}건의 분석 범위를 선택하세요.`);
+      message.setAttribute("role", "status");
+      const actions = element("div", null, "chat-interrupt-actions");
+      card.append(message, actions);
 
-      if (!resp.ok || !resp.body) {
-        const errBody = await resp.json().catch(() => ({}));
-        throw new Error(errBody.error || `HTTP ${resp.status}`);
+      async function choose(optionId) {
+        if (card.dataset.state !== "interrupted" || request !== chatRequest
+            || conversationId !== state.activeConversationId || workspaceRoot !== state.workspaceRoot) return;
+        card.dataset.state = "resuming";
+        for (const button of actions.children) button.disabled = true;
+        await phase;
+        if (request !== chatRequest || state.activeAbort || workspaceRoot !== state.workspaceRoot) return;
+        phase = streamReply("/api/v2/chat/resume", {
+          runId: payload.runId, conversationId, optionId, expectedRoot: state.workspaceRoot,
+        }, { card, message, actions });
+        await phase;
       }
 
-      for await (const { eventType, payload } of readEvents(resp)) {
+      for (const option of payload.options || []) {
+        const count = Number.isInteger(option.count) && option.id !== "cancel" ? ` (${option.count}건)` : "";
+        actions.append(actionButton(option.label + count, () => choose(option.id)));
+      }
+      assistantUi.box.append(card);
+      return card;
+    }
+
+    async function streamReply(url, body, resumed = null) {
+      const controller = new AbortController();
+      state.activeAbort = controller;
+      state.activeScanPaths.clear();
+      state.isStreaming = true;
+      if (!resumed) assistantUi.selectAnswer();
+      statusBar.classList.remove("hidden");
+      $("send-chat-btn").disabled = true;
+      $("stop-chat-btn").classList.remove("hidden");
+      updatePromoteButtonVisibility();
+
+      let completed = false;
+      let interruptCard = null;
+      let resumeExpired = false;
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Studio-Token": state.token,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
         if (request !== chatRequest) return;
-        if (eventType === "node_start" && payload.node) {
-          updateNodePill(payload.node, "running");
-          trace.nodeStart(payload.node, payload);
-        } else if (eventType === "node_end" && payload.node) {
-          updateNodePill(payload.node, "done");
-          trace.nodeEnd(payload.node, payload);
-        } else if (eventType === "llm_status") {
-          const follow = nearChatBottom(chat);
-          trace.llmStatus(payload);
-          if (follow) jumpChat(true);
-        } else if (eventType === "token" && payload.text) {
-          if (!sawVisibleToken && payload.text.trim()) {
-            sawVisibleToken = true;
-            trace.firstToken();
-            assistantUi.bodyEl.classList.add("is-streaming");
-          }
-          accumulated += payload.text;
-          assistantUi.evidence.content = accumulated;
-          schedulePaint();
-        } else if (eventType === "tool_call" && state.isStreaming) {
-          const follow = nearChatBottom(chat);
-          if (payload.tool === "hybrid_retrieve") {
-            trace.retrieved(payload);
-            for (const candidate of payload.candidates || []) {
-              const path = typeof candidate === "string" ? candidate : candidate?.path;
-              if (path) state.activeScanPaths.add(path);
+        if (!resp.ok || (body.optionId !== "cancel" && !resp.body)) {
+          resumeExpired = resp.status === 404 || resp.status === 409;
+          const errBody = await resp.json().catch(() => ({}));
+          throw new Error(errBody.error || `HTTP ${resp.status}`);
+        }
+        if (body.optionId === "cancel") {
+          resumed.card.dataset.state = "cancelled";
+          resumed.message.textContent = "분석을 취소했습니다.";
+          trace.cancel();
+          return;
+        }
+        if (resumed) {
+          trace.resume();
+          resumed.card.hidden = true;
+        }
+
+        for await (const { eventType, payload } of readEvents(resp)) {
+          if (request !== chatRequest) return;
+          if (interruptCard) continue;
+          if (eventType === "node_start" && payload.node) {
+            updateNodePill(payload.node, "running");
+            trace.nodeStart(payload.node, payload);
+          } else if (eventType === "node_end" && payload.node) {
+            updateNodePill(payload.node, "done");
+            trace.nodeEnd(payload.node, payload);
+          } else if (eventType === "llm_status") {
+            const follow = nearChatBottom(chat);
+            trace.llmStatus(payload);
+            if (follow) jumpChat(true);
+          } else if (eventType === "token" && payload.text) {
+            if (!sawVisibleToken && payload.text.trim()) {
+              sawVisibleToken = true;
+              trace.firstToken();
+              assistantUi.bodyEl.classList.add("is-streaming");
             }
-          } else if (payload.tool === "read_document" && payload.path) {
-            state.activeScanPaths.add(payload.path);
-            const paths = assistantUi.evidence.readPaths;
-            if (!paths.includes(payload.path)) paths.push(payload.path);
-            trace.read(payload);
-          }
-          renderGraphPanel();
-          if (follow) jumpChat(true);
-        } else if (eventType === "citations") {
-          // The server resolves explicit source IDs to this turn's read paths.
-          if (typeof payload.answer === "string") {
-            accumulated = payload.answer;
+            accumulated += payload.text;
             assistantUi.evidence.content = accumulated;
+            schedulePaint();
+          } else if (eventType === "tool_call" && state.isStreaming) {
+            const follow = nearChatBottom(chat);
+            if (payload.tool === "hybrid_retrieve") {
+              trace.retrieved(payload);
+              for (const candidate of payload.candidates || []) {
+                const path = typeof candidate === "string" ? candidate : candidate?.path;
+                if (path) state.activeScanPaths.add(path);
+              }
+            } else if (payload.tool === "read_document" && payload.path) {
+              state.activeScanPaths.add(payload.path);
+              const paths = assistantUi.evidence.readPaths;
+              if (!paths.includes(payload.path)) paths.push(payload.path);
+              trace.read(payload);
+            } else {
+              trace.tool(payload);
+            }
+            renderGraphPanel();
+            if (follow) jumpChat(true);
+          } else if (eventType === "notebook_update") {
+            trace.notebook(payload);
+          } else if (eventType === "map_progress") {
+            trace.mapProgress(payload);
+          } else if (eventType === "interrupted") {
+            const follow = nearChatBottom(chat);
+            state.activeConversationId = payload.conversationId || state.activeConversationId;
+            trace.interrupt();
+            resumed?.card.remove();
+            interruptCard = renderInterrupt(payload);
+            if (follow) jumpChat(true);
+          } else if (eventType === "citations") {
+            // The server resolves explicit source IDs to this turn's read paths.
+            if (typeof payload.answer === "string") {
+              accumulated = payload.answer;
+              assistantUi.evidence.content = accumulated;
+            }
+            invalidated = payload.invalidated || [];
+            verifiedReceipts = payload.verified || [];
+            warnings = payload.warnings || [];
+            finishScan();
+          } else if (eventType === "error") {
+            throw new Error(payload.error || "응답 생성 실패");
+          } else if (eventType === "done") {
+            completed = true;
+            state.activeConversationId = payload.conversationId || state.activeConversationId;
+            verifiedReceipts = payload.verifiedCitations || verifiedReceipts;
+            if (Array.isArray(payload.readPaths)) {
+              const paths = payload.readPaths.filter(path => typeof path === "string" && path);
+              assistantUi.evidence.readPaths = [...new Set([...assistantUi.evidence.readPaths, ...paths])];
+            }
+            finishScan();
+            retrievalUsage = payload.retrievalUsage || null;
+            warnings = payload.warnings || warnings;
+            break;
           }
-          invalidated = payload.invalidated || [];
-          verifiedReceipts = payload.verified || [];
-          warnings = payload.warnings || [];
-          finishScan();
-        } else if (eventType === "error") {
-          throw new Error(payload.error || "응답 생성 실패");
-        } else if (eventType === "done") {
-          completed = true;
-          state.activeConversationId = payload.conversationId || state.activeConversationId;
-          verifiedReceipts = payload.verifiedCitations || verifiedReceipts;
-          finishScan();
-          retrievalUsage = payload.retrievalUsage || null;
-          warnings = payload.warnings || warnings;
-          break;
+        }
+        if (interruptCard) return;
+        if (!completed) throw new Error("답변 연결이 완료 전에 종료되었습니다.");
+        resumed?.card.remove();
+
+        const follow = nearChatBottom(chat);
+        cancelPaint();
+        assistantUi.bodyEl.classList.remove("is-streaming");
+        assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || "(응답이 비어 있습니다.)", verifiedReceipts));
+        trace.finish({
+          readPaths: assistantUi.evidence.readPaths,
+          receipts: verifiedReceipts,
+          usage: retrievalUsage,
+        });
+        if (verifiedReceipts.length) {
+          assistantUi.box.append(citationRow(verifiedReceipts));
+        }
+
+        appendDrillDowns(assistantUi.box, retrievalUsage);
+
+        for (const entry of invalidated) {
+          const location = entry.path + (entry.anchor ? "#" + entry.anchor : "");
+          if (warnings.some(warning => warning.endsWith(location))) continue;
+          const note = document.createElement("div");
+          note.className = "warning-chip";
+          note.textContent = "인용 제외 · " + location;
+          assistantUi.box.append(note);
+        }
+        if (retrievalUsage) {
+          appendUsageBar(assistantUi.box, retrievalUsage);
+        }
+        for (const w of warnings) {
+          const warnEl = document.createElement("div");
+          warnEl.className = "warning-chip";
+          warnEl.textContent = `주의: ${w}`;
+          assistantUi.box.appendChild(warnEl);
+        }
+        assistantUi.box.append(assistantUi.actions);
+        assistantUi.actions.hidden = !accumulated;
+        if (follow) jumpChat(true);
+        await refreshConversations().catch(reportError);
+        updatePromoteButtonVisibility();
+      } catch (err) {
+        if (request !== chatRequest) return;
+        const stopped = err.name === "AbortError";
+        if (resumed && !completed) {
+          resumed.card.hidden = false;
+          if (resumeExpired) {
+            resumed.card.dataset.state = "expired";
+            resumed.message.textContent = "이 분석은 만료되었거나 이미 처리되었습니다.";
+          } else {
+            resumed.card.dataset.state = "interrupted";
+            resumed.message.textContent = "분석 요청을 완료하지 못했습니다. 다시 선택해 주세요.";
+            for (const button of resumed.actions.children) button.disabled = false;
+            trace.interrupt();
+            interruptCard = resumed.card;
+          }
+        }
+        if (interruptCard) {
+          if (!stopped) showToast(err.message, "error");
+          return;
+        }
+        trace.fail(err.message, { stopped });
+        assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || (stopped ? "사용자가 생성을 중지했습니다." : err.message), verifiedReceipts));
+        assistantUi.actions.hidden = !accumulated;
+        if (!stopped) showToast(err.message, "error");
+      } finally {
+        if (!interruptCard) trace.dispose();
+        cancelPaint();
+        assistantUi.bodyEl.classList.remove("is-streaming");
+        if (request === chatRequest && state.isStreaming) finishScan();
+        if (request === chatRequest) statusBar.classList.add("hidden");
+        if (state.activeAbort === controller) {
+          state.activeAbort = null;
+          updatePromoteButtonVisibility();
+          $("send-chat-btn").disabled = false;
+          $("stop-chat-btn").classList.add("hidden");
         }
       }
-      if (!completed) throw new Error("답변 연결이 완료 전에 종료되었습니다.");
-
-      const follow = nearChatBottom(chat);
-      cancelPaint();
-      assistantUi.bodyEl.classList.remove("is-streaming");
-      assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || "(응답이 비어 있습니다.)", verifiedReceipts));
-      trace.finish({
-        readPaths: assistantUi.evidence.readPaths,
-        receipts: verifiedReceipts,
-        usage: retrievalUsage,
-      });
-      if (verifiedReceipts.length) {
-        assistantUi.box.append(citationRow(verifiedReceipts));
-      }
-
-      for (const entry of invalidated) {
-        const location = entry.path + (entry.anchor ? "#" + entry.anchor : "");
-        if (warnings.some(warning => warning.endsWith(location))) continue;
-        const note = document.createElement("div");
-        note.className = "warning-chip";
-        note.textContent = "인용 제외 · " + location;
-        assistantUi.box.append(note);
-      }
-      if (retrievalUsage) {
-        appendUsageBar(assistantUi.box, retrievalUsage);
-      }
-      for (const w of warnings) {
-        const warnEl = document.createElement("div");
-        warnEl.className = "warning-chip";
-        warnEl.textContent = `주의: ${w}`;
-        assistantUi.box.appendChild(warnEl);
-      }
-      assistantUi.box.append(assistantUi.actions);
-      assistantUi.actions.hidden = !accumulated;
-      if (follow) jumpChat(true);
-      await refreshConversations().catch(reportError);
-      updatePromoteButtonVisibility();
-    } catch (err) {
-      if (request !== chatRequest) return;
-      const stopped = err.name === "AbortError";
-      trace.fail(err.message, { stopped });
-      assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || (stopped ? "사용자가 생성을 중지했습니다." : err.message), verifiedReceipts));
-      assistantUi.actions.hidden = !accumulated;
-      if (!stopped) showToast(err.message, "error");
-    } finally {
-      trace.dispose();
-      cancelPaint();
-      assistantUi.bodyEl.classList.remove("is-streaming");
-      if (request === chatRequest && state.isStreaming) finishScan();
-      if (request === chatRequest) statusBar.classList.add("hidden");
-      if (state.activeAbort === controller) {
-        state.activeAbort = null;
-        updatePromoteButtonVisibility();
-        $("send-chat-btn").disabled = false;
-        $("stop-chat-btn").classList.add("hidden");
-      }
     }
+
+    phase = streamReply("/api/v2/chat/stream", {
+      query,
+      conversationId: state.activeConversationId || undefined,
+      model: $("model-input").value.trim(),
+      reasoningEffort: state.reasoningEffort,
+      searchMode: selectedSearchMode,
+      allowInterrupt: true,
+      ...(isDrillDown ? { continueFromRunId: options.continueFromRunId, drillDownId: options.drillDownId } : {}),
+      sourceScope: state.mode === "wiki" ? { ...state.sourceScope } : undefined,
+      expectedRoot: state.workspaceRoot,
+    });
+    await phase;
   }
 
   function newConversation() {

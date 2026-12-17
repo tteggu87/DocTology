@@ -18,7 +18,9 @@ from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    WRITES_IDX_MAP,
     get_checkpoint_id,
+    get_checkpoint_metadata,
 )
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -50,6 +52,9 @@ CREATE TABLE IF NOT EXISTS checkpoint_writes (
 """
 
 
+_SPECIAL_WRITE_INDICES = {"__no_writes__": min(WRITES_IDX_MAP.values(), default=0) - 1, **WRITES_IDX_MAP}
+
+
 class StudioSqliteSaver(BaseCheckpointSaver):
     """Thread-safe SQLite implementation of LangGraph BaseCheckpointSaver."""
 
@@ -64,7 +69,22 @@ class StudioSqliteSaver(BaseCheckpointSaver):
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
-            self._conn.commit()
+            with self._conn:
+                for channel, idx in _SPECIAL_WRITE_INDICES.items():
+                    self._conn.execute(
+                        """INSERT OR REPLACE INTO checkpoint_writes
+                           (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value, task_path)
+                           SELECT thread_id, checkpoint_ns, checkpoint_id, task_id, ?, channel, type, value, task_path
+                           FROM checkpoint_writes AS legacy
+                           WHERE idx >= 0 AND channel = ? AND NOT EXISTS (
+                               SELECT 1 FROM checkpoint_writes AS current
+                               WHERE (current.thread_id, current.checkpoint_ns, current.checkpoint_id,
+                                      current.task_id, current.idx) =
+                                     (legacy.thread_id, legacy.checkpoint_ns, legacy.checkpoint_id, legacy.task_id, ?))
+                           ORDER BY idx""",
+                        (idx, channel, idx),
+                    )
+                    self._conn.execute("DELETE FROM checkpoint_writes WHERE idx >= 0 AND channel = ?", (channel,))
 
     def close(self) -> None:
         with self._lock:
@@ -212,7 +232,7 @@ class StudioSqliteSaver(BaseCheckpointSaver):
         parent_id = configurable.get("checkpoint_id")
 
         ckpt_type, ckpt_blob = self.serde.dumps_typed(checkpoint)
-        meta_type, meta_blob = self.serde.dumps_typed(metadata)
+        meta_type, meta_blob = self.serde.dumps_typed(get_checkpoint_metadata(config, metadata))
 
         with self._lock:
             with self._conn:
@@ -253,22 +273,24 @@ class StudioSqliteSaver(BaseCheckpointSaver):
         checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
         checkpoint_id = str(configurable["checkpoint_id"])
 
-        rows = []
+        regular, special = [], []
         for idx, (channel, value) in enumerate(writes):
+            write_idx = _SPECIAL_WRITE_INDICES.get(channel, idx)
             val_type, val_blob = self.serde.dumps_typed(value)
-            rows.append(
-                (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, val_type, val_blob, task_path)
+            (special if write_idx < 0 else regular).append(
+                (thread_id, checkpoint_ns, checkpoint_id, task_id, write_idx, channel, val_type, val_blob, task_path)
             )
         with self._lock:
             with self._conn:
-                self._conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO checkpoint_writes
-                    (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value, task_path)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows,
-                )
+                for action, rows in (("IGNORE", regular), ("REPLACE", special)):
+                    self._conn.executemany(
+                        f"""
+                        INSERT OR {action} INTO checkpoint_writes
+                        (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value, task_path)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
 
     def delete_thread(self, thread_id: str) -> None:
         with self._lock:

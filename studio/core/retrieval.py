@@ -23,6 +23,7 @@ import unicodedata
 
 from studio.core.query_terms import expanded_terms, identifier_matches, identifier_span, particle_base
 from studio.core.gates import WriterLock
+from studio.core.extractors import extraction_issues
 from studio.core.model_preferences import disabled, preferences
 from studio.core.passage_windows import PassageRef
 from studio.core.passage_index import INDEX as PASSAGE_INDEX, passage_status
@@ -38,8 +39,10 @@ from studio.core.vector_search import semantic_candidates
 MAX_FILE_BYTES = 2_000_000
 _WINDOWS = os.name == "nt"
 VALID_MODES = {"wiki", "project"}
-_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#\s]+)(?:#[^)]*)?\)")
-_WIKI_LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
+# Bound each match attempt even on malformed runs of opening brackets.
+_MD_LINK_RE = re.compile(r"\[[^\[\]\r\n]{1,1024}\]\(([^)#\s]{1,1024})(?:#[^)\r\n]{0,1024})?\)")
+_WIKI_LINK_RE = re.compile(r"\[\[([^\[\]\r\n|#]{1,1024})(?:#[^\]\r\n|]{1,1024})?(?:\|[^\]\r\n]{1,1024})?\]\]")
+_MAX_LINKS_PER_KIND = 128
 _REPO_SKILL_RETRIEVAL = (
     Path(__file__).resolve().parent.parent.parent
     / ".agents"
@@ -66,13 +69,39 @@ def _extract_raw_link_targets(text: str) -> tuple[tuple[str, ...], tuple[str, ..
             target = match.group(1).strip()
             if target and not target.startswith(("http://", "https://", "mailto:")):
                 md_targets.setdefault(target, None)
+                if len(md_targets) >= _MAX_LINKS_PER_KIND:
+                    break
     wiki_targets: dict[str, None] = {}
     if "[[" in text:
         for match in _WIKI_LINK_RE.finditer(text):
             target = match.group(1).strip()
             if target:
                 wiki_targets.setdefault(target, None)
+                if len(wiki_targets) >= _MAX_LINKS_PER_KIND:
+                    break
     return tuple(md_targets), tuple(wiki_targets)
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def _read_regular_snapshot(candidate: Path, before: os.stat_result) -> bytes:
+    def open_regular(path, flags):
+        return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(candidate, "rb", opener=open_regular) as stream:
+        opened = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_size > MAX_FILE_BYTES
+                or _file_stamp(opened) != _file_stamp(before)):
+            raise ValueError("Document changed before reading")
+        # Use the observed size so file growth cannot consume the next file's budget.
+        raw = stream.read(opened.st_size + 1)
+        if len(raw) != opened.st_size or _file_stamp(os.fstat(stream.fileno())) != _file_stamp(opened):
+            raise ValueError("Document changed while reading")
+        if candidate.resolve(strict=True) != candidate or _file_stamp(candidate.lstat()) != _file_stamp(opened):
+            raise ValueError("Document was replaced while reading")
+        return raw
 
 
 def _linked(path: Path) -> bool:
@@ -1381,7 +1410,7 @@ class UnifiedRetrieval:
         self, relative_path: str, *, offset: int = 0, limit: int = 10000,
         focus_query: str = "", focus_hint: ReadHint = "",
         inventory: DocumentInventory | None = None,
-        resolve_links: bool = True,
+        resolve_links: bool = True, verify_extracted: bool = False,
     ) -> ReadReceipt:
         norm = str(relative_path).replace("\\", "/").lstrip("/")
         if not self._admitted_relatives_for_path(norm):
@@ -1389,12 +1418,16 @@ class UnifiedRetrieval:
         candidate = self.workspace_root / norm
         if not self._is_safe_regular_file(candidate):
             raise FileNotFoundError(f"Document not found or unsafe: {relative_path}")
-        resolved = candidate.resolve(strict=True)
-        raw = resolved.read_bytes()
+        if verify_extracted:
+            raw = _read_regular_snapshot(candidate, candidate.lstat())
+        else:
+            raw = candidate.resolve(strict=True).read_bytes()
         if len(raw) > MAX_FILE_BYTES:
             raise ValueError(f"Document exceeds 2MB limit: {relative_path}")
         digest = hashlib.sha256(raw).hexdigest()
         text = raw.decode("utf-8")
+        if verify_extracted and extraction_issues(self.workspace_root, norm, companion_text=text):
+            raise ValueError(f"Document extraction cannot be verified: {relative_path}")
         safe_offset = max(0, int(offset))
         safe_limit = max(1, min(int(limit), 50000))
         if not safe_offset and (focus_query or focus_hint):
@@ -1424,7 +1457,7 @@ class UnifiedRetrieval:
             ]
         return ReadReceipt(
             path=norm,
-            title=_extract_title(text, resolved.stem),
+            title=_extract_title(text, candidate.stem),
             sha256=digest,
             offset=safe_offset,
             length=len(excerpt),

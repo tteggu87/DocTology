@@ -14,6 +14,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 import math
 import re
+import time
 import unicodedata
 
 
@@ -116,6 +117,89 @@ class PPRResult:
     max_seed_score: float
     confidence_ratio: float
     qualified: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BipartitePPRResult:
+    scores: dict[str, float]
+    candidates: tuple[tuple[str, float, tuple[str, ...]], ...]
+    max_seed_score: float
+    duration_ms: int
+
+
+def run_bipartite_ppr(
+    doc_anchors: Mapping[str, Collection[str]],
+    seed_scores: Mapping[str, float],
+    *,
+    query_anchors: Collection[str] = (),
+    damping: float = 0.85,
+    iterations: int = 10,
+    min_confidence_ratio: float = 0.12,
+    max_results: int = 3,
+    max_anchor_df_ratio: float = 0.35,
+    min_hub_df: int = 8,
+) -> BipartitePPRResult:
+    """Diffuse document and query-anchor priors through separate node partitions."""
+    started = time.perf_counter()
+    if not 0 <= damping <= 1:
+        raise ValueError("damping must be between 0 and 1")
+    docs = {path: tuple(sorted(set(doc_anchors[path]) - {""})) for path in sorted(doc_anchors)}
+    postings: dict[str, list[str]] = {}
+    for path, anchors in docs.items():
+        for anchor in anchors:
+            postings.setdefault(anchor, []).append(path)
+    hub_limit = max(min_hub_df, int(len(docs) * max_anchor_df_ratio))
+    postings = {anchor: paths for anchor, paths in postings.items() if len(paths) <= hub_limit}
+    docs = {path: tuple(anchor for anchor in anchors if anchor in postings) for path, anchors in docs.items()}
+
+    seeds = {
+        path: score for path, score in sorted(seed_scores.items())
+        if path in docs and math.isfinite(score) and score > 0
+    }
+    query_nodes = sorted(set(query_anchors).intersection(postings))
+    doc_share = 0.5 if query_nodes else 1.0
+    scale = max(seeds.values(), default=1.0)
+    weights = {path: score / scale for path, score in seeds.items()}
+    total = sum(weights.values())
+    doc_prior = {path: doc_share * weight / total for path, weight in weights.items()}
+    anchor_share = 0.5 if seeds else 1.0
+    anchor_prior = {anchor: anchor_share / len(query_nodes) for anchor in query_nodes}
+    scores, anchor_scores = doc_prior, anchor_prior
+    via: dict[str, tuple[str, ...]] = {}
+
+    for _ in range(iterations):
+        dangling = sum(score for path, score in scores.items() if not docs[path])
+        restart = 1 - damping + damping * dangling
+        next_docs = {path: restart * value for path, value in doc_prior.items()}
+        next_anchors = {anchor: restart * value for anchor, value in anchor_prior.items()}
+        for path, score in scores.items():
+            if docs[path] and score > 0:
+                share = damping * score / len(docs[path])
+                for anchor in docs[path]:
+                    next_anchors[anchor] = next_anchors.get(anchor, 0.0) + share
+        incoming: dict[str, list[str]] = {}
+        for anchor, score in anchor_scores.items():
+            if score > 0 and damping > 0:
+                share = damping * score / len(postings[anchor])
+                for path in postings[anchor]:
+                    next_docs[path] = next_docs.get(path, 0.0) + share
+                    incoming.setdefault(path, []).append(anchor)
+        # First arrivals describe a route to a document. Later iterations can
+        # return its own mass through a private or unrelated anchor.
+        for path, anchors in incoming.items():
+            via.setdefault(path, tuple(sorted(anchors)))
+        scores, anchor_scores = next_docs, next_anchors
+
+    max_seed_score = max((scores.get(path, 0.0) for path in seeds), default=0.0)
+    floor = min_confidence_ratio * max_seed_score
+    candidates = tuple(sorted(
+        (
+            (path, score, via[path]) for path, score in scores.items()
+            if path not in seed_scores and score > 0 and score >= floor and path in via
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )[:max(0, max_results)])
+    return BipartitePPRResult(scores, candidates, max_seed_score, int((time.perf_counter() - started) * 1000))
 
 
 @dataclass(frozen=True, slots=True)

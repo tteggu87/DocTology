@@ -475,7 +475,7 @@ class LLMSettingsTest(StudioHTTPTestCase):
             max_retries_429=5,
         )
 
-        def raise_long_429(_req, timeout=60.0):
+        def raise_long_429(_req, _timeout, _cancel_check):
             hdrs = Message()
             hdrs["Retry-After"] = "30"
             threading.Timer(0.05, cancel_flag.set).start()
@@ -486,7 +486,7 @@ class LLMSettingsTest(StudioHTTPTestCase):
             cancel_check=cancel_flag.is_set,
         )
         t0 = time.monotonic()
-        with patch.object(llm_mod, "urlopen", side_effect=raise_long_429):
+        with patch.object(llm_mod, "_open_cancellable", side_effect=raise_long_429):
             with self.assertRaises(llm_mod.LLMCancelledError):
                 client.complete(req)
         self.assertLess(time.monotonic() - t0, 1.5)
@@ -660,14 +660,14 @@ class LLMSettingsTest(StudioHTTPTestCase):
         graph = WikiChatGraph(UnifiedRetrieval(self.root), client)
         cancel_ev = threading.Event()
 
-        def long_429(_req, timeout=60.0):
+        def long_429(_req, _timeout, _cancel_check):
             hdrs = Message()
             hdrs["Retry-After"] = "30"
             threading.Timer(0.05, cancel_ev.set).start()
             raise HTTPError("http://127.0.0.1:9999/v1/chat/completions", 429, "limit", hdrs, io.BytesIO(b""))
 
         t0 = time.monotonic()
-        with patch.object(llm_mod, "urlopen", side_effect=long_429):
+        with patch.object(llm_mod, "_open_cancellable", side_effect=long_429):
             states = [
                 st
                 for _ev, st in graph.run_stream(

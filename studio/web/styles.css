@@ -889,6 +889,7 @@ body {
 .chat-dag-trace[data-state="running"] { border-color: #c5d4ef; background: #f8fafd; }
 .chat-dag-trace[data-state="error"] { border-color: #e4c4bc; background: #fdf8f6; }
 .chat-dag-trace[data-state="stopped"] { border-color: var(--wire); }
+.chat-dag-trace[data-state="interrupted"] { border-color: var(--amber); background: var(--amber-soft); }
 .chat-dag-summary {
   display: flex; align-items: center; gap: 8px; padding: 7px 11px;
   cursor: pointer; list-style: none; user-select: none; color: var(--slate);
@@ -905,6 +906,7 @@ body {
 .chat-dag-trace[data-state="done"] .chat-dag-dot { background: var(--pine); }
 .chat-dag-trace[data-state="error"] .chat-dag-dot { background: var(--rust); }
 .chat-dag-trace[data-state="stopped"] .chat-dag-dot { background: var(--amber); }
+.chat-dag-trace[data-state="interrupted"] .chat-dag-dot { background: var(--amber); }
 .chat-dag-headline {
   flex: 1 1 auto; min-width: 0; font-weight: 560; color: var(--ink);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -962,6 +964,7 @@ body {
 .chat-dag-node[data-status="done"] { border-color: #cde0d6; opacity: 1; }
 .chat-dag-node[data-status="error"] { border-color: #d99f93; background: #fdf4f2; opacity: 1; }
 .chat-dag-node[data-status="stopped"] { border-color: var(--amber); opacity: 1; }
+.chat-dag-node[data-status="interrupted"] { border-color: var(--amber); }
 .chat-dag-node-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .chat-dag-node-dot {
   flex: none; width: 7px; height: 7px; border-radius: 50%;
@@ -1012,6 +1015,38 @@ body {
 }
 .chat-dag-channel-chip[data-slow="true"] .chat-dag-channel-time { color: var(--rust); }
 .chat-dag-channel-chip[data-inactive="true"] .chat-dag-channel-time { color: var(--muted); font-weight: 400; }
+.chat-dag-tools, .chat-dag-notebook, .chat-drilldown-row, .chat-interrupt-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px;
+}
+.chat-dag-tools:empty, .chat-dag-notebook:empty, .chat-dag-mapreduce:empty { display: none; }
+.chat-dag-chip {
+  min-width: 0; max-width: 100%; padding: 3px 8px; border: 1px solid var(--rule);
+  border-radius: 5px; background: var(--white); color: var(--slate); overflow-wrap: anywhere;
+}
+.chat-dag-conflicts { color: var(--amber); background: var(--amber-soft); }
+.chat-dag-mapreduce {
+  display: grid; gap: 4px; color: var(--slate);
+}
+.chat-dag-progress {
+  display: block; width: 100%; height: 8px; accent-color: var(--blue);
+}
+.chat-interrupt-card {
+  margin-block: 10px; padding: 10px 12px; border: 1px solid var(--amber);
+  border-radius: 8px; background: var(--amber-soft); color: var(--ink);
+}
+.chat-interrupt-card > p { margin: 0 0 8px; }
+.chat-interrupt-card[data-state="cancelled"] {
+  border-color: var(--rule); background: var(--paper); color: var(--slate);
+}
+.chat-interrupt-card:is([data-state="cancelled"], [data-state="expired"]) > p { margin: 0; }
+.chat-interrupt-card:is([data-state="cancelled"], [data-state="expired"]) .chat-interrupt-actions { display: none; }
+.chat-drilldown-row { margin-block: 8px; }
+.workbench .drilldown-chip {
+  min-width: 0; max-width: 100%; padding: 4px 9px; border: 1px solid var(--wire);
+  border-radius: 6px; color: var(--blue); font-size: var(--meta);
+  text-align: left; white-space: normal; overflow-wrap: anywhere;
+}
+.workbench .drilldown-chip:hover { background: var(--paper); border-color: var(--blue); }
 .chat-dag-feed { display: flex; flex-direction: column; gap: 4px; max-height: 156px; overflow: auto; }
 .chat-dag-status-log:empty { display: none; }
 .chat-dag-status-line {

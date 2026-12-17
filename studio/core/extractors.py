@@ -163,8 +163,8 @@ def legacy_pdf_preview(meta: dict[str, Any]) -> bool:
 
 
 def extraction_issues(root: Path, relative: str, *, allow_legacy_preview: bool = False,
-                      ocr_id: str | None = None) -> list[str]:
-    """Reopen both members of a Studio pair. Never follow a path from frontmatter."""
+                      ocr_id: str | None = None, companion_text: str | None = None) -> list[str]:
+    """Verify the original against a supplied companion snapshot or reopen both files."""
     suffix = ".extracted.md"
     if not relative.lower().endswith(suffix):
         return []
@@ -180,12 +180,18 @@ def extraction_issues(root: Path, relative: str, *, allow_legacy_preview: bool =
         path /= part
         if path.is_symlink():
             return ["INVALID_EXTRACTION_META"]
-    try:
-        if not path.is_file() or path.stat().st_size > _MAX_MARKDOWN_BYTES:
+    text = companion_text
+    if text is None:
+        try:
+            if not path.is_file() or path.stat().st_size > _MAX_MARKDOWN_BYTES:
+                return ["INVALID_EXTRACTION_META"]
+            with path.open("rb") as stream:
+                raw = stream.read(_MAX_MARKDOWN_BYTES + 1)
+            if len(raw) > _MAX_MARKDOWN_BYTES:
+                return ["INVALID_EXTRACTION_META"]
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeError):
             return ["INVALID_EXTRACTION_META"]
-        text = path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeError):
-        return ["INVALID_EXTRACTION_META"]
     meta = parse_original_source_meta(text)
     if not meta or meta["original_source"] != original or meta.get("source_format") != ext[1:]:
         return ["INVALID_EXTRACTION_META"]
