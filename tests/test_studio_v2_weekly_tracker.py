@@ -342,6 +342,83 @@ class TrackerFixture(unittest.TestCase):
         self.store.save_tracker_config(self.workspace, {"stalled_weeks": 4})
         self.assertNotEqual(self.by_title()["초음파 장비 납품"]["status"], "copy_paste_stalled")
 
+    def test_copy_paste_catches_date_bumped_repeats_and_survives_one_week_holiday_gap(self):
+        for day, stamp in (("2026-12-01", "12/01"), ("2026-12-15", "12/15"), ("2026-12-22", "12/22")):
+            self.source(day, "품질", [
+                self.action("포장 라인 센서 교정", summary=f"{stamp} 기준 검토 중, 차주 재확인"),
+            ])
+        self.sync()
+        item = self.by_title()["포장 라인 센서 교정"]
+        self.assertEqual(item["status"], "copy_paste_stalled")
+        self.assertEqual(item["copyPasteDiff"]["similarity"], 1.0)
+
+    def test_semantic_pool_links_beyond_80_observations_and_tie_breaks_in_multiple_batches(self):
+        from studio.core.tracker_projection import cluster_tracker_observations, resolve_tracker_pairs
+
+        observations = [
+            {
+                "observation_id": "id_first", "source_path": "raw/outlook/weekly/w0.md",
+                "title": "A라인 수율 저하 개선", "conversation_id": "", "order": 0,
+                "department": "품질", "owner": "", "summary": "", "next_action": "",
+            },
+        ]
+        vectors = {"A라인 수율 저하 개선": (1.0, 0.0)}
+        for idx in range(1, 90):
+            title = f"별개 과제 {idx}"
+            observations.append({
+                "observation_id": f"id_{idx}", "source_path": f"raw/outlook/weekly/w{idx}.md",
+                "title": title, "conversation_id": "", "order": idx,
+                "department": "생산", "owner": "", "summary": "", "next_action": "",
+            })
+            vectors[title] = (0.0, 1.0)
+        observations.append({
+            "observation_id": "id_match", "source_path": "raw/outlook/weekly/w90.md",
+            "title": "1라인 불량률 조치", "conversation_id": "", "order": 90,
+            "department": "품질", "owner": "", "summary": "", "next_action": "",
+        })
+        vectors["1라인 불량률 조치"] = (0.99, 0.14)
+        groups, _, _ = cluster_tracker_observations(observations, {}, vectors)
+        linked_group = next(g for g in groups if any(row["observation_id"] == "id_first" for row in g))
+        self.assertIn("id_match", [row["observation_id"] for row in linked_group])
+
+        pairs = [
+            {"pair_id": f"p{i}", "edge": (f"a{i}", f"b{i}"), "previous": {"title": f"prev {i}"},
+             "current": {"title": f"curr {i}"}}
+            for i in range(14)
+        ]
+        batch_sizes = []
+
+        class BatchModel:
+            def complete(self, request):
+                payload = json.loads(request.messages[1].content)
+                batch_sizes.append(len(payload["pairs"]))
+                return type("Resp", (), {
+                    "content": json.dumps({"links": [p["pair_id"] for p in payload["pairs"][:2]]}),
+                })()
+
+        resolved = resolve_tracker_pairs(BatchModel(), pairs)
+        self.assertEqual(batch_sizes, [10, 4])
+        self.assertEqual(len(resolved), 14)
+        self.assertEqual(sum(resolved.values()), 4)
+
+    def test_alibi_accepts_semantic_hybrid_hits_without_exact_title_word_overlap(self):
+        self.source("2026-12-01", "품질", [self.action("A라인 수율 저하 개선")])
+        self.source("2026-12-08", "품질", [self.action("기타 정기 점검")])
+        paraphrased = "raw/outlook/Inbox/2026-12-06-mail.md"
+        self.write(paraphrased, "---\ndate: 2026-12-06\n---\n# 1라인 불량률 조치 완료\n현장 적용 끝났습니다.\n")
+        self.sync()
+        retrieval = UnifiedRetrieval(
+            self.root,
+            profile="baseline",
+            semantic_search_fn=lambda query, limit: [
+                {"path": paraphrased, "score": 0.91, "snippet": "1라인 불량률 조치 완료", "title": "1라인 불량률 조치 완료"},
+            ],
+        )
+        items = self.by_title(retrieval=retrieval)
+        alibi = items["A라인 수율 저하 개선"]["alibi"]
+        self.assertEqual(alibi["status"], "activity_detected")
+        self.assertEqual([hit["path"] for hit in alibi["hits"]], [paraphrased])
+
     def test_due_date_slips_across_weeks_have_count_and_cumulative_days(self):
         due_dates = ["2026-12-20", "2026-12-27", "2027-01-03"]
         for n, (day, due) in enumerate(zip(("2026-12-01", "2026-12-08", "2026-12-15"), due_dates)):
@@ -400,7 +477,7 @@ class TrackerFixture(unittest.TestCase):
         retrieval.search = Mock(wraps=retrieval.search)
         items = self.by_title(retrieval=retrieval)
         self.assertEqual(retrieval.search.call_count, 2)
-        self.assertTrue(all(call.kwargs["lexical_only"] for call in retrieval.search.call_args_list))
+        self.assertTrue(all(not call.kwargs["lexical_only"] for call in retrieval.search.call_args_list))
         self.assertNotIn("alibi", items[active])
         self.assertEqual(items[silent]["alibi"], {"status": "silent", "count": 0, "hits": []})
         alibi = items[title]["alibi"]

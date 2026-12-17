@@ -12,9 +12,20 @@ from .chat_tools import _frontmatter_fields, _parse_facts, _timestamp
 from .retrieval import DocumentInventory, UnifiedRetrieval
 
 
-_NUMBERS = re.compile(r"\d{4}[-./]\d{1,2}[-./]\d{1,2}|[+-]?\d+(?:[.,]\d+)*\s*%?")
+_DATE_OR_WEEK = re.compile(
+    r"\b\d{4}[-./]\d{1,2}[-./]\d{1,2}\b"
+    r"|\b\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일"
+    r"|\b\d{1,2}\s*월\s*\d{1,2}\s*일"
+    r"|(?<!\d)(?:0?[1-9]|1[0-2])[./](?:0?[1-9]|[12]\d|3[01])(?!\d)"
+    r"|\b(?:20\d{2}-)?w\d{1,2}\b"
+    r"|\b\d{1,2}\s*주\s*차",
+    re.IGNORECASE,
+)
+_PROGRESS_NUMBERS = re.compile(r"[+-]?\d+(?:[.,]\d+)*(?:\s*/\s*\d+(?:[.,]\d+)*)?\s*%?")
 _WORDS = re.compile(r"[^\W_]+")
 _ALIBI_LIMIT = 16
+_ALIBI_MAX_SCAN_FILES = 400
+_MAX_OBSERVATION_GAP_DAYS = 14
 _cache_lock = Lock()
 _alibi_caches = WeakKeyDictionary()
 
@@ -33,8 +44,10 @@ def _copy_text(row):
 
 
 def _copy_similarity(left, right):
-    left, right = (_normalized(text) for text in (left, right))
-    if [part.strip() for part in _NUMBERS.findall(left)] != [part.strip() for part in _NUMBERS.findall(right)]:
+    left, right = (_DATE_OR_WEEK.sub(" ", _normalized(text)) for text in (left, right))
+    if [part.strip() for part in _PROGRESS_NUMBERS.findall(left)] != [
+        part.strip() for part in _PROGRESS_NUMBERS.findall(right)
+    ]:
         return 0.0
     left, right = (" ".join(_WORDS.findall(value)) for value in (left, right))
     if not left or not right:
@@ -55,7 +68,9 @@ def observation_risks(observations, repeat_weeks):
     consecutive = []
     for week, row in reversed(weekly.items()):
         monday = date.fromisoformat(f"{week}-1")
-        if row["analysis_status"] == "done" or (consecutive and (consecutive[-1][0] - monday).days != 7):
+        if row["analysis_status"] == "done" or (
+            consecutive and (consecutive[-1][0] - monday).days > _MAX_OBSERVATION_GAP_DAYS
+        ):
             break
         consecutive.append((monday, row))
         if len(consecutive) == repeat_weeks:
@@ -152,10 +167,10 @@ class TrackerAlibiSearch:
             }
             self.inventory = DocumentInventory(self.retrieval, paths)
         query = " ".join((title, owner)).strip()
-        result = self.retrieval.search(query, lexical_only=True, limit=_ALIBI_LIMIT,
-                                       max_scan_files=160, inventory=self.inventory)
+        result = self.retrieval.search(query, lexical_only=False, limit=_ALIBI_LIMIT,
+                                       max_scan_files=_ALIBI_MAX_SCAN_FILES, inventory=self.inventory)
         # Retrieval can match query terms independently. Require title overlap
-        # before labelling a hit as activity on this action.
+        # on lexical-only hits, while allowing semantic/hybrid ONNX hits through.
         terms = {word for word in _WORDS.findall(_normalized(title)) if len(word) >= 2}
         full_title = " ".join(_WORDS.findall(_normalized(title)))
         hits = []
@@ -168,13 +183,20 @@ class TrackerAlibiSearch:
                 day = _document_day(path, header.excerpt, self.inventory[path])
             except (OSError, ValueError, RuntimeError):
                 continue
+            if day <= last_seen or not full_title:
+                continue
             text = " ".join(_WORDS.findall(_normalized(
                 f"{candidate.title} {candidate.snippet} {header.excerpt}"
             )))
-            if day <= last_seen or not full_title or (
-                full_title not in text
-                and (not terms or sum(term in text for term in terms) * 2 <= len(terms))
-            ):
+            lexical_match = full_title in text or (
+                bool(terms) and sum(term in text for term in terms) * 2 > len(terms)
+            )
+            semantic_match = (
+                candidate.score > 0
+                and ("semantic" in (candidate.source or "") or "hybrid" in (candidate.source or "")
+                     or candidate.passage is not None)
+            )
+            if not (lexical_match or semantic_match):
                 continue
             hits.append({"path": path, "title": candidate.title,
                          "date": day, "snippet": candidate.snippet})
