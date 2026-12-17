@@ -1,19 +1,118 @@
-"""SQLite persistence for Studio v2 conversations, receipts, and graph runs."""
+"""SQLite persistence for Studio v2 conversations, graph runs, and tracker state."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import date
+from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
 from typing import Any
+import unicodedata
 import uuid
+
+from studio.core.tracker_projection import (
+    cluster_tracker_observations,
+    normalize_tracker_department,
+    resolve_tracker_pairs,
+    tracker_department_hint,
+    tracker_title_vectors,
+    tracker_text_similarity,
+)
 
 
 _MAX_SAFE_TIMING_INT = (1 << 53) - 1
 _CHAT_TOOLS = ("filter_meta", "grep_literal", "peek_outline", "read_lines", "traverse_links")
 _DRILLDOWN_KINDS = ("identifier", "unread_doc", "truncated_section", "expand_scope")
+_TRACKER_CONFIG_JSON = {
+    "source_folders": "[]",
+    "subject_keywords": "[]",
+    "department_aliases": "{}",
+    "department_presets": "[]",
+    "visible_departments": "null",
+}
+_TRACKER_SOURCE_FIELDS = (
+    "source_path", "sha256", "report_week", "report_date",
+    "department", "received_at", "subject", "sender",
+)
+_TRACKER_OBSERVATION_FIELDS = (
+    "title", "owner", "analysis_status", "summary", "next_action", "due_date", "evidence_quote",
+    "raw_department", "department", "line_start",
+)
+_TRACKER_OVERRIDE_FIELDS = (
+    "manual_status", "pinned", "note", "owner_override", "due_date_override",
+    "title_override", "department_override", "merged_into", "deleted_at",
+)
+_TRACKER_STATUSES = ("not_analyzed", "in_progress", "done", "blocked")
+_UNSET = object()
+
+
+def _tracker_signature(department: str, title: str) -> str:
+    def normalize(text: str) -> str:
+        normalized = unicodedata.normalize("NFKC", text).casefold().strip()
+        return re.sub(r"[\W_]+", "", normalized) or normalized
+
+    return json.dumps([normalize(department), normalize(title)], ensure_ascii=False)
+
+
+def _tracker_date(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
+def _tracker_strings(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(s, str) and s.strip() for s in value)
+
+
+def _validate_tracker_config(patch: dict[str, Any]) -> None:
+    for key, value in patch.items():
+        if key in {"source_folders", "subject_keywords"}:
+            valid = _tracker_strings(value)
+        elif key == "visible_departments":
+            valid = value is None or _tracker_strings(value)
+        elif key == "department_aliases":
+            valid = isinstance(value, dict) and _tracker_strings(list(value)) and _tracker_strings(list(value.values()))
+        elif key == "department_presets":
+            valid = isinstance(value, list) and all(
+                isinstance(preset, dict) and isinstance(preset.get("name"), str)
+                and preset["name"].strip() and _tracker_strings(preset.get("departments"))
+                for preset in value
+            )
+            if valid:
+                valid = len({preset["name"] for preset in value}) == len(value)
+        elif key in {"stalled_weeks", "drop_weeks"}:
+            valid = type(value) is int and value >= 1
+        elif key == "auto_sync_on_ingest":
+            valid = type(value) is bool
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"Invalid tracker config field: {key}")
+
+
+def _validate_tracker_item(patch: dict[str, Any]) -> None:
+    for key, value in patch.items():
+        if key == "manual_status":
+            valid = value in (None, "done", "active", "archived")
+        elif key == "pinned":
+            valid = type(value) is bool
+        elif key in {"title", "department"}:
+            valid = isinstance(value, str) and bool(value.strip())
+        elif key in {"owner", "note"}:
+            valid = isinstance(value, str)
+        elif key == "due_date":
+            valid = value == "" or _tracker_date(value)
+        else:
+            valid = False
+        if not valid:
+            raise ValueError(f"Invalid tracker item field: {key}")
 
 
 def _nonnegative_counts(data: dict[str, Any], *keys: str) -> dict[str, int]:
@@ -219,9 +318,163 @@ class StudioStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS tracker_config (
+                    workspace_root TEXT PRIMARY KEY,
+                    source_folders_json TEXT NOT NULL DEFAULT '[]',
+                    subject_keywords_json TEXT NOT NULL DEFAULT '[]',
+                    department_aliases_json TEXT NOT NULL DEFAULT '{}',
+                    department_presets_json TEXT NOT NULL DEFAULT '[]',
+                    visible_departments_json TEXT NOT NULL DEFAULT 'null',
+                    stalled_weeks INTEGER NOT NULL DEFAULT 2,
+                    drop_weeks INTEGER NOT NULL DEFAULT 1,
+                    auto_sync_on_ingest INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tracker_processed_sources (
+                    workspace_root TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    report_week TEXT NOT NULL,
+                    report_date TEXT NOT NULL,
+                    department TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    excluded INTEGER NOT NULL DEFAULT 0,
+                    processed_at REAL,
+                    PRIMARY KEY (workspace_root, source_path)
+                );
+                CREATE TABLE IF NOT EXISTS tracker_items (
+                    id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL,
+                    department TEXT NOT NULL,
+                    owner TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    aliases_json TEXT NOT NULL DEFAULT '[]',
+                    first_seen_week TEXT NOT NULL,
+                    last_seen_week TEXT NOT NULL,
+                    due_date TEXT NOT NULL DEFAULT '',
+                    analysis_status TEXT NOT NULL,
+                    latest_next_action TEXT NOT NULL DEFAULT '',
+                    manual_status TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    owner_override TEXT,
+                    due_date_override TEXT,
+                    merged_into TEXT,
+                    deleted_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tracker_mentions (
+                    id TEXT PRIMARY KEY,
+                    item_id TEXT NOT NULL REFERENCES tracker_items(id) ON DELETE CASCADE,
+                    origin_item_id TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    report_week TEXT NOT NULL,
+                    report_date TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL,
+                    source_position INTEGER NOT NULL,
+                    analysis_status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    next_action TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    due_date TEXT NOT NULL DEFAULT '',
+                    evidence_quote TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tracker_observations (
+                    observation_id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    source_sha256 TEXT NOT NULL,
+                    source_position INTEGER NOT NULL,
+                    department TEXT NOT NULL,
+                    raw_department TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    owner TEXT NOT NULL,
+                    analysis_status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    next_action TEXT NOT NULL,
+                    due_date TEXT NOT NULL,
+                    evidence_quote TEXT NOT NULL,
+                    line_start INTEGER NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    report_week TEXT NOT NULL,
+                    report_date TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS tracker_observations_by_source
+                    ON tracker_observations(workspace_root, source_path, source_sha256);
+                CREATE TABLE IF NOT EXISTS tracker_extraction_cache (
+                    workspace_root TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    skipped_count INTEGER NOT NULL,
+                    warnings_json TEXT NOT NULL,
+                    PRIMARY KEY (workspace_root, source_path, sha256)
+                );
+                CREATE INDEX IF NOT EXISTS tracker_extractions_by_hash
+                    ON tracker_extraction_cache(workspace_root, sha256);
+                CREATE TABLE IF NOT EXISTS tracker_overrides (
+                    workspace_root TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    manual_status TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '',
+                    owner_override TEXT,
+                    due_date_override TEXT,
+                    title_override TEXT,
+                    department_override TEXT,
+                    merged_into TEXT,
+                    deleted_at REAL,
+                    PRIMARY KEY (workspace_root, item_id)
+                );
+                CREATE TABLE IF NOT EXISTS tracker_observation_items (
+                    observation_id TEXT PRIMARY KEY
+                        REFERENCES tracker_observations(observation_id) ON DELETE CASCADE,
+                    workspace_root TEXT NOT NULL,
+                    item_id TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS tracker_observation_items_by_workspace
+                    ON tracker_observation_items(workspace_root);
+                CREATE TABLE IF NOT EXISTS tracker_match_decisions (
+                    workspace_root TEXT NOT NULL,
+                    previous_id TEXT NOT NULL
+                        REFERENCES tracker_observations(observation_id) ON DELETE CASCADE,
+                    current_id TEXT NOT NULL
+                        REFERENCES tracker_observations(observation_id) ON DELETE CASCADE,
+                    linked INTEGER NOT NULL,
+                    PRIMARY KEY (workspace_root, previous_id, current_id)
+                );
+                CREATE TABLE IF NOT EXISTS tracker_suppressed_signatures (
+                    workspace_root TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (workspace_root, signature)
+                );
+                CREATE INDEX IF NOT EXISTS tracker_sources_by_date
+                    ON tracker_processed_sources(workspace_root, report_date);
+                CREATE INDEX IF NOT EXISTS tracker_items_by_department
+                    ON tracker_items(workspace_root, department);
+                CREATE INDEX IF NOT EXISTS tracker_mentions_by_item
+                    ON tracker_mentions(item_id, report_date);
+                CREATE INDEX IF NOT EXISTS tracker_mentions_by_source
+                    ON tracker_mentions(workspace_root, source_path);
                 """
             )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._migrate_tracker_schema()
+                if not self.read_only_workspace:
+                    dirty_roots = self._conn.execute(
+                        "SELECT workspace_root FROM tracker_config WHERE projection_dirty = 1"
+                    ).fetchall()
+                    for row in dirty_roots:
+                        self._project_tracker(row["workspace_root"])
 
     def create_conversation(
         self,
@@ -700,6 +953,751 @@ class StudioStore:
             }
             for row in rows
         ]
+
+    @contextmanager
+    def _tracker_write(self) -> Iterator[None]:
+        if self.read_only_workspace:
+            raise ValueError("Tracker writes require a writable wiki workspace")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def _tracker_config_row(self, root: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM tracker_config WHERE workspace_root = ?", (root,)
+        ).fetchone()
+
+    @staticmethod
+    def _tracker_config_view(row: sqlite3.Row | None) -> dict[str, Any]:
+        config = {
+            key: json.loads(row[f"{key}_json"] if row else default)
+            for key, default in _TRACKER_CONFIG_JSON.items()
+        }
+        config.update(
+            stalled_weeks=row["stalled_weeks"] if row else 2,
+            drop_weeks=row["drop_weeks"] if row else 1,
+            auto_sync_on_ingest=bool(row and row["auto_sync_on_ingest"]),
+        )
+        return config
+
+    def tracker_config(self, root: str) -> dict[str, Any]:
+        with self._lock:
+            return self._tracker_config_view(self._tracker_config_row(str(root)))
+
+    def tracker_revision(self, root: str) -> int:
+        with self._lock:
+            row = self._tracker_config_row(str(root))
+            return row["revision"] if row else 0
+
+    def _ensure_tracker_config(self, root: str) -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO tracker_config(workspace_root, updated_at) VALUES (?, ?)",
+            (root, time.time()),
+        )
+
+    def save_tracker_config(self, root: str, patch: dict[str, Any]) -> dict[str, Any]:
+        root = str(root)
+        _validate_tracker_config(patch)
+        with self._tracker_write():
+            self._ensure_tracker_config(root)
+            existing = self._tracker_config_view(self._tracker_config_row(root))
+            changed = {key for key, value in patch.items() if value != existing[key]}
+            reproject = bool({"source_folders", "subject_keywords", "department_aliases"} & changed)
+            values = {
+                (f"{key}_json" if key in _TRACKER_CONFIG_JSON else key):
+                (json.dumps(value, ensure_ascii=False) if key in _TRACKER_CONFIG_JSON else value)
+                for key, value in patch.items()
+            }
+            values["updated_at"] = time.time()
+            assignments = ", ".join(f"{key} = ?" for key in values)
+            self._conn.execute(
+                f"UPDATE tracker_config SET {assignments} WHERE workspace_root = ?",
+                (*values.values(), root),
+            )
+            if changed:
+                self._bump_tracker_revision(root, sync=reproject)
+            if "department_aliases" in changed:
+                sources = self._conn.execute(
+                    "SELECT * FROM tracker_processed_sources WHERE workspace_root = ?", (root,)
+                ).fetchall()
+                self._conn.executemany(
+                    "UPDATE tracker_processed_sources SET department = ? WHERE workspace_root = ? AND source_path = ?",
+                    ((tracker_department_hint(source["source_path"], source["subject"], source["sender"],
+                                              source["raw_department"], patch["department_aliases"]),
+                      root, source["source_path"]) for source in sources),
+                )
+            if reproject:
+                self._project_tracker(root)
+        return {**existing, **patch}
+
+    def _tracker_source_row(self, root: str, source_path: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM tracker_processed_sources WHERE workspace_root = ? AND source_path = ?",
+            (root, source_path),
+        ).fetchone()
+
+    def tracker_sync_source(self, root: str, source_path: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._tracker_source_row(str(root), source_path)
+            return dict(row) if row else None
+
+    def tracker_snapshot(self, root: str) -> dict[str, Any]:
+        """Read one consistent ledger snapshot, even across distinct store connections."""
+        root = str(root)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            row = self._tracker_config_row(root)
+            config = self._tracker_config_view(row)
+            items = self._conn.execute(
+                "SELECT * FROM tracker_items WHERE workspace_root = ? ORDER BY created_at, id", (root,)
+            ).fetchall()
+            sources = self._conn.execute(
+                """SELECT * FROM tracker_processed_sources WHERE workspace_root = ?
+                   ORDER BY received_at, source_path""",
+                (root,),
+            ).fetchall()
+            mentions = self._conn.execute(
+                """SELECT m.*, s.received_at FROM tracker_mentions m
+                   JOIN tracker_processed_sources s USING (workspace_root, source_path)
+                   WHERE m.workspace_root = ?
+                   ORDER BY m.report_date, s.received_at, m.source_path, m.source_position""",
+                (root,),
+            ).fetchall()
+            coverage = self._conn.execute(
+                """SELECT DISTINCT o.source_path, o.raw_department, o.report_week, s.department
+                   FROM tracker_observations o
+                   JOIN tracker_processed_sources s USING (workspace_root, source_path)
+                   WHERE o.workspace_root = ? AND o.source_sha256 = s.sha256 AND s.excluded = 0""",
+                (root,),
+            ).fetchall()
+        aliases = config["department_aliases"]
+        return {
+            "config": config,
+            "revision": row["revision"] if row else 0,
+            "sync_revision": row["sync_revision"] if row else 0,
+            "projection_dirty": bool(row and row["projection_dirty"]),
+            "items": [dict(item) for item in items],
+            "sources": [dict(source) for source in sources],
+            "mentions": [dict(mention) for mention in mentions],
+            "coverage": [
+                {
+                    "source_path": entry["source_path"],
+                    "department": normalize_tracker_department(entry["raw_department"], aliases)
+                    if entry["raw_department"] else entry["department"],
+                    "report_week": entry["report_week"],
+                } for entry in coverage
+            ],
+        }
+
+    def _migrate_tracker_schema(self) -> None:
+        """Import the 1x ledger once, preserving its existing item IDs and edits."""
+        additions = {
+            "tracker_config": {
+                "sync_revision": "INTEGER NOT NULL DEFAULT 0",
+                "projection_dirty": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "tracker_processed_sources": {
+                "raw_department": "TEXT NOT NULL DEFAULT ''",
+                "conversation_id": "TEXT NOT NULL DEFAULT ''",
+                "skipped_count": "INTEGER NOT NULL DEFAULT 0",
+                "warnings_json": "TEXT NOT NULL DEFAULT '[]'",
+            },
+            "tracker_mentions": {
+                "observation_id": "TEXT NOT NULL DEFAULT ''",
+                "department": "TEXT NOT NULL DEFAULT ''",
+                "raw_department": "TEXT NOT NULL DEFAULT ''",
+                "line_start": "INTEGER NOT NULL DEFAULT 0",
+                "conversation_id": "TEXT NOT NULL DEFAULT ''",
+            },
+        }
+        legacy = False
+        for table, columns in additions.items():
+            present = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, definition in columns.items():
+                if name not in present:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                    legacy = legacy or table == "tracker_config"
+        if not legacy:
+            return
+        self._conn.execute("UPDATE tracker_processed_sources SET raw_department = department")
+        self._conn.execute(
+            """INSERT INTO tracker_extraction_cache(workspace_root, source_path, sha256, skipped_count, warnings_json)
+               SELECT workspace_root, source_path, sha256, 0, '[]' FROM tracker_processed_sources WHERE sha256 <> ''"""
+        )
+        self._conn.execute(
+            """INSERT INTO tracker_observations
+               SELECT m.id, m.workspace_root, m.source_path, m.source_sha256, m.source_position,
+                      s.department, '', COALESCE(i.title, target.title), m.owner, m.analysis_status,
+                      m.summary, m.next_action, m.due_date, m.evidence_quote, 0, '',
+                      m.report_week, m.report_date, s.received_at
+               FROM tracker_mentions m
+               JOIN tracker_processed_sources s USING (workspace_root, source_path)
+               JOIN tracker_items target ON target.id = m.item_id
+               LEFT JOIN tracker_items i ON i.id = m.origin_item_id"""
+        )
+        self._conn.execute(
+            """INSERT INTO tracker_observation_items
+               SELECT id, workspace_root, origin_item_id FROM tracker_mentions"""
+        )
+        self._conn.execute(
+            """INSERT INTO tracker_overrides
+               (workspace_root, item_id, manual_status, pinned, note, owner_override, due_date_override,
+                title_override, department_override, merged_into, deleted_at)
+               SELECT i.workspace_root, i.id, i.manual_status, i.pinned, i.note, i.owner_override,
+                      i.due_date_override, i.title,
+                      CASE WHEN EXISTS (SELECT 1 FROM tracker_observations o
+                                        JOIN tracker_observation_items identity USING (observation_id)
+                                        WHERE identity.item_id = i.id AND o.department <> i.department)
+                           THEN i.department ELSE NULL END,
+                      i.merged_into, i.deleted_at
+               FROM tracker_items i"""
+        )
+        self._conn.execute(
+            """INSERT OR IGNORE INTO tracker_config(workspace_root, updated_at)
+               SELECT DISTINCT workspace_root, ? FROM tracker_processed_sources""", (time.time(),)
+        )
+        self._conn.execute("UPDATE tracker_config SET projection_dirty = 1")
+
+    def _tracker_item_rows(self, root: str) -> dict[str, dict[str, Any]]:
+        return {row["id"]: dict(row) for row in self._conn.execute(
+            "SELECT * FROM tracker_items WHERE workspace_root = ? ORDER BY created_at, id", (root,)
+        )}
+
+    @staticmethod
+    def _tracker_item_signatures(item: dict[str, Any]) -> set[str]:
+        return {item["signature"], *json.loads(item["aliases_json"])}
+
+    def _tracker_override(self, root: str, item_id: str, patch: dict[str, Any]) -> None:
+        self._conn.execute(
+            "INSERT OR IGNORE INTO tracker_overrides(workspace_root, item_id) VALUES (?, ?)", (root, item_id)
+        )
+        if patch:
+            assignments = ", ".join(f"{field} = ?" for field in patch)
+            self._conn.execute(
+                f"UPDATE tracker_overrides SET {assignments} WHERE workspace_root = ? AND item_id = ?",
+                (*patch.values(), root, item_id),
+            )
+
+    def _upsert_tracker_source(
+        self, root: str, source: dict[str, Any], *, excluded: bool, processed_at: float | None,
+    ) -> None:
+        self._conn.execute(
+            """INSERT INTO tracker_processed_sources
+               (workspace_root, source_path, sha256, report_week, report_date, department,
+                received_at, subject, sender, excluded, processed_at,
+                raw_department, conversation_id, skipped_count, warnings_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(workspace_root,source_path) DO UPDATE SET
+                   sha256 = excluded.sha256, report_week = excluded.report_week,
+                   report_date = excluded.report_date, department = excluded.department,
+                   received_at = excluded.received_at, subject = excluded.subject,
+                   sender = excluded.sender, excluded = excluded.excluded,
+                   processed_at = excluded.processed_at, raw_department = excluded.raw_department,
+                   conversation_id = excluded.conversation_id, skipped_count = excluded.skipped_count,
+                   warnings_json = excluded.warnings_json""",
+            (root, *(source[key] for key in _TRACKER_SOURCE_FIELDS), excluded, processed_at,
+             source.get("raw_department", source["department"]), source.get("conversation_id", ""),
+             source.get("skipped_count", 0), source.get("warnings_json", "[]")),
+        )
+
+    def tracker_cached_extraction(self, root: str, source_path: str, sha256: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT skipped_count, warnings_json FROM tracker_extraction_cache
+                   WHERE workspace_root = ? AND source_path = ? AND sha256 = ?""",
+                (str(root), source_path, sha256),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def tracker_cached_observations(
+        self, root: str, sha256: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+        """Read a same-byte extraction so a duplicate report can bind its own metadata."""
+        root = str(root)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            cached = self._conn.execute(
+                """SELECT cache.* FROM tracker_extraction_cache cache
+                   LEFT JOIN tracker_processed_sources source USING (workspace_root, source_path, sha256)
+                   WHERE cache.workspace_root = ? AND cache.sha256 = ?
+                   ORDER BY source.processed_at DESC, cache.source_path LIMIT 1""",
+                (root, sha256),
+            ).fetchone()
+            if cached is None:
+                return None
+            fields = ", ".join(_TRACKER_OBSERVATION_FIELDS)
+            observations = self._conn.execute(
+                f"""SELECT {fields} FROM tracker_observations
+                    WHERE workspace_root = ? AND source_path = ? AND source_sha256 = ?
+                    ORDER BY source_position""",
+                (root, cached["source_path"], sha256),
+            ).fetchall()
+        return [dict(observation) for observation in observations], {
+            "skipped_count": cached["skipped_count"], "warnings_json": cached["warnings_json"],
+        }
+
+    def replace_tracker_source(
+        self,
+        root: str,
+        source: dict[str, Any],
+        observations: Iterable[dict[str, Any]] | None,
+        *,
+        expected_source: dict[str, Any] | None | object = _UNSET,
+        expected_revision: int | None = None,
+        reproject: bool = True,
+    ) -> bool:
+        """Publish one hash's immutable facts after checking the discovery snapshot."""
+        root = str(root)
+        source_path = source["source_path"]
+        with self._tracker_write():
+            previous = self._tracker_source_row(root, source_path)
+            if previous and previous["excluded"]:
+                return False
+            if expected_source is not _UNSET and expected_source != (dict(previous) if previous else None):
+                return False
+            config = self._tracker_config_row(root)
+            if expected_revision is not None and expected_revision != (config["sync_revision"] if config else 0):
+                return False
+            if observations is None:
+                cached = self.tracker_cached_extraction(root, source_path, source["sha256"])
+                if cached is None:
+                    return False
+                source = {**source, **cached}
+            else:
+                self._write_tracker_observations(root, source, observations)
+            self._upsert_tracker_source(root, source, excluded=False, processed_at=time.time())
+            self._bump_tracker_revision(root, dirty=True)
+            if reproject:
+                self._project_tracker(root)
+            return True
+
+    def _write_tracker_observations(
+        self, root: str, source: dict[str, Any], observations: Iterable[dict[str, Any]],
+    ) -> None:
+        path, sha = source["source_path"], source["sha256"]
+        previous = self._conn.execute(
+            """SELECT o.evidence_quote, o.title, o.line_start, identity.item_id
+               FROM tracker_observations o
+               JOIN tracker_observation_items identity ON identity.observation_id = o.observation_id
+               JOIN tracker_processed_sources s ON s.workspace_root = o.workspace_root AND s.source_path = o.source_path
+               WHERE o.workspace_root = ? AND o.source_path = ? AND o.source_sha256 = s.sha256""",
+            (root, path),
+        ).fetchall()
+        by_quote = defaultdict(set)
+        by_title = defaultdict(set)
+        by_line = defaultdict(list)
+        for row in previous:
+            by_quote[row["evidence_quote"]].add(row["item_id"])
+            by_title[_tracker_signature("", row["title"])].add(row["item_id"])
+            if row["line_start"]:
+                by_line[row["line_start"]].append(row)
+        active_ids = set()
+        rows = []
+        identities = []
+        for position, row in enumerate(observations):
+            quote = row["evidence_quote"]
+            if not isinstance(quote, str) or not quote.strip() or row["analysis_status"] not in _TRACKER_STATUSES:
+                raise ValueError("Invalid tracker observation")
+            values = (
+                root, path, sha, position,
+                *(row.get(key, source["department"] if key == "department" else 0 if key == "line_start" else "")
+                  for key in _TRACKER_OBSERVATION_FIELDS),
+                source.get("conversation_id", ""), source["report_week"], source["report_date"], source["received_at"],
+            )
+            observation_id = hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
+            active_ids.add(observation_id)
+            rows.append((observation_id, *values))
+            previous_ids = by_title[_tracker_signature("", row["title"])] or by_quote[quote]
+            if not previous_ids:
+                previous_ids = {
+                    entry["item_id"] for entry in by_line.get(row.get("line_start"), ())
+                    if tracker_text_similarity(entry["title"], row["title"]) >= .86
+                }
+            if len(previous_ids) == 1:
+                identities.append((observation_id, root, next(iter(previous_ids))))
+        self._conn.executemany(
+            f"""INSERT OR IGNORE INTO tracker_observations
+                (observation_id, workspace_root, source_path, source_sha256, source_position,
+                 {", ".join(_TRACKER_OBSERVATION_FIELDS)}, conversation_id, report_week, report_date, received_at)
+                VALUES ({", ".join("?" for _ in range(19))})""",
+            rows,
+        )
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO tracker_observation_items(observation_id, workspace_root, item_id) VALUES (?,?,?)",
+            identities,
+        )
+        obsolete = self._conn.execute(
+            """SELECT observation_id FROM tracker_observations
+               WHERE workspace_root = ? AND source_path = ? AND source_sha256 = ?""",
+            (root, path, sha),
+        ).fetchall()
+        self._conn.executemany(
+            "DELETE FROM tracker_observations WHERE observation_id = ?",
+            ((row["observation_id"],) for row in obsolete if row["observation_id"] not in active_ids),
+        )
+        self._conn.execute(
+            """INSERT OR REPLACE INTO tracker_extraction_cache
+               (workspace_root, source_path, sha256, skipped_count, warnings_json) VALUES (?, ?, ?, ?, ?)""",
+            (root, path, sha, source.get("skipped_count", 0), source.get("warnings_json", "[]")),
+        )
+
+    def _tracker_observation_rows(self, root: str) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._conn.execute(
+            """SELECT o.*, s.department AS source_department, s.raw_department AS source_raw_department,
+                      s.subject AS source_subject, identity.item_id AS previous_item
+               FROM tracker_observations o
+               JOIN tracker_processed_sources s USING (workspace_root, source_path)
+               LEFT JOIN tracker_observation_items identity USING (observation_id)
+               WHERE o.workspace_root = ? AND o.source_sha256 = s.sha256 AND s.excluded = 0
+               ORDER BY o.report_date, o.received_at, o.source_path, o.source_position""",
+            (root,),
+        )]
+
+    @staticmethod
+    def _tracker_merge_target(overrides: dict[str, dict[str, Any]], item_id: str) -> str:
+        while overrides.get(item_id, {}).get("merged_into"):
+            item_id = overrides[item_id]["merged_into"]
+        return item_id
+
+    def _tracker_projection_input(self, root: str) -> tuple:
+        config = self._tracker_config_view(self._tracker_config_row(root))
+        aliases = config["department_aliases"]
+        overrides = {row["item_id"]: dict(row) for row in self._conn.execute(
+            "SELECT * FROM tracker_overrides WHERE workspace_root = ?", (root,)
+        )}
+        suppressed = {row["signature"]: row["item_id"] for row in self._conn.execute(
+            "SELECT * FROM tracker_suppressed_signatures WHERE workspace_root = ?", (root,)
+        )}
+        protected = {*overrides, *(row["merged_into"] for row in overrides.values() if row["merged_into"]),
+                     *suppressed.values()}
+        observations = self._tracker_observation_rows(root)
+        if config["source_folders"]:
+            folders = tuple(folder.rstrip("/") + "/" for folder in config["source_folders"])
+            observations = [row for row in observations if row["source_path"].startswith(folders)]
+        if config["subject_keywords"]:
+            keywords = tuple(keyword.casefold() for keyword in config["subject_keywords"])
+            observations = [row for row in observations
+                            if any(keyword in row["source_subject"].casefold() for keyword in keywords)]
+        for order, row in enumerate(observations):
+            raw_dept = row["raw_department"]
+            row["department"] = normalize_tracker_department(raw_dept, aliases) if raw_dept else row["source_department"]
+            row["order"] = order
+            row["signature"] = _tracker_signature(row["department"], row["title"])
+            row["raw_signature"] = _tracker_signature(
+                raw_dept or row["source_raw_department"] or row["source_department"], row["title"]
+            )
+            suppressed_item = suppressed.get(row["signature"]) or suppressed.get(row["raw_signature"])
+            row["suppressed_item"] = suppressed_item
+            item_id = suppressed_item or row["previous_item"]
+            if item_id in protected:
+                row["protected_id"] = self._tracker_merge_target(overrides, item_id)
+        decisions = {(row["previous_id"], row["current_id"]): bool(row["linked"]) for row in self._conn.execute(
+            "SELECT * FROM tracker_match_decisions WHERE workspace_root = ?", (root,)
+        )}
+        return observations, overrides, suppressed, decisions
+
+    def reproject_tracker(self, root: str, *, llm=None, cancel_check=None) -> None:
+        """Plan optional sync-time tie-breaks outside the ledger's write lock."""
+        root = str(root)
+        if llm is None or (cancel_check and cancel_check()):
+            with self._tracker_write():
+                self._project_tracker(root)
+            return
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            revision = self.tracker_revision(root)
+            observations, _, _, decisions = self._tracker_projection_input(root)
+        titles = list(dict.fromkeys(row["title"] for row in observations))
+        vectors = tracker_title_vectors(Path(root), titles, cancel_check)
+        _, pairs, _ = cluster_tracker_observations(observations, decisions, vectors, collect_pairs=True)
+        picked = resolve_tracker_pairs(llm, pairs, cancel_check)
+        with self._tracker_write():
+            if self.tracker_revision(root) == revision:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO tracker_match_decisions VALUES (?, ?, ?, ?)",
+                    ((root, *pair["edge"], picked[pair["pair_id"]])
+                     for pair in pairs if pair["pair_id"] in picked),
+                )
+                self._project_tracker(root, vectors)
+            else:
+                # A concurrent edit has changed the local projection inputs.
+                self._project_tracker(root)
+
+    def _project_tracker(self, root: str, vectors: dict | None = None) -> None:
+        observations, overrides, suppressed, decisions = self._tracker_projection_input(root)
+        items = self._tracker_item_rows(root)
+        groups, _, semantic_links = cluster_tracker_observations(observations, decisions, vectors or {})
+        self._conn.executemany(
+            "INSERT OR IGNORE INTO tracker_match_decisions VALUES (?, ?, ?, 1)",
+            ((root, *edge) for edge in semantic_links),
+        )
+        projections = defaultdict(list)
+        suppressed_ids = set(suppressed.values())
+        used = set()
+        memberships = []
+        now = time.time()
+        for group in groups:
+            anchor = next((row["protected_id"] for row in group if row.get("protected_id")), "")
+            preferred = next((row["previous_item"] for row in group
+                              if row["previous_item"] and row["previous_item"] not in used), "")
+            origin = anchor or preferred
+            if not origin:
+                seed = group[0]["observation_id"]
+                origin = f"act_{seed[:24]}"
+                if origin in used:
+                    origin = f"act_{seed}"
+            used.add(origin)
+            target = self._tracker_merge_target(overrides, origin)
+            for row in group:
+                row_origin = row["previous_item"] or origin
+                if self._tracker_merge_target(overrides, row_origin) != target:
+                    row_origin = origin
+                row["origin_item_id"] = row_origin
+                memberships.append((row["observation_id"], root, row_origin))
+            if target not in items and target in suppressed_ids:
+                continue
+            projections[target].extend(group)
+        self._conn.execute("DELETE FROM tracker_mentions WHERE workspace_root = ?", (root,))
+        self._conn.executemany(
+            """INSERT INTO tracker_observation_items VALUES (?, ?, ?)
+               ON CONFLICT(observation_id) DO UPDATE SET item_id = excluded.item_id
+               WHERE item_id <> excluded.item_id""",
+            memberships,
+        )
+        projected_mentions = []
+        for item_id, rows in projections.items():
+            rows.sort(key=lambda row: row["order"])
+            item = items.get(item_id, {})
+            override = overrides.get(item_id, {})
+            first, latest = rows[0], rows[-1]
+            title = override.get("title_override") or first["title"]
+            department = override.get("department_override") or latest["department"]
+            owner_override = override.get("owner_override")
+            due_date_override = override.get("due_date_override")
+            owner = owner_override if owner_override is not None else next(
+                (row["owner"] for row in reversed(rows) if row["owner"]), ""
+            )
+            due_date = due_date_override if due_date_override is not None else next(
+                (row["due_date"] for row in reversed(rows) if row["due_date"]), ""
+            )
+            signature = _tracker_signature(department, title)
+            signatures = {row[key] for row in rows for key in ("signature", "raw_signature")}
+            if item:
+                signatures.update(self._tracker_item_signatures(item))
+            aliases = json.dumps(sorted(signatures - {signature}), ensure_ascii=False)
+            self._save_tracker_item({
+                "id": item_id, "workspace_root": root, "department": department, "title": title,
+                "signature": signature, "aliases_json": aliases, "owner": owner, "due_date": due_date,
+                "first_seen_week": first["report_week"], "last_seen_week": latest["report_week"],
+                "analysis_status": latest["analysis_status"], "latest_next_action": latest["next_action"],
+                "manual_status": override.get("manual_status"), "pinned": override.get("pinned", 0),
+                "note": override.get("note", ""), "owner_override": owner_override,
+                "due_date_override": due_date_override, "merged_into": None, "deleted_at": override.get("deleted_at"),
+                "created_at": item.get("created_at", now), "updated_at": now,
+            })
+            if override.get("deleted_at") is not None:
+                self._suppress_tracker_signatures(root, item_id, {signature, *signatures})
+            for row in rows:
+                projected_mentions.append((
+                    row["observation_id"], item_id, row["origin_item_id"], root, row["report_week"],
+                    row["report_date"], row["source_path"], row["source_sha256"], row["source_position"],
+                    row["analysis_status"], row["summary"], row["next_action"], row["owner"], row["due_date"],
+                    row["evidence_quote"], row["observation_id"], row["department"], row["raw_department"],
+                    row["line_start"], row["conversation_id"],
+                ))
+        self._conn.executemany(
+            """INSERT INTO tracker_mentions
+               (id, item_id, origin_item_id, workspace_root, report_week, report_date,
+                source_path, source_sha256, source_position, analysis_status, summary,
+                next_action, owner, due_date, evidence_quote, observation_id,
+                department, raw_department, line_start, conversation_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            projected_mentions,
+        )
+        for item_id, override in overrides.items():
+            if item_id in items and item_id not in projections:
+                self._conn.execute(
+                    "UPDATE tracker_items SET merged_into = ?, deleted_at = ? WHERE id = ?",
+                    (override["merged_into"], override["deleted_at"], item_id),
+                )
+        self._conn.executemany(
+            "DELETE FROM tracker_items WHERE id = ?",
+            ((item_id,) for item_id in items if item_id not in projections and item_id not in overrides),
+        )
+        self._bump_tracker_revision(root, dirty=False)
+
+    def _save_tracker_item(self, item: dict[str, Any]) -> None:
+        columns = ", ".join(item)
+        parameters = ", ".join("?" for _ in item)
+        changes = ", ".join(f"{field} = excluded.{field}" for field in item if field != "id")
+        self._conn.execute(
+            f"""INSERT INTO tracker_items ({columns}) VALUES ({parameters})
+                ON CONFLICT(id) DO UPDATE SET {changes}""",
+            tuple(item.values()),
+        )
+
+    def _tracker_item(self, root: str, item_id: str) -> dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT * FROM tracker_items WHERE workspace_root = ? AND id = ?", (root, item_id)
+        ).fetchone()
+        if row is None or row["merged_into"]:
+            raise KeyError(f"Tracker item not found: {item_id}")
+        return dict(row)
+
+    def update_tracker_item(self, root: str, item_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        root = str(root)
+        _validate_tracker_item(patch)
+        with self._tracker_write():
+            item = self._tracker_item(root, item_id)
+            values = {key: value.strip() if isinstance(value, str) else value for key, value in patch.items()}
+            manual_fields = {"owner", "due_date", "title", "department"}
+            self._tracker_override(root, item_id, {
+                f"{key}_override" if key in manual_fields else key: value for key, value in values.items()
+            })
+            # The item may be temporarily absent from observations due to an exclusion.
+            if values:
+                changes = ", ".join(f"{field} = ?" for field in values)
+                self._conn.execute(f"UPDATE tracker_items SET {changes} WHERE id = ?", (*values.values(), item_id))
+            if item["deleted_at"] is not None:
+                self._suppress_tracker_signatures(root, item_id, self._tracker_item_signatures(item) | {
+                    _tracker_signature(values.get("department", item["department"]), values.get("title", item["title"])),
+                })
+            self._project_tracker(root)
+            return self._tracker_item(root, item_id)
+
+    def _suppress_tracker_signatures(self, root: str, item_id: str, signatures: set[str]) -> None:
+        now = time.time()
+        self._conn.executemany(
+            """INSERT OR IGNORE INTO tracker_suppressed_signatures
+               (workspace_root, signature, item_id, created_at) VALUES (?, ?, ?, ?)""",
+            ((root, signature, item_id, now) for signature in signatures),
+        )
+
+    def delete_tracker_item(
+        self, root: str, item_id: str, *, restore: bool = False, hard: bool = False,
+    ) -> dict[str, Any]:
+        root = str(root)
+        if type(restore) is not bool or type(hard) is not bool or (restore and hard):
+            raise ValueError("Choose either tracker item restore or hard delete")
+        with self._tracker_write():
+            item = self._tracker_item(root, item_id)
+            if restore:
+                self._conn.execute(
+                    "DELETE FROM tracker_suppressed_signatures WHERE workspace_root = ? AND item_id = ?", (root, item_id)
+                )
+            else:
+                self._suppress_tracker_signatures(root, item_id, self._tracker_item_signatures(item))
+            if hard:
+                overrides = {row["item_id"]: dict(row) for row in self._conn.execute(
+                    "SELECT * FROM tracker_overrides WHERE workspace_root = ?", (root,)
+                )}
+                descendants = {item_id, *(candidate for candidate in overrides
+                                if self._tracker_merge_target(overrides, candidate) == item_id)}
+                self._conn.executemany("DELETE FROM tracker_items WHERE id = ?", ((value,) for value in descendants))
+                self._conn.executemany(
+                    "DELETE FROM tracker_overrides WHERE workspace_root = ? AND item_id = ?",
+                    ((root, value) for value in descendants),
+                )
+            else:
+                self._tracker_override(root, item_id, {"deleted_at": None if restore else item["deleted_at"] or time.time()})
+            self._project_tracker(root)
+            return {"id": item_id, "hard": True} if hard else self._tracker_item(root, item_id)
+
+    def merge_tracker_items(self, root: str, target_id: str, source_ids: list[str]) -> dict[str, Any]:
+        root = str(root)
+        if not _tracker_strings(source_ids) or not source_ids or target_id in source_ids:
+            raise ValueError("Choose a target task and one or more different tasks to merge")
+        with self._tracker_write():
+            target = self._tracker_item(root, target_id)
+            sources = [self._tracker_item(root, item_id) for item_id in dict.fromkeys(source_ids)]
+            if any(item["deleted_at"] is not None for item in [target, *sources]):
+                raise ValueError("Restore deleted tracker items before merging")
+            for source in sources:
+                self._tracker_override(root, source["id"], {"merged_into": target_id})
+            self._project_tracker(root)
+            return self._tracker_item(root, target_id)
+
+    def set_tracker_source_excluded(
+        self, root: str, source_path: str, excluded: bool, *, source: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        root = str(root)
+        if type(excluded) is not bool:
+            raise ValueError("excluded must be a boolean")
+        with self._tracker_write():
+            previous = self._tracker_source_row(root, source_path)
+            if previous is None:
+                if not excluded or source is None or source["source_path"] != source_path:
+                    raise KeyError(f"Tracker source not found: {source_path}")
+                self._upsert_tracker_source(root, {**source, "sha256": ""}, excluded=True, processed_at=None)
+            elif bool(previous["excluded"]) == excluded:
+                return dict(previous)
+            else:
+                self._conn.execute(
+                    "UPDATE tracker_processed_sources SET excluded = ? WHERE workspace_root = ? AND source_path = ?",
+                    (excluded, root, source_path),
+                )
+            self._bump_tracker_revision(root, sync=True)
+            self._project_tracker(root)
+            return dict(self._tracker_source_row(root, source_path))
+
+    def _bump_tracker_revision(self, root: str, *, sync: bool = False, dirty: bool | None = None) -> None:
+        self._ensure_tracker_config(root)
+        self._conn.execute(
+            """UPDATE tracker_config SET revision = revision + 1, updated_at = ?,
+                   sync_revision = sync_revision + ?, projection_dirty = COALESCE(?, projection_dirty)
+               WHERE workspace_root = ?""",
+            (time.time(), sync, dirty, root),
+        )
+
+    def purge_tracker(
+        self, root: str, *, date_from: str = "", date_to: str = "", reset_all: bool = False, source_path: str = "",
+    ) -> dict[str, int]:
+        root = str(root)
+        if type(reset_all) is not bool:
+            raise ValueError("resetAll must be a boolean")
+        if (date_from != "" and not _tracker_date(date_from)) or (date_to != "" and not _tracker_date(date_to)):
+            raise ValueError("Tracker purge dates must use YYYY-MM-DD")
+        if date_from and date_to and date_to < date_from:
+            raise ValueError("Tracker purge end date precedes its start date")
+        if sum((reset_all, bool(date_from or date_to), bool(source_path))) != 1:
+            raise ValueError("Choose a source, a date range or reset all tracker data")
+        with self._tracker_write():
+            self._bump_tracker_revision(root, sync=True)
+            if reset_all:
+                mentions = self._conn.execute("DELETE FROM tracker_mentions WHERE workspace_root = ?", (root,)).rowcount
+                sources = self._conn.execute(
+                    "DELETE FROM tracker_processed_sources WHERE workspace_root = ?", (root,)
+                ).rowcount
+                for table in ("items", "observations", "extraction_cache", "overrides", "suppressed_signatures"):
+                    self._conn.execute(f"DELETE FROM tracker_{table} WHERE workspace_root = ?", (root,))
+                self._bump_tracker_revision(root, dirty=False)
+                return {"sources": sources, "mentions": mentions}
+            if source_path:
+                criteria, args = "workspace_root = ? AND source_path = ?", (root, source_path)
+            else:
+                criteria = "workspace_root = ? AND (? = '' OR report_date >= ?) AND (? = '' OR report_date <= ?)"
+                args = (root, date_from, date_from, date_to, date_to)
+            paths = self._conn.execute(
+                f"SELECT source_path FROM tracker_processed_sources WHERE {criteria}", args
+            ).fetchall()
+            keys = [(root, row["source_path"]) for row in paths]
+            self._conn.executemany(
+                "DELETE FROM tracker_observations WHERE workspace_root = ? AND source_path = ?", keys
+            )
+            self._conn.executemany(
+                "DELETE FROM tracker_extraction_cache WHERE workspace_root = ? AND source_path = ?", keys
+            )
+            mentions = self._conn.execute(f"DELETE FROM tracker_mentions WHERE {criteria}", args).rowcount
+            sources = self._conn.execute(
+                f"DELETE FROM tracker_processed_sources WHERE {criteria} AND excluded = 0", args
+            ).rowcount
+            sources += self._conn.execute(
+                f"""UPDATE tracker_processed_sources
+                    SET sha256 = '', processed_at = NULL, skipped_count = 0, warnings_json = '[]'
+                    WHERE {criteria} AND excluded = 1 AND sha256 <> ''""", args,
+            ).rowcount
+            self._project_tracker(root)
+        return {"sources": sources, "mentions": mentions}
 
     def close(self) -> None:
         with self._lock:

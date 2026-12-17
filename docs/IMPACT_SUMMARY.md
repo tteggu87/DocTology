@@ -9,6 +9,36 @@ superseded_by: N/A
 
 ## Changed
 
+Studio v2's weekly tracker decouples parallel report extraction from local action clustering and retains original evidence lines, quarantined-item warnings, and user decisions in SQLite. The Action Radar surfaces silent drops, copy-paste stalls, due-date slip, and unreviewed actions. The Weekly Timeline tracks their source evidence and department handoffs. A read-only cross-check looks for later mail or wiki activity outside the report folders. [Operator guide](../studio/README.md#주간-트래커) · [Data flow](repo-map/DATA_FLOW.md) · [Verification commands](FEATURES.md)
+
+- `docs/CURRENT_STATE.md`
+- `docs/FEATURES.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/DATA_FLOW.md`
+- `docs/repo-map/ENTRYPOINTS.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/README.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `intelligence/policies/harness.yaml`
+- `packaging/build_backend.py`
+- `studio/README.md`
+- `studio/api/routes_tracker.py`
+- `studio/api/server.py`
+- `studio/core/store.py`
+- `studio/core/tracker_projection.py`
+- `studio/core/tracker_risks.py`
+- `studio/core/weekly_tracker.py`
+- `studio/web/app.js`
+- `studio/web/index.html`
+- `studio/web/styles.css`
+- `studio/web/tracker.js`
+- `tests/studio_tracker_frontend.mjs`
+- `tests/test_studio_desktop_packaging.py`
+- `tests/test_studio_v2_weekly_tracker.py`
+- `wiki/_meta/log.md`
+
+## Previous Studio v2 chat turn promotion
+
 Studio v2 saves a single chat answer and its question or a selection of completed turns to `raw/chat-notes/`. Saved and streamed message IDs connect the browser selection to the conversation promotion API. The raw note preserves message order and citations, and the existing draft flow can start from its path. Requests without a message selection keep the existing full-conversation export. [Usage](../studio/README.md#대화에서-위키-만들기) · [API and stream checks](../tests/test_studio_v2_chat_promotion.py) · [Browser controller checks](../tests/studio_chat_promotion_frontend.mjs)
 
 - `docs/CURRENT_STATE.md`
@@ -264,10 +294,14 @@ Added multi-folder search, sorting, and selection to the [Outlook tab](../studio
 
 ## Checked Not Changed
 
+The [Outlook exporter](../studio/core/outlook_mail.py) already supplies report metadata in its Markdown frontmatter. The tracker uses those files and the existing [model client](../studio/core/llm.py).
+
 The [distribution entrypoint](../scripts/manage_skills.py) installs three
 skills.
 
 ## Remaining Drift
+
+The reprojection and warm state response targets are 100 ms and 50 ms. The maintenance log records the tracker architecture change. [Maintenance log](../wiki/_meta/log.md)
 
 Native Windows execution is outside the local macOS verification environment.
 The [Windows CI matrix](../.github/workflows/ci.yml) defines CP949 and UTF-8 jobs.
@@ -278,6 +312,7 @@ The full gear checks the skills inventory, Repo Docs tests, Studio v2 smoke test
 offline lexical recall, and repository documentation. Receipt verification
 compares the exact final change list and file contents. See the
 [verification workflow](../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
+Impacted verification also runs the [tracker regressions](../tests/test_studio_v2_weekly_tracker.py), [frontend checks](../tests/studio_tracker_frontend.mjs), and [desktop asset checks](../tests/test_studio_desktop_packaging.py). A synthetic macOS arm64 fixture (Python 3.12.13, local SQLite) used 32 weekly reports, 380 observations, 48 items, and four silent drops. Twenty alias updates including reprojection took a median of 8.18 ms and a maximum of 19.26 ms. Thirty direct state calls alternating date and status filters after warming the activity and inventory caches took a median of 2.39 ms and a maximum of 2.64 ms. A separate fixture with 100 similar titles across four departments took up to 38 ms to reproject 1,800 observations across five runs.
 
 ## Studio v2 ingest prompt cache
 

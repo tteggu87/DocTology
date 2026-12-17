@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import threading
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, urlparse
@@ -52,6 +53,7 @@ from studio.api.routes_settings import (
     handle_settings_get,
     handle_settings_post,
 )
+from studio.api.routes_tracker import TrackerSyncControls, handle_tracker_get, handle_tracker_post
 from studio.core import kordoc, local_ocr, vision_ocr
 from studio.core.checkpoint import create_checkpointer
 from studio.core.extra_index import refresh_extra
@@ -63,6 +65,8 @@ from studio.core.retrieval import UnifiedRetrieval
 from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
+from studio.core.tracker_risks import invalidate_tracker_alibis
+from studio.core.weekly_tracker import TrackerSourceInventory
 from studio.graphs.chat_graph import WikiChatGraph
 from studio.graphs.ingest_graph import IngestControls, WikiIngestGraph
 from studio.graphs.lint_graph import WikiLintGraph
@@ -79,6 +83,7 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/chat.js": ("chat.js", "application/javascript; charset=utf-8"),
     "/ingest.js": ("ingest.js", "application/javascript; charset=utf-8"),
     "/outlook.js": ("outlook.js", "application/javascript; charset=utf-8"),
+    "/tracker.js": ("tracker.js", "application/javascript; charset=utf-8"),
     "/intake.js": ("intake.js", "application/javascript; charset=utf-8"),
     "/reader.js": ("reader.js", "application/javascript; charset=utf-8"),
     "/layout_resize.js": ("layout_resize.js", "application/javascript; charset=utf-8"),
@@ -129,6 +134,10 @@ class StudioServerApp:
             read_only_workspace=(mode == "project"),
         )
         self.store.recover_orphaned_resuming_chat_runs(workspace_root=str(self.workspace_root))
+        self._tracker_store: StudioStore | None = None
+        self._tracker_store_lock = threading.Lock()
+        self.tracker_sync = TrackerSyncControls()
+        self.tracker_source_inventory = TrackerSourceInventory()
         self.checkpointer = create_checkpointer(self.workspace_root, mode=self.mode)
         self.ingest_controls = IngestControls()
         self.token = token or secrets.token_urlsafe(24)
@@ -210,6 +219,8 @@ class StudioServerApp:
     def invalidate_raw_board_cache(self) -> None:
         with self._raw_board_cache_lock:
             self._raw_board_cache.clear()
+        if self._tracker_store is not None:
+            invalidate_tracker_alibis(self._tracker_store)
 
     def create_outlook_service(self) -> OutlookMailService:
         if self._outlook_factory is not None:
@@ -363,7 +374,35 @@ class StudioServerApp:
                 self._conv_locks[conversation_id] = lock
             return lock
 
+    @property
+    def tracker_store(self) -> StudioStore:
+        if self.mode != "wiki" or self.store.read_only_workspace:
+            raise PermissionError("Weekly Tracker requires wiki mode")
+        with self._tracker_store_lock:
+            if self._tracker_store is None:
+                state_dir = self.workspace_root / "state"
+                database = state_dir / "studio_v2.sqlite"
+                if state_dir.is_symlink() or getattr(state_dir, "is_junction", lambda: False)():
+                    raise PermissionError("Linked tracker state directories are forbidden")
+                for suffix in ("", "-journal", "-wal", "-shm"):
+                    path = database.with_name(database.name + suffix)
+                    try:
+                        info = path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise PermissionError("Tracker ledger must use regular, unlinked state files")
+                self._tracker_store = StudioStore(
+                    database,
+                    workspace_root=self.workspace_root,
+                )
+            return self._tracker_store
+
     def close(self) -> None:
+        self.tracker_sync.cancel()
+        with self._tracker_store_lock:
+            if self._tracker_store is not None:
+                self._tracker_store.close()
         if hasattr(self.checkpointer, "close"):
             try:
                 self.checkpointer.close()
@@ -401,7 +440,7 @@ def _make_handler(app: StudioServerApp):
             port = self.server.server_port
             return self.headers.get("Host", "") in {f"127.0.0.1:{port}", f"localhost:{port}"}
 
-        def _trusted_post(self) -> bool:
+        def _trusted_token_request(self) -> bool:
             if not self._trusted_host():
                 return False
             origin = self.headers.get("Origin")
@@ -410,7 +449,7 @@ def _make_handler(app: StudioServerApp):
                 if origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
                     return False
             supplied = self.headers.get("X-Studio-Token", "")
-            return bool(supplied) and secrets.compare_digest(supplied, app.token)
+            return bool(supplied) and secrets.compare_digest(supplied.encode(), app.token.encode())
 
         def _send_json(self, payload: Any, *, code: int = 200) -> None:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
@@ -523,6 +562,8 @@ def _make_handler(app: StudioServerApp):
                 return self._send_json({"error": "Untrusted Host header"}, code=403)
             parsed_url = urlparse(self.path)
             route = parsed_url.path
+            if route.startswith("/api/v2/tracker/") and not self._trusted_token_request():
+                return self._send_json({"error": "Forbidden"}, code=403)
             if route in _STATIC_ASSETS:
                 fname, ctype = _STATIC_ASSETS[route]
                 return self._send_static(fname, ctype)
@@ -560,6 +601,8 @@ def _make_handler(app: StudioServerApp):
             if handle_settings_get(self, app, route):
                 return
             if handle_outlook_get(self, app, route):
+                return
+            if handle_tracker_get(self, app, route, parsed_url.query):
                 return
             if route == "/api/v2/files":
                 qs = parse_qs(parsed_url.query, keep_blank_values=True)
@@ -609,7 +652,7 @@ def _make_handler(app: StudioServerApp):
             return self._send_json({"error": "Not found"}, code=404)
 
         def do_POST(self) -> None:
-            if not self._trusted_post():
+            if not self._trusted_token_request():
                 return self._send_json({"error": "Forbidden"}, code=403)
             route = urlparse(self.path).path
             if handle_settings_post(self, app, route):
@@ -666,6 +709,8 @@ def _make_handler(app: StudioServerApp):
                     return self._send_json({"error": str(exc)}, code=400)
                 return self._send_json(result, code=200 if result.get("skipped") else 201)
             if handle_outlook_post(self, app, route):
+                return
+            if handle_tracker_post(self, app, route):
                 return
             if handle_graphs_post(self, app, route):
                 return

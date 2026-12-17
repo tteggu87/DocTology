@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- The weekly tracker engine owns Outlook report discovery, pure parallel extraction, state computation, and follow-up drafts. The risk module compares report histories and retrieves later activity. The local projection links observations across reports and departments. StudioStore holds workspace-scoped observations, source warnings, projected items and mentions, and persistent user decisions. The routes validate requests, manage cancellable SSE, and serve the tracker views. The browser controller renders the Action Radar and Weekly Timeline. The desktop bundle includes the controller in its static resources. [Engine](../../studio/core/weekly_tracker.py) · [Projection](../../studio/core/tracker_projection.py) · [Risk module](../../studio/core/tracker_risks.py) · [Store](../../studio/core/store.py) · [Routes](../../studio/api/routes_tracker.py) · [UI](../../studio/web/tracker.js) · [Bundle](../../packaging/build_backend.py)
+
 - The [chat controller](../../studio/web/chat.js) pairs stored messages into selectable turns and suggests a topic using read paths and stored follow-up context. The [browser intake controller](../../studio/web/intake.js) saves the selection and hands the raw path to the existing draft flow. The [ingest controller](../../studio/web/ingest.js) anchors the result card to the selected answer.
 
 - [LLM client](../../studio/core/llm.py) owns URL-scoped cache key fallback and token usage normalization. [Ingest](../../studio/graphs/ingest_graph.py) accumulates usage in the [run state](../../studio/graphs/state.py), which the [completion summary](../../studio/web/ingest.js) reads.

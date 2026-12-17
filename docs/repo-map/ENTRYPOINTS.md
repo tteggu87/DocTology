@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Entrypoints
 
+- Studio v2's wiki-mode Weekly Tracker reads `GET /api/v2/tracker/folders` and `GET /api/v2/tracker/state` for both views. POST suffixes under `/api/v2/tracker` are `/sync/stream` and `/sync/cancel` for synchronization, `/config` for setup, `/items/{id}`, `/items/{id}/delete`, and `/items/merge` for item maintenance, `/sources/exclude` and `/purge` for source maintenance, and `/followup-draft` for the checklist. Both methods require the Studio token and `expectedRoot` (GET query, POST body). The server checks any provided Origin and returns HTTP 403 in project mode. [Browser controller](../../studio/web/tracker.js) · [API](../../studio/api/routes_tracker.py) · [Server](../../studio/api/server.py) · [Usage](../../studio/README.md#주간-트래커)
+
 - [Classic Outlook import](../../studio/core/outlook_mail.py) is available inside Studio v2's **이메일** tab and via the [CLI wrapper](../../scripts/outlook_to_markdown.py). Both `/api/v2/outlook/export` and `/api/v2/outlook/export/stream` accept an optional `skipRefresh` boolean for intermediate chunks and support multiple `folders`, direct-reference `items`, and the legacy single `folder`. `/api/v2/outlook/export/cancel` stops an active export. The [Windows instructions](../../studio/README.md#windows-classic-outlook-메일-가져오기) cover selection and fallback behavior.
 
 - Outlook export requests with a shared `batchId` defer search refresh until the final chunk or cancellation. [Intake](../../studio/api/intake.py) reports index errors separately from the saved mail result. `GET /api/v2/onnx/reindex/status` reports background vector refresh and manual rebuild status.
@@ -37,7 +39,7 @@ superseded_by: N/A
 - Skill entrypoints: each retained `.agents/skills/*/SKILL.md` and its documented sibling scripts.
 - [Repo Docs Agent CLI](../../.agents/skills/repo-docs-intelligence-bootstrap/scripts/repo_docs.py) runs with `python3 -S` or Windows `python -S`. Use `--help` for workflow groups and `<command> --help-json` for scoped metadata. Start with `orient` and `impact`, then use `verify --impacted` for targeted checks and `gate --finalize` followed by `gate --verify-finalized` for closeout.
 - `features` reads the [feature map](../FEATURES.md), and `drift` checks its verification paths. `loop start|step|status|reset` manages a bounded verification session. `review-packet` returns read-only review context. See the [CLI workflow](../../.agents/skills/repo-docs-intelligence-bootstrap/references/workflow-guide.md#agent-cli).
-- [DocTology's harness](../../intelligence/policies/harness.yaml) supplies the full gate and the `repo-docs-harness` and `studio-v2-e2e` feature checks. Launch the CLI with the Studio environment's Python and `-S` so `{python}` selects that interpreter for each check.
+- [DocTology's harness](../../intelligence/policies/harness.yaml) supplies the full gate and the `repo-docs-harness`, `studio-v2-e2e`, and `studio-v2-weekly-tracker` feature checks. Launch the CLI with the Studio environment's Python and `-S` so `{python}` selects that interpreter for each check.
 - Standalone LLM Wiki loop gates: `llm-wiki-loop/scripts/wiki_loop.py --repo-root <vault> preflight|workflow|batch|check` runs reusable gates without copying executables into the vault.
 - Verification: `python3 -m unittest discover -s tests` and the bundled Repo Docs validator.
 

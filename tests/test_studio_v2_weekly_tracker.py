@@ -1,0 +1,594 @@
+"""Weekly Action Radar regressions using temporary vaults and no network."""
+from datetime import date
+from io import BytesIO
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+from urllib.parse import urlencode
+
+from studio.api.server import StudioServerApp, _make_handler
+from studio.core.llm import CallableLLMClient
+from studio.core.retrieval import UnifiedRetrieval
+from studio.core.store import StudioStore
+from studio.core.weekly_tracker import (
+    build_followup_draft,
+    get_tracker_state,
+    set_tracker_source_excluded,
+    sync_tracker,
+    validate_tracker_path,
+)
+
+
+TODAY = date(2026, 12, 17)
+WEEKLY = "raw/outlook/weekly"
+
+
+class TrackerFixture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = str(self.root)
+        self.db = self.root / "state" / "studio_v2.sqlite"
+        self.store = StudioStore(self.db, workspace_root=self.root)
+        self.addCleanup(self.store.close)
+        self.store.save_tracker_config(self.workspace, {"source_folders": [WEEKLY]})
+        self.extractions = {}
+        self.requests = []
+
+    def write(self, path, contents):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(contents, encoding="utf-8")
+        return file
+
+    def source(self, day, department, items=(), *, folder=WEEKLY, conversation_id="", body=None):
+        path = f"{folder}/{day}-{department}.md"
+        title = f"[{department}] 주간 보고 {day}"
+        content = (
+            f"---\nsubject: {json.dumps(title, ensure_ascii=False)}\nreceived_at: {day}T09:00:00+09:00\n"
+            f"department: {department}\n"
+        )
+        if conversation_id:
+            content += f"conversation_id: {conversation_id}\n"
+        content += f"---\n# {title}\n\n"
+        if body is None:
+            body = "\n".join(item["evidence_quote"] for item in items) or "신규 안건 없음"
+        self.write(path, content + body + "\n")
+        self.extractions[day, department] = list(items)
+        return path
+
+    @staticmethod
+    def action(title, *, summary="표본 검증 진행 중", next_action="다음 검증 계속", due="", department="",
+               owner="", status="in_progress", evidence=None):
+        return {
+            "title": title, "summary": summary, "next_action": next_action,
+            "due_date": due, "department": department, "owner": owner, "analysis_status": status,
+            "evidence_quote": evidence or " ".join(filter(None, (title, summary, next_action, due, owner))),
+        }
+
+    def model(self, *, tie_break=None, on_extract=None):
+        def complete(request):
+            payload = json.loads(request.messages[-1].content)
+            self.requests.append(payload)
+            if "pairs" in payload:
+                self.assertIsNotNone(tie_break, "High/low-confidence pairs should skip the model")
+                return json.dumps(tie_break(payload["pairs"]))
+            self.assertNotIn("previous_items", payload)
+            self.assertNotIn("open_items", payload)
+            self.assertNotIn("continues_id", request.messages[0].content)
+            if on_extract:
+                on_extract(payload)
+            key = (payload["report_date"], payload["department"])
+            return json.dumps({"items": self.extractions[key]}, ensure_ascii=False)
+
+        return CallableLLMClient(complete)
+
+    def sync(self, **options):
+        model = options.pop("model", None) or self.model()
+        return sync_tracker(self.root, self.store, model, **options)
+
+    def state(self, **options):
+        return get_tracker_state(self.root, self.store, preset="all", today=TODAY, **options)
+
+    def by_title(self, **options):
+        return {item["title"]: item for item in self.state(**options)["items"]}
+
+    def ledger(self):
+        with sqlite3.connect(self.db) as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM tracker_observations ORDER BY report_date, line_start, observation_id"
+            )]
+
+    def test_extracts_four_reports_concurrently_caches_and_quarantines_each_bad_item(self):
+        reports = {
+            "2026-11-19": ("품질", "광학 검증", "-----Original Message-----\n오래된 회신만 있는 내용"),
+            "2026-11-20": ("장비", "가스 계측", "보낸 사람: 다른 담당자\n오래된 회신만 있는 내용"),
+            "2026-11-21": ("소재", "도전재 입고", "> 오래된 회신만 있는 내용\n> 과거 답장"),
+            "2026-11-22": ("생산", "현장 시운전", "-- \n오래된 회신만 있는 내용"),
+        }
+        first = "2026-11-19"
+        self.store.save_tracker_config(self.workspace, {"department_aliases": {"생산기술": "공정기술팀"}})
+        paths = {}
+        for day, (department, title, quoted) in reports.items():
+            good = self.action(title, department="생산기술", evidence=f"{title} 진행률 40%")
+            bad = self.action("회신 작업", evidence="오래된 회신만 있는 내용")
+            body = f"■ 생산기술\n| **{title}** | 진행률 40% |\n\n{quoted}"
+            paths[day] = self.source(day, department, [good, bad], conversation_id=f"thread-{day}", body=body)
+
+        gate = threading.Barrier(4)
+        workers = set()
+        progress = []
+
+        def extracting(payload):
+            workers.add(threading.get_ident())
+            self.assertIn("진행률 40%", payload["report"])
+            self.assertNotIn("오래된 회신만 있는 내용", payload["report"])
+            gate.wait(timeout=5)
+
+        result = self.sync(model=self.model(on_extract=extracting), on_progress=progress.append)
+        self.assertEqual((result["total"], result["completed"], result["cancelled"]), (4, 4, False))
+        self.assertEqual(len(workers), 4)
+        self.assertEqual([event["completed"] for event in progress], [1, 2, 3, 4])
+        self.assertCountEqual([event["sourcePath"] for event in progress], paths.values())
+
+        rows = self.ledger()
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            source = self.root / row["source_path"]
+            line = source.read_text(encoding="utf-8").splitlines()[row["line_start"] - 1]
+            self.assertEqual(row["raw_department"], "생산기술")
+            self.assertEqual(row["department"], "공정기술팀")
+            self.assertEqual(row["conversation_id"], f"thread-{row['report_date']}")
+            self.assertIn(f"**{row['title']}**", line)
+        state = self.state()
+        self.assertEqual(len(state["items"]), 4)
+        for item in state["items"]:
+            mention, = item["mentions"]
+            row = next(row for row in rows if row["source_path"] == mention["sourcePath"])
+            self.assertEqual(mention["lineStart"], row["line_start"])
+            self.assertEqual(mention["sourceSha256"], row["source_sha256"])
+        for source in self.store.tracker_snapshot(self.workspace)["sources"]:
+            self.assertEqual(source["skipped_count"], 1)
+            self.assertEqual(len(json.loads(source["warnings_json"])), 1)
+        self.assertTrue(all(source["skippedCount"] == 1 for source in state["sources"]))
+
+        self.requests.clear()
+        self.assertEqual(self.sync()["completed"], 0)
+        self.assertEqual(self.requests, [])
+        changed = self.root / paths[first]
+        original = changed.read_bytes()
+        changed.write_bytes(original.replace(b"40%", b"60%"))
+        self.extractions[first, "품질"][0]["evidence_quote"] = "광학 검증 진행률 60%"
+        self.assertEqual(self.sync()["completed"], 1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(self.ledger()), 5, "A new hash must keep older extraction facts intact")
+        changed.write_bytes(original)
+        self.requests.clear()
+        self.assertEqual(self.sync()["completed"], 1, "A previously processed hash should rejoin the projection")
+        self.assertEqual(self.requests, [])
+        self.assertEqual(len(self.ledger()), 5)
+        resumed = self.by_title()["광학 검증"]
+        self.assertIn("40%", resumed["mentions"][0]["evidenceQuote"])
+
+    def test_identical_bytes_share_extraction_and_keep_each_source_metadata(self):
+        action = self.action("공정 데이터 분석")
+        contents = f"# 주간 보고\n{action['evidence_quote']}\n"
+        self.extractions["", ""] = [action]
+        self.write(f"{WEEKLY}/A팀/2026-12-01-first.md", contents)
+        self.write(f"{WEEKLY}/B팀/2026-12-08-second.md", contents)
+        self.assertEqual(self.sync()["completed"], 2)
+        self.assertEqual(len(self.requests), 1)
+
+        self.write(f"{WEEKLY}/C팀/2026-12-15-third.md", contents)
+        self.assertEqual(sync_tracker(self.root, self.store, None)["completed"], 1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(
+            [(row["department"], row["report_date"], row["line_start"]) for row in self.ledger()],
+            [("A팀", "2026-12-01", 2), ("B팀", "2026-12-08", 2), ("C팀", "2026-12-15", 2)],
+        )
+
+    def test_keeps_per_item_departments_and_grounded_owner_due_in_one_report(self):
+        self.store.save_tracker_config(self.workspace, {"department_aliases": {"생산기술": "공정기술팀"}})
+        body = (
+            "■ 품질팀\n- 수입 검사 검토\n\n"
+            "[생산기술]\n| **정전기 방지 공정** | 김도윤 | 2026-12-30 |"
+        )
+        self.source("2026-12-15", "현장", [
+            self.action("수입 검사 검토", department="품질팀", owner="김도윤",
+                        due="2026-12-30", evidence="수입 검사 검토"),
+            self.action("정전기 방지 공정", department="생산기술", owner="김도윤",
+                        due="2026-12-30", evidence="정전기 방지 공정"),
+        ], body=body)
+        self.sync()
+        items = self.by_title()
+        quality = items["수입 검사 검토"]
+        production = items["정전기 방지 공정"]
+        self.assertEqual((quality["department"], quality["owner"], quality["dueDate"]), ("품질팀", "", ""))
+        self.assertEqual((production["department"], production["owner"], production["dueDate"]),
+                         ("공정기술팀", "김도윤", "2026-12-30"))
+        submitted = {row["department"] for row in self.state()["departments"] if row["deptLatestWeek"] == "2026-W51"}
+        self.assertTrue({"품질팀", "공정기술팀"} <= submitted)
+
+    def test_stage_b_auto_links_cross_department_without_model_and_records_handoff(self):
+        original = "HBM package thermal qualification"
+        title = original + " final review"
+        a = self.source("2026-11-24", "품질", [self.action(original)], conversation_id="shared")
+        b = self.source("2026-12-01", "생산", [
+            self.action(title, summary="생산 인수"),
+            self.action("독립 분진계 점검"),
+        ], conversation_id="shared")
+        self.source("2026-12-08", "생산", [self.action(title, summary="시운전 준비")])
+        self.assertEqual(self.sync()["completed"], 3)
+        self.assertEqual(len(self.requests), 3)
+        items = self.by_title()
+        self.assertEqual(len(items), 2)
+        self.assertEqual(len(items["독립 분진계 점검"]["mentions"]), 1)
+        item = next(row for row in items.values() if len(row["mentions"]) == 3)
+        self.assertEqual(item["handoffHistory"], ["품질", "생산"])
+        self.assertEqual(item["department"], "생산")
+        self.assertEqual([row["sourcePath"] for row in item["mentions"]][:2], [a, b])
+
+    def test_different_action_identifiers_do_not_merge_in_the_same_outlook_thread(self):
+        first = "설비 상태 공통 점검 항목 ID-101"
+        second = "설비 상태 공통 점검 항목 ID-102"
+        self.source("2026-12-01", "생산", [self.action(first)], conversation_id="shared")
+        self.source("2026-12-08", "품질", [self.action(second)], conversation_id="shared")
+        self.assertEqual(self.sync()["completed"], 2)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(set(self.by_title()), {first, second})
+
+    def test_borderline_pairs_send_one_batch_and_reproject_without_a_model(self):
+        self.source("2026-12-01", "품질", [
+            self.action("HBM package thermal qualification"),
+            self.action("Optical alignment controller calibration"),
+        ])
+        self.source("2026-12-08", "생산", [
+            self.action("HBM package thermal qualification final review"),
+            self.action("Optical alignment controller calibration final test"),
+        ])
+
+        def accept(pairs):
+            self.assertEqual(len(pairs), 2)
+            self.assertTrue(all("current" in pair and "previous" in pair for pair in pairs))
+            # Accept the weaker comparison and reject a pair whose lexical
+            # score alone would merge it during deterministic reprojection.
+            approved = [pair["pair_id"] for pair in pairs if pair["current"]["title"].startswith("HBM")]
+            self.assertEqual(len(approved), 1)
+            return {"links": approved}
+
+        self.sync(model=self.model(tie_break=accept))
+        self.assertEqual(sum("pairs" in req for req in self.requests), 1)
+        items = self.state()["items"]
+        self.assertEqual(sorted(len(item["mentions"]) for item in items), [1, 1, 2])
+        self.requests.clear()
+
+        self.store.save_tracker_config(self.workspace, {"department_aliases": {"생산": "양산"}})
+        changed = self.state()["items"]
+        self.assertEqual({item["id"] for item in changed}, {item["id"] for item in items})
+        handoff, = [item for item in changed if len(item["mentions"]) == 2]
+        self.assertEqual(handoff["handoffHistory"], ["품질", "양산"])
+        self.assertEqual(self.requests, [])
+
+    def test_zero_llm_reprojection_preserves_manual_edits_merge_pin_and_suppression(self):
+        self.source("2026-12-01", "품질", [
+            self.action("진공 펌프 교체"),
+            self.action("냉각 라인 확장"),
+            self.action("불필요한 사내 공지"),
+        ])
+        b = self.source("2026-12-08", "생산", [self.action("진공 펌프 교체")])
+        self.sync()
+        before = self.ledger()
+        items = self.by_title()
+        target = items["진공 펌프 교체"]["id"]
+        merge = items["냉각 라인 확장"]["id"]
+        noise = items["불필요한 사내 공지"]["id"]
+        self.requests.clear()
+        self.store.update_tracker_item(self.workspace, target, {
+            "title": "펌프 교체 승인", "department": "유지보수", "owner": "수동 담당자",
+            "due_date": "2026-12-30", "manual_status": "done", "pinned": True, "note": "점검 완료",
+        })
+        self.store.merge_tracker_items(self.workspace, target, [merge])
+        self.store.delete_tracker_item(self.workspace, noise)
+        self.store.save_tracker_config(self.workspace, {"department_aliases": {"생산": "양산", "품질": "QA"}})
+        set_tracker_source_excluded(self.root, self.store, b, True)
+        excluded, = self.state()["items"]
+        self.assertNotIn(b, [row["sourcePath"] for row in excluded["mentions"]])
+        set_tracker_source_excluded(self.root, self.store, b, False)
+        item, = self.state()["items"]
+        self.assertEqual(item["id"], target)
+        self.assertEqual(item["title"], "펌프 교체 승인")
+        self.assertEqual(item["department"], "유지보수")
+        self.assertEqual(item["owner"], "수동 담당자")
+        self.assertEqual(item["dueDate"], "2026-12-30")
+        self.assertEqual(item["manualStatus"], item["status"])
+        self.assertEqual(item["status"], "done")
+        self.assertTrue(item["pinned"])
+        self.assertEqual(item["note"], "점검 완료")
+        self.assertEqual(len(item["mentions"]), 3)
+        self.assertEqual(self.ledger(), before, "Reprojection must leave extraction facts intact")
+        self.assertEqual(self.requests, [])
+
+        self.source("2026-12-15", "품질", [self.action("불필요한 사내 공지")])
+        self.sync()
+        self.assertNotIn("불필요한 사내 공지", self.by_title())
+        self.store.delete_tracker_item(self.workspace, noise, restore=True)
+        restored = self.by_title()["불필요한 사내 공지"]
+        self.assertEqual(restored["id"], noise)
+        self.assertEqual(len(restored["mentions"]), 2)
+
+    def test_copy_paste_requires_consecutive_weeks_and_unchanged_numeric_tokens(self):
+        for day, progress in (("2026-12-01", 40), ("2026-12-08", 60), ("2026-12-15", 70)):
+            self.source(day, "품질", [
+                self.action("초음파 장비 납품", summary="주문 승인 대기"),
+                self.action("웨이퍼 이송 검사", summary=f"진행률 {progress}%"),
+            ])
+        self.sync()
+        items = self.by_title()
+        stalled = items["초음파 장비 납품"]
+        self.assertEqual(stalled["status"], "copy_paste_stalled")
+        self.assertEqual(stalled["copyPasteDiff"]["prevWeek"], "2026-W50")
+        self.assertEqual(stalled["copyPasteDiff"]["currWeek"], "2026-W51")
+        self.assertIn("주문 승인 대기", stalled["copyPasteDiff"]["prevText"])
+        self.assertEqual(stalled["copyPasteDiff"]["similarity"], 1.0)
+        advancing = items["웨이퍼 이송 검사"]
+        self.assertNotEqual(advancing["status"], "copy_paste_stalled")
+        self.assertFalse(advancing.get("copyPasteDiff"))
+
+        self.store.save_tracker_config(self.workspace, {"stalled_weeks": 4})
+        self.assertNotEqual(self.by_title()["초음파 장비 납품"]["status"], "copy_paste_stalled")
+
+    def test_due_date_slips_across_weeks_have_count_and_cumulative_days(self):
+        due_dates = ["2026-12-20", "2026-12-27", "2027-01-03"]
+        for n, (day, due) in enumerate(zip(("2026-12-01", "2026-12-08", "2026-12-15"), due_dates)):
+            self.source(day, "설비", [self.action("싱글챔버 설치", summary=f"검사 {n}회차", due=due)])
+        self.sync()
+        item, = self.state()["items"]
+        self.assertEqual(item["status"], "due_date_slipped")
+        self.assertEqual(item["dueSlipCount"], 2)
+        self.assertEqual(item["dueSlipDays"], 14)
+        self.assertEqual(item["dueHistory"], due_dates)
+
+    def test_format_one_missing_department_suppresses_absence_and_due_alerts(self):
+        self.source("2026-11-24", "품질", [self.action("검수 승인", due="2026-12-10")])
+        self.source("2026-12-01", "품질")
+        self.source("2026-12-08", "생산")
+        self.sync()
+        state = self.state()
+        quality = next(row for row in state["departments"] if row["department"] == "품질")
+        self.assertEqual(state["globalLatestWeek"], "2026-W50")
+        self.assertEqual(quality["deptLatestWeek"], "2026-W49")
+        self.assertTrue(quality["missingCurrentWeek"])
+        item, = state["items"]
+        self.assertNotEqual(item["status"], "silent_drop")
+        self.assertNotIn("alibi", item)
+
+        self.source("2026-12-08", "품질")
+        self.sync()
+        state = self.state()
+        quality = next(row for row in state["departments"] if row["department"] == "품질")
+        self.assertFalse(quality["missingCurrentWeek"])
+        self.assertEqual(quality["deptLatestWeek"], state["globalLatestWeek"])
+        self.assertEqual(state["items"][0]["status"], "silent_drop")
+
+    def test_alibi_queries_only_dropped_items_and_uses_strict_dates_and_folder_boundaries(self):
+        active = "사진 분석 회의"
+        title = "마그네틱 실드 인수"
+        silent = "분진 계측기 수리"
+        self.source("2026-12-01", "품질", [self.action(title, owner="이지윤"), self.action(silent)])
+        self.source("2026-12-08", "품질", [self.action(active)])
+        self.source("2026-12-09", "품질", body=f"{title}\n{silent}", folder=f"{WEEKLY}/archive")
+        general = "raw/outlook/weekly-followups/2026-12-05-mail.md"
+        wiki = "wiki/concepts/shield.md"
+        for path, day, body in (
+            (general, "2026-12-05", f"{title} 이지윤 확인 완료"),
+            (wiki, "2026-12-06", f"{title} 이지윤 별도 공유"),
+            ("raw/outlook/Inbox/2026-12-01-mail.md", "2026-12-01", f"{title}\n{silent}"),
+            ("wiki/concepts/older.md", "2026-11-30", f"{title}\n{silent}"),
+        ):
+            self.write(path, f"---\ndate: {day}\n---\n# {body}\n{body}\n")
+        self.write("wiki/concepts/older-windows.md",
+                   f"\ufeff---\r\nreport_date: 2026-11-30\r\n---\r\n# {silent}\r\n")
+        self.sync()
+        self.requests.clear()
+
+        retrieval = UnifiedRetrieval(self.root, profile="baseline")
+        retrieval.search = Mock(wraps=retrieval.search)
+        items = self.by_title(retrieval=retrieval)
+        self.assertEqual(retrieval.search.call_count, 2)
+        self.assertTrue(all(call.kwargs["lexical_only"] for call in retrieval.search.call_args_list))
+        self.assertNotIn("alibi", items[active])
+        self.assertEqual(items[silent]["alibi"], {"status": "silent", "count": 0, "hits": []})
+        alibi = items[title]["alibi"]
+        self.assertEqual(alibi["status"], "activity_detected")
+        self.assertEqual(alibi["count"], 2)
+        self.assertCountEqual([hit["path"] for hit in alibi["hits"]], [general, wiki])
+        self.assertTrue(all(hit["date"] > items[title]["lastSeenDate"] and hit["snippet"] for hit in alibi["hits"]))
+        self.state(retrieval=retrieval, departments=["품질"], date_from="2026-12-06", status="silent_drop")
+        self.assertEqual(retrieval.search.call_count, 2)
+        self.store.update_tracker_item(self.workspace, items[title]["id"], {"owner": "정현우"})
+        self.state(retrieval=retrieval)
+        self.assertGreater(retrieval.search.call_count, 2)
+        self.assertEqual(self.requests, [])
+
+    def test_cancellation_keeps_committed_progress_and_resumes_missing_sources(self):
+        for day, title in (("2026-12-01", "연삭기 교정"), ("2026-12-08", "엑스선 검사")):
+            self.source(day, "품질", [self.action(title)])
+        stop = threading.Event()
+        result = self.sync(cancel_check=stop.is_set, on_progress=lambda _: stop.set())
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(len(self.ledger()), 1)
+        self.assertEqual(self.sync()["completed"], 1)
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_lifecycle_changes_only_the_ledger_and_keeps_originals_immutable(self):
+        wiki_folder = "wiki/outlook/weekly"
+        self.store.save_tracker_config(self.workspace, {"source_folders": [WEEKLY, wiki_folder]})
+        a = self.source("2026-12-01", "품질", [self.action("장비 승인", status="not_analyzed")])
+        b = self.source("2026-12-08", "설비", [self.action("입고 이관")], folder=wiki_folder)
+        self.write("wiki/concepts/read-only.md", "# Wiki page\n참고")
+        self.write("raw/outlook/inbox/read-only.md", "# General email\n참고")
+
+        def originals():
+            return {
+                str(path.relative_to(self.root)): (path.read_bytes(), path.stat().st_mtime_ns)
+                for folder in ("raw", "wiki")
+                for path in (self.root / folder).rglob("*") if path.is_file()
+            }
+
+        before = originals()
+        self.sync()
+        self.requests.clear()
+        self.assertEqual(self.sync(source_path=b)["completed"], 1)
+        self.assertEqual(len(self.requests), 1, "Explicit re-extraction must bypass the hash cache")
+        set_tracker_source_excluded(self.root, self.store, b, True)
+        set_tracker_source_excluded(self.root, self.store, b, False)
+        item = self.by_title()["장비 승인"]
+        agenda = build_followup_draft(self.root, self.store, item_ids=[item["id"]], today=TODAY)
+        self.assertIn("- [ ] 장비 승인", agenda)
+        self.store.delete_tracker_item(self.workspace, item["id"])
+        self.store.delete_tracker_item(self.workspace, item["id"], restore=True)
+        self.store.purge_tracker(self.workspace, date_from="2026-12-01", date_to="2026-12-01")
+        self.assertEqual({row["source_path"] for row in self.ledger()}, {b})
+        self.assertEqual(self.sync()["completed"], 1)
+        self.store.purge_tracker(self.workspace, source_path=b)
+        self.assertEqual({row["source_path"] for row in self.ledger()}, {a})
+        self.store.purge_tracker(self.workspace, reset_all=True)
+        self.assertEqual(self.ledger(), [])
+        self.assertEqual(self.state()["items"], [])
+        self.assertEqual(originals(), before)
+
+    def test_source_path_blocks_traversal_and_symlinks(self):
+        self.source("2026-12-08", "품질")
+        outside = self.write("outside.md", "# External")
+        (self.root / WEEKLY / "link.md").symlink_to(outside)
+        for path in ("raw/outlook/weekly/link.md", "raw/outlook/weekly/../../../outside.md", "wiki/other.md"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                validate_tracker_path(self.root, path)
+
+
+class MemoryConnection:
+    """Minimal socket adapter for HTTP messages without binding a port."""
+
+    def __init__(self, request):
+        self.input = BytesIO(request)
+        self.output = BytesIO()
+
+    def makefile(self, *_args):
+        return self.input
+
+    def sendall(self, data):
+        self.output.write(data)
+
+
+class TrackerHTTPGuards(unittest.TestCase):
+    port = 14593
+    host = f"localhost:{port}"
+    token = "fixture-token"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def server(self, mode):
+        app = StudioServerApp(
+            workspace_root=self.root, mode=mode, token=self.token,
+            llm=CallableLLMClient(lambda _: self.fail("guarded routes must make zero model calls")),
+        )
+        self.addCleanup(app.close)
+        return app, _make_handler(app)
+
+    def request(self, handler, method, endpoint, *, body=None, root=True, token=True, origin=None, host=None):
+        path = f"/api/v2/tracker/{endpoint}"
+        if method == "GET" and root is not None:
+            path += "?" + urlencode({"expectedRoot": str(self.root) if root is True else root})
+        headers = {"Host": host or self.host, "Connection": "close"}
+        if token:
+            headers["X-Studio-Token"] = self.token if token is True else token
+        if origin is not None:
+            headers["Origin"] = origin
+        payload = b""
+        if method == "POST":
+            payload_body = dict(body or {})
+            if root is not None:
+                payload_body["expectedRoot"] = str(self.root) if root is True else root
+            payload = json.dumps(payload_body).encode()
+            headers["Content-Length"] = str(len(payload))
+            headers["Content-Type"] = "application/json"
+        header_lines = "\r\n".join(f"{key}: {value}" for key, value in headers.items())
+        connection = MemoryConnection(f"{method} {path} HTTP/1.1\r\n{header_lines}\r\n\r\n".encode("latin-1") + payload)
+        handler(connection, ("127.0.0.1", 0), SimpleNamespace(server_port=self.port))
+        response = connection.output.getvalue()
+        head, _, content = response.partition(b"\r\n\r\n")
+        code = int(head.split(b" ", 2)[1])
+        return code, head, content
+
+    def test_get_post_guards_and_strict_served_csp(self):
+        _, handler = self.server("wiki")
+        for method, endpoint in (("GET", "state"), ("GET", "folders"), ("POST", "config")):
+            for params, expected in (
+                ({}, 200),
+                ({"token": False}, 403),
+                ({"token": "wrong-token"}, 403),
+                ({"token": "tökén"}, 403),
+                ({"origin": "https://untrusted.example"}, 403),
+                ({"origin": f"http://{self.host}"}, 200),
+                ({"root": "/incorrect"}, 409),
+                ({"root": None}, 400),
+                ({"host": "unsupported.local"}, 403),
+            ):
+                with self.subTest(method=method, endpoint=endpoint, params=params):
+                    code, headers, content = self.request(handler, method, endpoint, **params)
+                    self.assertEqual(code, expected, content)
+                    csp = next(line for line in headers.splitlines() if line.startswith(b"Content-Security-Policy:"))
+                    self.assertIn(b"style-src 'self'", csp)
+                    self.assertNotIn(b"'unsafe-inline'", csp)
+            self.assertEqual(self.request(handler, "DELETE", endpoint)[0], 501)
+
+    def test_ledger_refuses_links_into_raw_or_wiki_without_touching_originals(self):
+        app, handler = self.server("wiki")
+        ledger = self.root / "state" / "studio_v2.sqlite"
+        for layer, link_name, create_link in (
+            ("raw", ledger.name, Path.symlink_to),
+            ("wiki", ledger.name, Path.hardlink_to),
+            ("raw", ledger.name + "-wal", Path.symlink_to),
+            ("wiki", ledger.name + "-journal", Path.hardlink_to),
+        ):
+            with self.subTest(layer=layer, state_file=link_name):
+                target = self.root / layer / f"original-{link_name}"
+                target.parent.mkdir(exist_ok=True)
+                with sqlite3.connect(target) as conn:
+                    conn.execute("CREATE TABLE preserved(data TEXT)")
+                    conn.execute("INSERT INTO preserved VALUES ('untouched')")
+                before = target.read_bytes(), target.stat().st_mtime_ns
+                linked = ledger.with_name(link_name)
+                create_link(linked, target)
+                try:
+                    self.assertEqual(self.request(handler, "GET", "state")[0], 400)
+                    self.assertEqual(self.request(handler, "POST", "config")[0], 400)
+                    self.assertIsNone(app._tracker_store)
+                    self.assertEqual((target.read_bytes(), target.stat().st_mtime_ns), before)
+                finally:
+                    linked.unlink()
+
+    def test_project_mode_denies_routes_before_creating_tracker_ledger(self):
+        app, handler = self.server("project")
+        routes = (
+            ("GET", "state"), ("GET", "folders"), ("POST", "config"),
+            ("POST", "sync/stream"), ("POST", "sync/cancel"), ("POST", "items/merge"),
+            ("POST", "items/example"), ("POST", "items/example/delete"), ("POST", "sources/exclude"),
+            ("POST", "purge"), ("POST", "followup-draft"),
+        )
+        for method, endpoint in routes:
+            with self.subTest(method=method, endpoint=endpoint):
+                self.assertEqual(self.request(handler, method, endpoint)[0], 403)
+        self.assertIsNone(app._tracker_store)
+        self.assertFalse((self.root / "state" / "studio_v2.sqlite").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

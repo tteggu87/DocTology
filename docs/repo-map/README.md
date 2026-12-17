@@ -1,7 +1,7 @@
 ---
 status: Active
 source_of_truth: false
-last_updated: 2026-09-06
+last_updated: 2026-12-17
 superseded_by: N/A
 ---
 
@@ -11,6 +11,13 @@ superseded_by: N/A
 - `docs/repo-map/MODULES.md`: [Modules](MODULES.md)
 - `docs/repo-map/DATA_FLOW.md`: [Data flow](DATA_FLOW.md)
 - `docs/repo-map/SYMBOL_GRAPH.md`: [High-impact symbols](SYMBOL_GRAPH.md)
+
+## Studio v2 weekly tracker
+
+- [Operator guide](../../studio/README.md#주간-트래커)
+- [HTTP and browser entrypoints](ENTRYPOINTS.md)
+- [Source discovery, Stage A observations, Stage B projection, and activity search](DATA_FLOW.md)
+- [Verification commands](../FEATURES.md)
 
 ## Wiki Studio focused reading path
 

@@ -7,6 +7,7 @@ import { renderKnowledgeGraph } from "/graph.js";
 import { createKnowledgeLoom } from "/loom.js";
 import { createPipelineDeck } from "/pipeline_deck.js";
 import { createOutlookController } from "/outlook.js";
+import { createTrackerController } from "/tracker.js";
 import { createIntakeController } from "/intake.js";
 import { createReaderController } from "/reader.js";
 import { createChatController } from "/chat.js";
@@ -179,11 +180,11 @@ async function copyText(text, notify = true) {
   }
 }
 
-async function apiGet(path, timeoutMs = 0) {
+async function apiGet(path, timeoutMs = 0, headers = {}) {
   const controller = timeoutMs ? new AbortController() : null;
   const timer = controller && setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(path, { headers: { Accept: "application/json" }, signal: controller?.signal });
+    const resp = await fetch(path, { headers: { Accept: "application/json", ...headers }, signal: controller?.signal });
     if (!resp.ok) {
       const body = await resp.json().catch(() => ({}));
       throw new Error(body.error || `HTTP ${resp.status}`);
@@ -1087,8 +1088,8 @@ async function resumeIngest(decision) {
 /* ---------- Navigation & Bootstrap ---------- */
 
 function switchTab(name) {
-  const tabs = ["chat", "ingest", "email"];
-  const target = tabs.includes(name) ? name : "chat";
+  const tabs = ["chat", "ingest", "email", "tracker"];
+  const target = tabs.includes(name) && (name !== "tracker" || !$("tab-tracker").hidden) ? name : "chat";
   for (const tab of tabs) {
     const active = tab === target;
     $("tab-" + tab)?.classList.toggle("active", active);
@@ -1102,6 +1103,7 @@ function switchTab(name) {
   if (target === "email" && !state.emailInitialized) {
     void loadOutlookFolders();
   }
+  if (target === "tracker") void trackerController.refresh();
   syncTruss();
 }
 
@@ -2252,6 +2254,7 @@ async function bootstrap() {
   const hasIngest = state.mode === "wiki" && state.graphs.some(g => g.id === "wiki_ingest");
   $("tab-ingest").disabled = !hasIngest;
   $("tab-email").disabled = !hasIngest;
+  trackerController.setAvailable(state.mode === "wiki" && !state.legacyServer);
   $("raw-dropzone").hidden = !hasIngest;
   $("runs-section").classList.toggle("hidden", !hasIngest);
   $("onnx-settings-btn").hidden = state.mode !== "wiki";
@@ -2277,6 +2280,7 @@ async function bootstrap() {
     ["지식 맵", refreshGraph], ["건강 점검", refreshLatestLint],
   ];
   if (hasIngest) panels.push(["위키 추가 기록", refreshRuns], ["원문", refreshRawBoard]);
+  if (!$("tab-tracker").hidden) panels.push(["주간 트래커", trackerController.refresh]);
   for (const [label, refresh] of panels) {
     void refresh().catch(err => showToast(`${label} 불러오기 실패 · ${err.message}`, "error"));
   }
@@ -2365,6 +2369,26 @@ readerController = createReaderController({
   openDocumentProxy: (...args) => openDocument(...args),
 });
 
+const trackerController = createTrackerController({
+  $,
+  state,
+  element,
+  actionButton,
+  apiGet,
+  apiPost,
+  readEvents,
+  showToast,
+  openDocument,
+  copyText,
+  onChat: query => {
+    switchTab("chat");
+    const input = $("chat-input");
+    input.value = query;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+  },
+});
+
 outlookController = createOutlookController({
   $,
   state,
@@ -2376,7 +2400,10 @@ outlookController = createOutlookController({
   readEvents,
   showToast,
   openDocument,
-  refreshFiles,
+  refreshFiles: async () => {
+    await refreshFiles();
+    void trackerController.refresh();
+  },
   refreshRawBoard,
   switchTab,
   onSelectExportedForIngest: exportedSet => {
@@ -2560,6 +2587,8 @@ $("tab-email").addEventListener("click", () => {
   if (!$("tab-email").disabled) switchTab("email");
 });
 outlookController.bindEvents();
+$("tab-tracker").addEventListener("click", () => switchTab("tracker"));
+trackerController.bindEvents();
 $("file-filter").addEventListener("input", () => {
   ++fileListRequest;
   clearTimeout(fileFilterTimer);

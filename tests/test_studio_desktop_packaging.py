@@ -40,6 +40,9 @@ class StudioPackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing release file"):
             pack.verify(self.bundle)
 
+    def test_weekly_tracker_module_is_in_release_payload(self):
+        self.assertIn(Path("studio/web/tracker.js"), tuple(pack.resources()))
+
     def test_rejects_model_material_and_user_data(self):
         for name in ("encoder/weights.ONNX", "model.onnx.data", "model.onnx_data", "model.safetensors",
                      "tokenizer.json", "model.bin", "studio_embedding_profiles.json",

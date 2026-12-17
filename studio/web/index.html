@@ -109,6 +109,7 @@
         <button id="tab-chat" class="tab-btn active" type="button" role="tab" aria-selected="true">문서 대화</button>
         <button id="tab-ingest" class="tab-btn" type="button" role="tab" aria-selected="false">위키 파일 추가</button>
         <button id="tab-email" class="tab-btn" type="button" role="tab" aria-selected="false">이메일</button>
+        <button id="tab-tracker" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="view-tracker" hidden>주간 트래커<span id="tracker-tab-count" class="count" hidden></span></button>
       </nav>
 
       <!-- Wiki Q&A View -->
@@ -424,6 +425,87 @@
             <div id="email-result-files" class="target-chips"></div>
             <ul id="email-result-errors" class="error-list hidden"></ul>
           </section>
+        </div>
+      </div>
+      <div id="view-tracker" class="tab-view" role="tabpanel" aria-labelledby="tab-tracker" hidden>
+        <header class="tracker-toolbar">
+          <div class="tracker-header">
+            <h2>주간 트래커</h2>
+            <div id="tracker-modes" class="segmented" role="group" aria-label="트래커 보기">
+              <button type="button" data-mode="radar" aria-pressed="true" aria-controls="tracker-board">액션 레이더</button>
+              <button type="button" data-mode="timeline" aria-pressed="false" aria-controls="tracker-board">주간 타임라인</button>
+            </div>
+            <div class="tracker-controls">
+              <button id="tracker-manage" class="btn-secondary" type="button" aria-haspopup="dialog">폴더 · 보고서 관리</button>
+              <details id="tracker-sync-options" class="tracker-popover">
+                <summary id="tracker-sync-label">동기화</summary>
+                <form id="tracker-sync-form" class="tracker-popover-body">
+                  <div class="tracker-controls">
+                    <label>수집 시작 <input id="tracker-sync-from" type="date"></label>
+                    <label>수집 종료 <input id="tracker-sync-to" type="date"></label>
+                  </div>
+                  <label class="tracker-check"><input id="tracker-force" type="checkbox"> 처리한 보고서도 재추출</label>
+                  <button class="btn-primary" type="submit">동기화 시작</button>
+                </form>
+              </details>
+            </div>
+          </div>
+          <div id="tracker-date-filters" class="tracker-filters" hidden>
+            <div id="tracker-presets" class="segmented" role="group" aria-label="표시 기간">
+              <button type="button" data-preset="4w" aria-pressed="false">4주</button>
+              <button type="button" data-preset="8w" aria-pressed="true">8주</button>
+              <button type="button" data-preset="12w" aria-pressed="false">12주</button>
+              <button type="button" data-preset="quarter" aria-pressed="false">이번 분기</button>
+              <button type="button" data-preset="all" aria-pressed="false">전체</button>
+            </div>
+            <form id="tracker-range-form" class="tracker-controls">
+              <input id="tracker-from" type="date" aria-label="표시 시작일">
+              <span aria-hidden="true">–</span>
+              <input id="tracker-to" type="date" aria-label="표시 종료일">
+              <button class="btn-sm" type="submit">적용</button>
+            </form>
+            <span id="tracker-density" class="doc-meta" aria-live="polite"></span>
+          </div>
+          <div class="tracker-filters">
+            <details id="tracker-department-options" class="tracker-popover">
+              <summary id="tracker-department-label">부서</summary>
+              <div class="tracker-popover-body">
+                <input id="tracker-department-search" type="search" aria-label="부서 검색" placeholder="부서 검색">
+                <div class="tracker-controls">
+                  <button id="tracker-department-all" class="btn-sm" type="button">전체</button>
+                  <button id="tracker-department-none" class="btn-sm" type="button">해제</button>
+                  <button id="tracker-department-issues" class="btn-sm" type="button">이슈 부서만</button>
+                </div>
+                <div id="tracker-department-list" class="tracker-checklist"></div>
+                <div class="tracker-controls tracker-preset-controls">
+                  <select id="tracker-department-presets" aria-label="저장한 부서 프리셋"></select>
+                  <button id="tracker-preset-load" class="btn-sm" type="button">불러오기</button>
+                  <button id="tracker-preset-delete" class="btn-sm" type="button">삭제</button>
+                </div>
+                <form id="tracker-preset-form" class="tracker-controls">
+                  <input id="tracker-preset-name" aria-label="새 프리셋 이름" placeholder="프리셋 이름" maxlength="80" required>
+                  <button class="btn-secondary" type="submit">저장</button>
+                </form>
+              </div>
+            </details>
+          </div>
+          <div class="tracker-filters">
+            <div id="tracker-kpis" class="tracker-kpis" role="group" aria-label="과제 상태"></div>
+            <label class="tracker-check"><input id="tracker-pinned" type="checkbox"> ★ 핀만</label>
+            <label class="tracker-check"><input id="tracker-deleted" type="checkbox"> 삭제됨</label>
+          </div>
+          <div id="tracker-progress" class="tracker-progress" hidden>
+            <progress id="tracker-progress-bar" aria-label="보고서 동기화 진행률"></progress>
+            <span id="tracker-progress-text" role="status"></span>
+            <button id="tracker-cancel" class="btn-secondary" type="button" disabled>취소</button>
+          </div>
+          <p id="tracker-notice" class="tracker-notice" role="status" hidden></p>
+          <p id="tracker-missing" class="tracker-missing" hidden></p>
+          <div id="tracker-agenda" class="tracker-selection" hidden></div>
+          <div id="tracker-selection" class="tracker-selection" hidden></div>
+        </header>
+        <div id="tracker-board" class="tracker-board" aria-label="부서별 주간 과제" tabindex="0">
+          <p class="tracker-empty">주간 보고서를 불러오는 중입니다.</p>
         </div>
       </div>
     </section>
@@ -769,6 +851,36 @@
     <header><h2 id="delete-title">대화를 삭제할까요?</h2></header>
     <p id="delete-description"></p>
     <form method="dialog" class="dialog-actions"><button value="cancel" autofocus>취소</button><button value="delete">삭제</button></form>
+  </dialog>
+  <dialog id="tracker-management-dialog" class="studio-dialog tracker-drawer" aria-labelledby="tracker-management-heading">
+    <header><h2 id="tracker-management-heading">폴더 · 보고서 관리</h2><button id="tracker-management-close" type="button" aria-label="닫기">닫기</button></header>
+    <form id="tracker-folder-form" class="tracker-drawer-section">
+      <h3>수집 폴더</h3>
+      <p class="doc-meta">선택한 폴더와 그 하위 폴더의 Outlook Markdown을 읽습니다.</p>
+      <div id="tracker-folder-list" class="tracker-checklist"></div>
+      <button type="submit">폴더 저장</button>
+    </form>
+    <section class="tracker-drawer-section" aria-labelledby="tracker-source-heading">
+      <h3 id="tracker-source-heading">보고서</h3>
+      <input id="tracker-source-search" type="search" aria-label="보고서 검색" placeholder="부서, 제목, 파일명 검색">
+      <div id="tracker-source-list" class="tracker-source-list"></div>
+    </section>
+    <form id="tracker-purge-form" class="tracker-drawer-section">
+      <h3>추출 기록 초기화</h3>
+      <p class="doc-meta">선택 기간의 분석 기록을 SQLite에서 지웁니다. 원본 보고서는 그대로 유지됩니다.</p>
+      <div class="tracker-controls">
+        <label>시작일 <input id="tracker-purge-from" type="date"></label>
+        <label>종료일 <input id="tracker-purge-to" type="date"></label>
+      </div>
+      <div class="tracker-controls">
+        <button type="submit">기간 초기화</button>
+        <button id="tracker-reset" type="button">전체 초기화</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="tracker-detail-dialog" class="studio-dialog tracker-drawer" aria-labelledby="tracker-detail-heading">
+    <header><h2 id="tracker-detail-heading">과제 상세</h2><button id="tracker-detail-close" type="button" aria-label="닫기">닫기</button></header>
+    <div id="tracker-detail-content"></div>
   </dialog>
   <script src="/intro.js" defer></script>
   <script type="module" src="/markdown.js"></script>

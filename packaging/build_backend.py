@@ -27,7 +27,7 @@ SKILLS = {
 }
 WEB = ("app.js", "chat.js", "graph.js", "index.html", "ingest.js", "intake.js",
        "intro.css", "intro.js", "layout_resize.js", "lint_actions.js", "loom.js",
-       "markdown.js", "outlook.js", "pipeline_deck.js", "reader.js", "styles.css")
+       "markdown.js", "outlook.js", "pipeline_deck.js", "reader.js", "styles.css", "tracker.js")
 EXCLUDED = {".onnx", ".ort", ".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".onnx_data",
             ".sqlite", ".sqlite3", ".db", ".env", ".pem", ".key"}
 PRIVATE_NAMES = {"tokenizer.json", "tokenizer_config.json", "pytorch_model.bin", "model.bin",

@@ -37,3 +37,13 @@ feature_checks:
     paths: ["studio/", "tests/test_studio_v2_e2e_smoke.py"]
     cmd: "{python} -m unittest tests/test_studio_v2_e2e_smoke.py"
     timeout_seconds: 60
+  - name: studio-v2-weekly-tracker
+    feature: 주간 트래커
+    paths: ["studio/core/weekly_tracker.py", "studio/core/tracker_projection.py", "studio/core/tracker_risks.py", "studio/core/store.py", "studio/api/routes_tracker.py", "studio/api/server.py", "tests/test_studio_v2_weekly_tracker.py"]
+    cmd: "{python} -m unittest tests/test_studio_v2_weekly_tracker.py tests/test_studio_desktop_packaging.py"
+    timeout_seconds: 60
+  - name: studio-v2-weekly-tracker-frontend
+    feature: 주간 트래커
+    paths: ["studio/web/", "tests/studio_tracker_frontend.mjs"]
+    cmd: "node tests/studio_tracker_frontend.mjs"
+    timeout_seconds: 30
