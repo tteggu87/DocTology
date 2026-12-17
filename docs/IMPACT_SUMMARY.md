@@ -9,6 +9,23 @@ superseded_by: N/A
 
 ## Changed
 
+Fixed Classic Outlook email import in packaged Tauri Windows builds by adding `html2text` and Windows-only `pywin32` to [Studio requirements](../requirements-studio.txt), bundling their hidden imports and metadata in [build_backend.py](../packaging/build_backend.py), preloading and verifying them in [studio_sidecar.py](../packaging/studio_sidecar.py) and [smoke_backend.py](../packaging/smoke_backend.py), and hardening [outlook_mail.py](../studio/core/outlook_mail.py) with live DLL import probing, `win32com.client.dynamic.Dispatch` fallback, detailed COM error surfacing, and reparse-tag filtering so OneDrive cloud-synced `Documents` folders are not misclassified as symlinks/junctions. [Packaging regressions](../tests/test_studio_desktop_packaging.py) · [Outlook regressions](../tests/test_outlook_to_markdown.py)
+
+- `docs/CURRENT_STATE.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/MODULES.md`
+- `packaging/README.md`
+- `packaging/build_backend.py`
+- `packaging/smoke_backend.py`
+- `packaging/studio_sidecar.py`
+- `requirements-studio.txt`
+- `studio/core/outlook_mail.py`
+- `tests/test_outlook_to_markdown.py`
+- `tests/test_studio_desktop_packaging.py`
+- `wiki/_meta/log.md`
+
+## Previous Studio v2 multi-turn and SCR-Lite carryover
+
 Studio v2 chat carries scoped referential follow-up subjects (stopping at scope-filtered boundaries) into 1st-round Sleek search, bipartite PPR, evidence checks, and checkpointed Lane 3 bulk aggregation; forwards boundary-checked unresolved SCR-Lite `missingEntities` to `plan_followup`; preserves `readPaths` in `StudioStore.chat_context`; and passes sanitized prior conversation turns in `<conversation_context>` across bulk and resumed runs. [Graph regressions](../tests/test_studio_v2_agentic_lanes.py)
 
 - `docs/CURRENT_STATE.md`

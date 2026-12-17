@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 from html import escape, unescape
 from html.parser import HTMLParser
+import importlib
 import importlib.util
 import json
 import os
@@ -229,19 +230,49 @@ def _normalize_dt(value: Any) -> datetime | None:
     return None
 
 
+def _probe_module(name: str, *, load: bool = False) -> tuple[bool, str]:
+    try:
+        spec = importlib.util.find_spec(name)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    if spec is None:
+        return False, ""
+    if not load:
+        return True, ""
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    return True, ""
+
+
 def outlook_availability() -> dict[str, Any]:
     """Report whether this host can connect to Windows Classic Outlook via MAPI COM."""
     is_windows = sys.platform == "win32"
-    has_pywin32 = bool(
-        is_windows
-        and importlib.util.find_spec("win32com.client") is not None
-        and importlib.util.find_spec("pythoncom") is not None
-    )
-    has_html2text = importlib.util.find_spec("html2text") is not None
+    pywin32_error = ""
+    if is_windows:
+        ok_com, err_com = _probe_module("pythoncom", load=True)
+        ok_client, err_client = _probe_module("win32com.client", load=True)
+        has_pywin32 = ok_com and ok_client
+        pywin32_error = err_com or err_client
+    else:
+        has_pywin32 = False
+    has_html2text, _ = _probe_module("html2text", load=False)
     if not is_windows:
         reason = "로컬 Classic Outlook 연동은 Windows 환경에서만 사용할 수 있습니다."
     elif not has_pywin32:
-        reason = "pywin32가 설치되어 있지 않습니다. Windows 환경에서 `pip install pywin32`로 설치하세요."
+        if pywin32_error:
+            reason = (
+                f"pywin32 런타임을 불러오지 못했습니다 ({pywin32_error}). "
+                "Windows 설치본을 다시 빌드하거나 pywin32 설치 상태를 확인하세요."
+            )
+        elif getattr(sys, "frozen", False):
+            reason = (
+                "이 데스크톱 설치본에 pywin32가 포함되지 않았습니다. "
+                "최신 Build-Studio-Windows.bat로 다시 빌드해 주세요."
+            )
+        else:
+            reason = "pywin32가 설치되어 있지 않습니다. Windows 환경에서 `pip install pywin32`로 설치하세요."
     else:
         reason = "Windows Classic Outlook 연동 준비됨"
     return {
@@ -288,14 +319,30 @@ def dedupe_folder_paths(folder_paths: Iterable[str], *, include_subfolders: bool
     ]
 
 
+_LINK_REPARSE_TAGS = frozenset({
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+})
+
+
+def _is_link_reparse_point(info: os.stat_result) -> bool:
+    """Distinguish NTFS symlinks/junctions from non-link reparse points such as OneDrive cloud folders."""
+    attrs = getattr(info, "st_file_attributes", 0)
+    if not (isinstance(attrs, int) and (attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400))):
+        return False
+    tag = getattr(info, "st_reparse_tag", 0)
+    if isinstance(tag, int) and tag != 0:
+        return tag in _LINK_REPARSE_TAGS
+    return True
+
+
 def _check_output_path(path: Path, *, directory: bool = False) -> bool:
-    """Reject symlinks and Windows reparse points, including junctions on Python 3.11."""
+    """Reject symlinks and Windows symlink/junction reparse points while allowing OneDrive cloud folders."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    if (stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+    if stat.S_ISLNK(info.st_mode) or _is_link_reparse_point(info):
         raise ValueError(f"Linked output path is forbidden: {path}")
     if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
         raise ValueError(f"Unexpected output path type: {path}")
@@ -786,12 +833,24 @@ class OutlookMailService:
             try:
                 import pythoncom  # type: ignore[import-not-found]
                 import win32com.client  # type: ignore[import-not-found]
-            except ImportError as exc:
+            except (ImportError, OSError) as exc:
+                if getattr(sys, "frozen", False):
+                    raise RuntimeError(
+                        f"Bundled pywin32 could not be loaded ({type(exc).__name__}: {exc}). "
+                        "Rebuild the Windows desktop bundle with Build-Studio-Windows.bat."
+                    ) from exc
                 raise RuntimeError("Install pywin32 with: python -m pip install pywin32") from exc
             self._pythoncom = pythoncom
 
             def factory() -> Any:
-                return win32com.client.Dispatch("Outlook.Application")
+                try:
+                    return win32com.client.Dispatch("Outlook.Application")
+                except Exception as first_exc:
+                    try:
+                        from win32com.client import dynamic  # type: ignore[import-not-found]
+                        return dynamic.Dispatch("Outlook.Application")
+                    except Exception:
+                        raise first_exc
 
         need_com = self._coinitialize_pref
         if need_com is None:
@@ -809,9 +868,10 @@ class OutlookMailService:
             self._namespace = self._app.GetNamespace("MAPI")
         except Exception as exc:
             self.close()
+            detail = f" ({type(exc).__name__}: {exc})" if str(exc) else f" ({type(exc).__name__})"
             raise RuntimeError(
                 "Failed to connect to Classic Outlook via COM. Ensure Classic Outlook "
-                "(not New Outlook) is installed and logged in on this Windows user session."
+                f"(not New Outlook) is installed and logged in on this Windows user session.{detail}"
             ) from exc
         return self._namespace
 

@@ -7,6 +7,8 @@ updated: 2026-12-17
 
 # Maintenance log
 
+- 2026-12-17 — Tauri Windows 데스크톱 번들에서 Classic Outlook 이메일 가져오기가 실패하는 원인을 수정했다. [requirements-studio.txt](../../requirements-studio.txt)에 `html2text`와 Windows 전용 `pywin32`를 추가하고, [build_backend.py](../../packaging/build_backend.py)·[studio_sidecar.py](../../packaging/studio_sidecar.py)·[smoke_backend.py](../../packaging/smoke_backend.py)에 `pywin32`/`html2text` PyInstaller hidden-import·메인 스레드 사전 로드·`/api/v2/outlook/status` 스모크 검증을 연결했으며, [outlook_mail.py](../../studio/core/outlook_mail.py)에 DLL import 오류 진단·`win32com.client.dynamic.Dispatch` 폴백·OneDrive 클라우드 폴더(`IO_REPARSE_TAG_CLOUD*`) 허용(심볼릭 링크·정션만 거부) 방어를 추가했다. [패키징 테스트](../../tests/test_studio_desktop_packaging.py) · [Outlook 테스트](../../tests/test_outlook_to_markdown.py).
+
 - 2026-12-17 — Studio v2 멀티턴 후속 질문과 Sleek SCR-Lite 연동을 보강하고 Codex(`gpt-6.2-sol`, `high`) 리뷰 지적 8건(타 제품 오판 차단, 연속 후속 질문·주제 전환 판별, 스코프 경계 차단 및 `chat_context` `readPaths` 포함, Lane 3 참조형 집계 주제 승계, 경계 인식 `missingEntities` 누적·필터링, `<conversation_context>` 이력 격리 및 체크포인트 재개 보존)을 반영·검증했다. [현재 상태](../../docs/CURRENT_STATE.md#studio-v2-experiment) · [회귀 테스트](../../tests/test_studio_v2_agentic_lanes.py).
 
 - 2026-12-17 — Studio v2 LangGraph 채팅의 감사·독립 리뷰 15건을 반영했다. 재개 선점 및 재시작 복구, 삭제 후 실행 무효화, 일괄 분석의 주제 우선순위, HTTP 취소, 체크포인트 이전, 증거 파일 검증과 작업 한도, Outlook 분류, 인용 및 브라우저 재시도·열람 목록을 회귀 테스트로 확인했다. [현재 상태](../../docs/CURRENT_STATE.md#studio-v2-experiment) · [채팅 경로 테스트](../../tests/test_studio_v2_agentic_lanes.py) · [API 및 UI 테스트](../../tests/test_studio_v2_agentic_ui_and_api.py).

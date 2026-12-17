@@ -845,6 +845,75 @@ class TestOutlookToMarkdown(unittest.TestCase):
         self.assertTrue(sanitize_filename("CON.md").startswith("_"))
         self.assertNotIn(":", sanitize_filename("Re: [공유] A/B*C?"))
 
+    def test_reparse_point_allows_onedrive_cloud_tag_but_rejects_symlink_and_junction(self) -> None:
+        self.out.mkdir(parents=True, exist_ok=True)
+        # OneDrive Cloud Files reparse tag (IO_REPARSE_TAG_CLOUD = 0x9000001A) is not a symlink or junction.
+        with patch.object(Path, "lstat") as check:
+            check.return_value.st_mode = stat.S_IFDIR
+            check.return_value.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            check.return_value.st_reparse_tag = 0x9000001A
+            self.assertTrue(outlook._check_output_path(self.out, directory=True))
+        for tag in (0xA000000C, 0xA0000003):
+            with self.subTest(tag=hex(tag)), patch.object(Path, "lstat") as check:
+                check.return_value.st_mode = stat.S_IFDIR
+                check.return_value.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+                check.return_value.st_reparse_tag = tag
+                with self.assertRaisesRegex(ValueError, "Linked"):
+                    outlook._check_output_path(self.out, directory=True)
+
+    def test_outlook_availability_reports_frozen_missing_and_dll_import_errors(self) -> None:
+        with patch.object(outlook.sys, "platform", "win32"), \
+                patch.object(outlook.sys, "frozen", True, create=True), \
+                patch.object(outlook.importlib.util, "find_spec", return_value=None):
+            status = outlook.outlook_availability()
+        self.assertFalse(status["available"])
+        self.assertFalse(status["pywin32"])
+        self.assertIn("데스크톱 설치본", status["reason"])
+
+        def _fail_pythoncom(name: str):
+            if name == "pythoncom":
+                raise OSError("DLL load failed while importing pythoncom")
+            return object()
+
+        with patch.object(outlook.sys, "platform", "win32"), \
+                patch.object(outlook.importlib.util, "find_spec", return_value=object()), \
+                patch.object(outlook.importlib, "import_module", side_effect=_fail_pythoncom):
+            status = outlook.outlook_availability()
+        self.assertFalse(status["available"])
+        self.assertIn("DLL load failed", status["reason"])
+
+    def test_ensure_connected_falls_back_to_dynamic_dispatch_and_surfaces_com_error(self) -> None:
+        fake_app = _FakeOutlookApp([_FakeFolder("Mail")])
+        fake_pythoncom = Mock()
+        fake_pythoncom.COINIT_APARTMENTTHREADED = 2
+        fake_dynamic = Mock()
+        fake_dynamic.Dispatch = Mock(return_value=fake_app)
+        fake_client = Mock()
+        fake_client.Dispatch = Mock(side_effect=AttributeError("gen_py cache broken"))
+        fake_client.dynamic = fake_dynamic
+        fake_win32com = Mock()
+        fake_win32com.client = fake_client
+
+        fake_modules = {
+            "pythoncom": fake_pythoncom,
+            "win32com": fake_win32com,
+            "win32com.client": fake_client,
+            "win32com.client.dynamic": fake_dynamic,
+        }
+        with patch.object(outlook.sys, "platform", "win32"), patch.dict(sys.modules, fake_modules):
+            with OutlookMailService(coinitialize=True) as svc:
+                folders = svc.list_folders()
+        self.assertEqual(len(folders), 1)
+        fake_dynamic.Dispatch.assert_called_once_with("Outlook.Application")
+        fake_pythoncom.CoUninitialize.assert_called_once()
+
+        fake_dynamic.Dispatch.side_effect = RuntimeError("dynamic failed")
+        fake_client.Dispatch.side_effect = RuntimeError("CO_E_SERVER_EXEC_FAILURE")
+        with patch.object(outlook.sys, "platform", "win32"), patch.dict(sys.modules, fake_modules):
+            with self.assertRaisesRegex(RuntimeError, r"Failed to connect.*CO_E_SERVER_EXEC_FAILURE"):
+                with OutlookMailService(coinitialize=True):
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,23 @@ EXCLUDED = {".onnx", ".ort", ".safetensors", ".gguf", ".pt", ".pth", ".ckpt", ".
             ".sqlite", ".sqlite3", ".db", ".env", ".pem", ".key"}
 PRIVATE_NAMES = {"tokenizer.json", "tokenizer_config.json", "pytorch_model.bin", "model.bin",
                  "retrieval_config.json", "studio_llm_config.json", "studio_embedding_profiles.json", ".env"}
+COMMON_HIDDEN_IMPORTS = (
+    "numpy", "onnx", "onnxruntime", "tokenizers", "yaml", "sqlite3", "pypdf", "PIL.Image", "html2text",
+    "onnx.onnx_cpp2py_export", "ml_dtypes._ml_dtypes_ext", "google._upb._message",
+)
+WINDOWS_OUTLOOK_IMPORTS = (
+    "pythoncom", "pywintypes", "win32api", "win32timezone",
+    "win32com", "win32com.client", "win32com.client.dynamic",
+    "win32com.client.gencache", "win32com.client.build", "win32com.client.CLSIDToClass",
+)
+COPY_METADATA_PACKAGES = ("langgraph", "langchain-core", "pypdf", "Pillow", "onnx", "onnxruntime", "tokenizers", "html2text")
+
+
+def hidden_imports(*, platform: str = sys.platform) -> tuple[str, ...]:
+    """Explicit PyInstaller hidden imports, including Windows Classic Outlook COM modules."""
+    if platform == "win32":
+        return (*COMMON_HIDDEN_IMPORTS, *WINDOWS_OUTLOOK_IMPORTS)
+    return COMMON_HIDDEN_IMPORTS
 
 
 def resources():
@@ -153,10 +170,9 @@ def build(output: Path, node: Path) -> None:
                    "--specpath", str(staging), "--paths", str(ROOT),
                    "--additional-hooks-dir", str(ROOT / "packaging/hooks"), "--collect-submodules", "langgraph"]
         command.extend(native_options(staging))
-        for package in ("numpy", "onnx", "onnxruntime", "tokenizers", "yaml", "sqlite3", "pypdf", "PIL.Image",
-                        "onnx.onnx_cpp2py_export", "ml_dtypes._ml_dtypes_ext", "google._upb._message"):
+        for package in hidden_imports():
             command.extend(["--hidden-import", package])
-        for package in ("langgraph", "langchain-core", "pypdf", "Pillow", "onnx", "onnxruntime", "tokenizers"):
+        for package in COPY_METADATA_PACKAGES:
             command.extend(["--copy-metadata", package])
         for asset in resources():
             source = ROOT / asset

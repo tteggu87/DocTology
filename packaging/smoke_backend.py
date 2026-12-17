@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 from urllib.request import Request, urlopen
@@ -114,6 +115,10 @@ def smoke(bundle: Path) -> None:
             assert not start["configured"], "Fresh vault unexpectedly has an embedding model"
             assert start["status"]["packages"]["allReady"], start["status"]["packages"]
             assert request("health")["extraction"]["kordoc"].startswith("kordoc-4.")
+            outlook = request("outlook/status")
+            assert outlook.get("html2text"), outlook
+            if sys.platform == "win32":
+                assert outlook.get("pywin32") and outlook.get("available") and outlook.get("canExport"), outlook
             internal = bundle / "_internal"
             hwpx = subprocess.check_output([
                 internal / "node" / ("node" + EXE), "--input-type=module", "-e",

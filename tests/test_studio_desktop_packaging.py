@@ -93,3 +93,19 @@ class StudioPackagingTests(unittest.TestCase):
     def test_output_guard_rejects_any_existing_file(self):
         with self.assertRaisesRegex(ValueError, "empty output"):
             pack.build(self.bundle, Path("unused"))
+
+    def test_outlook_packaging_dependencies_and_hidden_imports(self):
+        req_studio = (ROOT / "requirements-studio.txt").read_text(encoding="utf-8")
+        req_pack = (ROOT / "packaging/requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("-r ../requirements-studio.txt", req_pack)
+        self.assertIn("html2text", req_studio)
+        self.assertRegex(req_studio, r'pywin32[^\n]*sys_platform\s*==\s*"win32"')
+
+        win_imports = set(pack.hidden_imports(platform="win32"))
+        for mod in ("html2text", "pythoncom", "pywintypes", "win32com", "win32com.client",
+                    "win32com.client.dynamic", "win32com.client.gencache"):
+            self.assertIn(mod, win_imports)
+        mac_imports = set(pack.hidden_imports(platform="darwin"))
+        self.assertIn("html2text", mac_imports)
+        self.assertNotIn("pythoncom", mac_imports)
+        self.assertIn("html2text", pack.COPY_METADATA_PACKAGES)

@@ -1,3 +1,5 @@
 # Studio v2 uses LangGraph's executor and checkpoint interfaces.
 langgraph==1.1.6
 pypdf>=5
+html2text>=2024.2.26
+pywin32>=306; sys_platform == "win32"
