@@ -994,6 +994,8 @@ class WikiChatGraph:
             runId=state.run_id, lane=state.lane,
             drillDowns=[{key: option[key] for key in ("id", "kind", "label")} for option in state.drill_down_options],
         )
+        if ctx.get("followup_subject"):
+            state.retrieval_usage["followupCarryover"] = True
         ms = _elapsed_ms(t0)
         timings = state.retrieval_usage.setdefault("timings", {"nodes": {}, "channels": {}})
         timings.setdefault("nodes", {})["verify_citations"] = ms

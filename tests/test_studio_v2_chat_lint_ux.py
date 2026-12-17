@@ -48,6 +48,13 @@ class TestChatLintWorkbench(unittest.TestCase):
                                 text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_chat_turn_promotion_in_node(self):
+        result = subprocess.run(
+            ["node", "tests/studio_chat_promotion_frontend.mjs"], cwd=ROOT,
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 NODE_CHECK = r"""
 import assert from "node:assert/strict";

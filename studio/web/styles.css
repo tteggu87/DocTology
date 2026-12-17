@@ -216,17 +216,20 @@ body {
 .suggestion:last-child { border-bottom: 1px solid var(--rule); }
 .suggestion::after { content: "↗"; color: var(--blue); }
 .workbench .suggestion:hover { color: var(--blue); background: var(--paper); }
-.chat-composer {
+.chat-composer, .chat-promote-bar {
   width: min(calc(100% - 2 * clamp(14px, 2.3vw, 40px)), 960px);
-  margin: 0 auto 20px; padding: 13px 15px 11px; flex: 0 0 auto;
+  flex: 0 0 auto;
+}
+.chat-composer {
+  margin: 0 auto 20px; padding: 13px 15px 11px;
   border: 1px solid var(--wire); border-radius: 12px; background: var(--white);
   box-shadow: 0 3px 12px #1b20260d, 0 10px 30px #1b202608;
   transition: border-color var(--ease), box-shadow var(--ease);
 }
-.workbench:is(.left-collapsed, .right-collapsed) .chat-composer {
+.workbench:is(.left-collapsed, .right-collapsed) :is(.chat-composer, .chat-promote-bar) {
   width: min(calc(100% - 2 * clamp(14px, 2.3vw, 40px)), 1180px);
 }
-.workbench.left-collapsed.right-collapsed .chat-composer {
+.workbench.left-collapsed.right-collapsed :is(.chat-composer, .chat-promote-bar) {
   width: min(calc(100% - 2 * clamp(14px, 2.3vw, 40px)), 1440px);
 }
 .chat-composer:focus-within { border-color: #7f8fa2; box-shadow: 0 4px 16px #1b202611; }
@@ -780,8 +783,27 @@ body {
 }
 .raw-folder-group .source-row { margin-inline-start: 12px; padding-inline-start: 8px; border-inline-start: 1px solid var(--wire); }
 .chat-wiki-actions { margin-inline: clamp(14px, 2.3vw, 40px); align-self: flex-end; }
-.chat-wiki-actions:has(button.hidden) { display: none; }
+.chat-wiki-actions:has(button.hidden), #view-chat:has(.is-selecting-turns) .chat-wiki-actions { display: none; }
 .workbench #chat-build-wiki-btn { color: var(--blue); font-weight: 600; margin-bottom: 4px; }
+.chat-promote-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  margin: 0 auto 8px; padding: 8px 12px; border: 1px solid var(--wire);
+  border-radius: 8px; background: var(--white); font-size: var(--control);
+}
+.chat-promote-options, .chat-promote-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px;
+}
+.chat-promote-options [role="status"] { font-weight: 650; margin-inline-end: 4px; }
+.chat-promote-title { display: flex; flex: 1 1 190px; gap: 7px; align-items: center; min-width: 0; }
+.chat-promote-title input { flex: 1 1 auto; min-width: 0; padding: 5px 8px; }
+.chat-turn-choice {
+  display: inline-flex; align-items: center; gap: 5px; margin-inline-start: 10px;
+  padding: 3px 8px; border: 1px solid var(--wire); border-radius: 5px;
+  color: var(--ink); background: var(--white); cursor: pointer; font-size: var(--meta);
+}
+.chat-turn-checkbox { margin: 0; accent-color: var(--blue); }
+.chat-turn-choice:has(:checked) { border-color: var(--blue); }
+.chat-turn-choice:has(:disabled) { cursor: default; opacity: .65; }
 .msg-loom { width: 100%; }
 .msg-loom .loom-heading h3 { font-size: var(--reading); }
 .msg-loom .loom-heading [data-status="certified"] { color: var(--pine); }
@@ -1086,8 +1108,10 @@ body {
   .chat-dag-dot, .chat-dag-node-dot { animation: none; }
   .chat-dag-chevron { transition: none; }
 }
-.msg-actions { display: flex; margin-top: 12px; }
-.workbench .answer-copy-btn, .code-block-bar button { background: var(--white); border: 1px solid var(--wire); border-radius: 5px; padding: 4px 10px; cursor: pointer; }
+.msg-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.workbench :is(.answer-copy-btn, .answer-wiki-btn), .code-block-bar button { background: var(--white); border: 1px solid var(--wire); border-radius: 5px; padding: 4px 10px; }
+.workbench .answer-wiki-btn { color: var(--blue); }
+.workbench .answer-wiki-btn:disabled { color: var(--muted); background: var(--gallery); }
 .code-block-wrap { overflow: hidden; border: 1px solid var(--wire); border-radius: 6px; }
 .code-block-bar { display: flex; align-items: center; justify-content: space-between; background: var(--paper); border-bottom: 1px solid var(--wire); padding: 4px 10px; font-size: var(--meta); color: var(--slate); }
 .code-block-wrap pre { margin: 0; }

@@ -343,15 +343,22 @@ export function createIngestController({
   }
 
   function restoreMiniCards(conversationId) {
-    const messages = $("chat-messages").querySelectorAll(".msg-user, .msg-assistant");
+    const messages = [...$("chat-messages").querySelectorAll(".msg-user, .msg-assistant")];
     for (const card of chatLoomCards.get(conversationId) || []) {
-      mountMiniCard(card, messages[card.position] || null);
+      mountMiniCard(card, miniCardNextMessage(card, messages));
     }
   }
 
-  function createMiniCard(path, conversationId, position) {
+  function miniCardNextMessage(card, messages) {
+    const anchor = card.anchorMessageId
+      ? messages.findIndex(message => message.dataset.messageId === card.anchorMessageId) : -1;
+    return messages[anchor === -1 ? card.position : anchor + 1] || null;
+  }
+
+  function createMiniCard(path, conversationId, position, anchorMessageId) {
     const box = element("article", null, "msg msg-loom");
     box.setAttribute("aria-label", "대화에서 위키 만들기");
+    box.tabIndex = -1;
     const heading = element("header", null, "loom-heading");
     const status = element("span", "원문 저장 완료");
     status.setAttribute("role", "status");
@@ -360,13 +367,15 @@ export function createIngestController({
     const links = element("div", null, "loom-results");
     links.append(actionButton(path, () => openDocument(path), "citation-chip"));
     box.append(heading, stage, links);
-    const card = { box, stage, status, links, path, position, loom: null, run: null, events: [] };
+    const card = { box, stage, status, links, path, position, anchorMessageId, loom: null, run: null, events: [] };
     if (!chatLoomCards.has(conversationId)) chatLoomCards.set(conversationId, []);
     chatLoomCards.get(conversationId).push(card);
     if (conversationId === state.activeConversationId) {
-      mountMiniCard(card);
       const timeline = $("chat-messages");
-      timeline.scrollTop = timeline.scrollHeight;
+      const messages = [...timeline.querySelectorAll(".msg-user, .msg-assistant")];
+      mountMiniCard(card, miniCardNextMessage(card, messages));
+      if (anchorMessageId) box.scrollIntoView({ block: "nearest" });
+      else timeline.scrollTop = timeline.scrollHeight;
     }
     return card;
   }

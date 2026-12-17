@@ -7,10 +7,12 @@ superseded_by: N/A
 
 # Current state
 
-The [feature verification map](FEATURES.md) connects eight user workflows to
+The [feature verification map](FEATURES.md) connects user workflows to
 their entrypoints, code, checks, and failure or restart behavior.
 
 ## Studio v2 experiment
+
+In wiki mode, [Studio v2 chat](../studio/README.md#대화에서-위키-만들기) can save a single question and answer or a selection of completed turns as a raw source for the existing wiki draft flow. The browser suggests a contiguous selection using shared read paths and recorded follow-up context. The promotion API accepts optional `messageIds`. Selection writes a separate filename per ordered message set, and omitted or null `messageIds` keeps the legacy full-conversation save path.
 
 [Studio v2 chat](../studio/graphs/chat_graph.py) defaults to Auto in the browser and HTTP API. Auto adds up to one follow-up search for weak or incomplete evidence (including comparison queries with fewer than two read documents or unresolved SCR-Lite missing entities), and Deep adds up to two when scope and budget allow; the store accepts `1..5` saved rounds for forward compatibility while the runtime caps at three. Fast and supported Auto requests without comparison/entity gaps run the five-stage path. Direct Python callers default to Fast. Short referential follow-ups without a new explicit subject inherit the nearest scoped prior subject anchor (stopping across scope-filtered turn boundaries) for 1st-round Sleek search, bipartite PPR, read focus, and evidence verification so unrelated products cannot pass on aspect words alone; `chat_context` includes `readPaths` so zero-citation allowed turns survive restricted scope checks. The planner receives scoped document IDs, outline coordinates, unread link IDs, unresolved query-grounded `missingEntities`, and evidence-check metadata, retrying once without `reasoning_effort` if the endpoint rejects the override with HTTP 400/422. Follow-up `expanded_match` upgrades require overlap in newly opened round-2+ excerpts and carry a caution; original identifiers still require exact evidence. The graph keeps individual read windows, tracks tried re-read focuses across rounds, drops old windows when a reread finds a new file hash, and verifies direct quotes within the cited window (`quote_not_found`). Verified citations retain the original read-window pointer alongside the display snippet. The chat trace shows the search mode badge, search rounds, query chips, section re-read markers and cumulative durations live and on reopen. [Studio v2 chat guide](../studio/README.md#검색과-대화)
 

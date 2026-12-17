@@ -287,29 +287,37 @@ export function createIntakeController({
     }
   }
 
-  async function promoteActiveConversation(buildWiki = false) {
+  async function promoteActiveConversation(buildWiki = false, { messageIds, title, onSaved } = {}) {
     const id = state.activeConversationId;
     if (!id || state.mode !== "wiki" || getPromotingChat() || state.ingestGraph || state.activeAbort) return;
-    const position = $("chat-messages").querySelectorAll(".msg-user, .msg-assistant").length;
+    const root = state.workspaceRoot;
+    const messages = [...$("chat-messages").querySelectorAll(".msg-user, .msg-assistant")];
+    const selected = new Set(messageIds);
+    const lastSelected = messages.findLastIndex(message => selected.has(message.dataset.messageId));
+    const position = lastSelected === -1 ? messages.length : lastSelected + 1;
+    const payload = messageIds ? { messageIds, title } : {};
     setPromotingChat(true);
     updatePromoteButtonVisibility();
     updateSelection(false);
     try {
-      const res = await apiPost(`/api/v2/conversations/${encodeURIComponent(id)}/promote`, {});
+      const res = await apiPost(`/api/v2/conversations/${encodeURIComponent(id)}/promote`, payload);
       const path = res.body.path;
       if (!res.ok || !path) throw new Error(res.body.error || `원문 저장 실패 (${res.status})`);
+      if (state.workspaceRoot !== root || state.mode !== "wiki") return;
       if (id === state.activeConversationId) switchTab("chat");
-      const card = createMiniCard(path, id, position);
+      const card = createMiniCard(path, id, position, messages[lastSelected]?.dataset.messageId);
+      onSaved?.(card);
       if (buildWiki) {
         await buildFromChatSource(path, card);
       } else {
         const build = actionButton("저장한 원문으로 위키 만들기", () => {
+          if (state.workspaceRoot !== root || state.mode !== "wiki") return;
           if (getPromotingChat() || state.ingestGraph) {
             showToast("진행 중인 작업이 끝난 뒤 실행하세요.");
             return;
           }
           build.remove();
-          buildFromChatSource(path, card);
+          buildFromChatSource(path, card).catch(reportError);
         });
         card.links.append(build);
         showToast("원문 저장 완료 · " + path);

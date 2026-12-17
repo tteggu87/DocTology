@@ -188,7 +188,9 @@ def handle_conversation_promote(handler: Any, app: "StudioServerApp", conv_id: s
         return
     title_override = str(body.get("title") or "").strip()
     try:
-        saved = _promote_conversation_to_raw(app, conv, title_override=title_override)
+        saved = _promote_conversation_to_raw(
+            app, conv, title_override=title_override, message_ids=body.get("messageIds"),
+        )
     except ValueError as exc:
         handler._send_json({"error": str(exc)}, code=400)
         return
@@ -280,6 +282,7 @@ def _stream_chat(
         resumed_record = None
         handler._send_sse_event("done", {
             "conversationId": saved["conversationId"], "runId": saved["runId"], "status": "completed",
+            "userMessageId": saved["userMessageId"], "assistantMessageId": saved["assistantMessageId"],
             "verifiedCitations": final_state.verified_citations, "retrievalUsage": final_state.retrieval_usage,
             "warnings": final_state.warnings,
             "readPaths": list(dict.fromkeys(

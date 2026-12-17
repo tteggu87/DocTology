@@ -296,8 +296,8 @@ class StudioV2UILayoutAndTreeTests(unittest.TestCase):
             (".workbench.left-collapsed.right-collapsed", 1440),
         ):
             self.assertIn(f"max-width:min(100%,{width}px);", rule(f"{collapsed} :is(.msg,.msg-body)"))
-            self.assertIn(f",{width}px);", rule(f"{collapsed} .chat-composer"))
-        self.assertIn(",960px);", rule(".chat-composer"))
+            self.assertIn(f",{width}px);", rule(f"{collapsed} :is(.chat-composer, .chat-promote-bar)"))
+        self.assertIn(",960px);", rule(".chat-composer, .chat-promote-bar"))
 
     def test_knowledge_graph_tier_is_collapsible_and_expands_citations_space(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")

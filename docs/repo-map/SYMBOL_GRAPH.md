@@ -7,6 +7,7 @@ superseded_by: N/A
 
 # High-impact symbols
 
+- [`_stream_chat`](../../studio/api/routes_graphs.py) relays the IDs returned by [`StudioStore.append_turn_atomic`](../../studio/core/store.py). [`handle_conversation_promote`](../../studio/api/routes_graphs.py) passes optional `messageIds` to [`_promote_conversation_to_raw`](../../studio/api/documents.py), which validates the IDs and writes the selected messages in conversation order.
 - [`WikiChatGraph._route_after_read` and `_route_after_plan`](../../studio/graphs/chat_graph.py) gate the retrieval loop using live evidence, mode, round and read budget. [`assess_evidence`](../../studio/core/evidence_check.py) permits an expanded-term match only after checking the original query identifiers. [`CitationIndex.resolve`](../../studio/core/citations.py) selects a matching original window and returns its pointer with the citation snippet.
 - [`_response_layout_hint`](../../studio/graphs/chat_graph.py) supplies a local layout hint to the ordinary and bulk synthesis prompts. [`linkNode`](../../studio/web/markdown.js) opens the verified receipt from the numbered citation chip.
 - [`_export_batches`](../../studio/api/routes_outlook.py) calls [`_refresh_after_intake`](../../studio/api/intake.py) after the final write or cancellation. [`queue_onnx_refresh`](../../studio/core/onnx_config.py) serializes vector refreshes with manual reindexing and publishes their status.

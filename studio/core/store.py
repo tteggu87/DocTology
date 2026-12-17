@@ -25,11 +25,11 @@ def _safe_timing_int(value: Any) -> bool:
 
 
 def _usage_summary(usage: dict[str, Any]) -> dict[str, Any]:
-    """Persist only display metrics, never candidate lists or document bodies."""
+    """Persist bounded retrieval metadata without candidate lists or document bodies."""
     summary: dict[str, Any] = _nonnegative_counts(
         usage, "scanCount", "scanTotal", "scanLimit", "readCalls", "passageHits"
     )
-    for key in ("onnxUsed", "scanLimited"):
+    for key in ("onnxUsed", "scanLimited", "followupCarryover"):
         if isinstance(usage.get(key), bool):
             summary[key] = usage[key]
     for key in ("searchProfile", "searchProfileLabel", "fusionMode"):

@@ -144,6 +144,24 @@ function summarizeSourceTags(sources) {
   return tags.slice(0, 2).join("·");
 }
 
+export function recentTopicTurns(turns, anchorIndex = turns.length - 1) {
+  if (!turns[anchorIndex]) return [];
+  let start = anchorIndex;
+  while (start > 0) {
+    const next = turns[start];
+    const nextPaths = new Set(next.readPaths || []);
+    if (next.retrievalUsage?.followupCarryover !== true &&
+        !(turns[start - 1].readPaths || []).some(path => nextPaths.has(path))) break;
+    start--;
+  }
+  return turns.slice(start, anchorIndex + 1);
+}
+
+function questionTitle(content) {
+  const firstLine = content.split(/\r\n?|\n/).map(line => line.trim()).find(Boolean) || "";
+  return Array.from(firstLine).slice(0, 120).join("");
+}
+
 export function createChatController({
   $,
   state,
@@ -164,6 +182,7 @@ export function createChatController({
   renderGraphPanel,
   renderReceiptsInspector,
   updatePromoteButtonVisibility,
+  promoteActiveConversation,
   refreshConversations,
   switchTab,
   destroyMiniLooms,
@@ -177,6 +196,128 @@ export function createChatController({
   let disposeTrussFn = null;
   let disposeActiveTraceFn = null;
   let chatRequest = 0;
+  const messageDetails = new WeakMap();
+  let turnSelection = null;
+  let canPromote = false;
+  let promoteBusy = false;
+
+  function chatMessageBoxes() {
+    return [...$("chat-messages").querySelectorAll(".msg-user, .msg-assistant")];
+  }
+
+  function completedTurns() {
+    const messages = chatMessageBoxes();
+    const turns = [];
+    for (let i = 1; i < messages.length; i++) {
+      const user = messages[i - 1];
+      const assistant = messages[i];
+      if (!user.classList.contains("msg-user") || !assistant.classList.contains("msg-assistant") ||
+          !user.dataset.messageId || !assistant.dataset.messageId) continue;
+      const { readPaths, retrievalUsage } = messageDetails.get(assistant);
+      turns.push({ user, assistant, readPaths, retrievalUsage, question: messageDetails.get(user).content });
+    }
+    return turns;
+  }
+
+  function syncPromotionControls(allowed, busy) {
+    canPromote = allowed;
+    promoteBusy = busy;
+    if (!canPromote) cancelTurnSelection();
+    syncAnswerWikiButtons();
+    if (turnSelection) renderTurnSelection();
+  }
+
+  function syncAnswerWikiButtons() {
+    for (const answer of $("chat-messages").querySelectorAll(".msg-assistant")) {
+      const button = answer.querySelector(".answer-wiki-btn");
+      button.hidden = !canPromote || !answer.dataset.messageId;
+      button.disabled = promoteBusy || Boolean(turnSelection);
+    }
+  }
+
+  function renderTurnSelection() {
+    const selected = turnSelection.turns.filter(turn => turn.checkbox.checked);
+    if (!turnSelection.titleEdited) {
+      $("chat-promote-title").value = selected.length ? questionTitle(selected[0].question) : "";
+    }
+    $("chat-promote-count").textContent = `${selected.length}턴 선택됨`;
+    for (const turn of turnSelection.turns) turn.checkbox.disabled = promoteBusy;
+    for (const id of ["chat-promote-select-all", "chat-promote-recent", "chat-promote-title", "chat-promote-cancel"]) {
+      $(id).disabled = promoteBusy;
+    }
+    for (const id of ["chat-promote-build", "chat-promote-save"]) $(id).disabled = promoteBusy || !selected.length;
+  }
+
+  function setTurnSelection(preset) {
+    if (!turnSelection || promoteBusy) return;
+    const { turns } = turnSelection;
+    const focused = turns.findIndex(turn => turn.assistant.classList.contains("msg-focused"));
+    const selected = new Set(preset === "all" ? turns : recentTopicTurns(turns, focused < 0 ? undefined : focused));
+    for (const turn of turns) turn.checkbox.checked = selected.has(turn);
+    renderTurnSelection();
+  }
+
+  function cancelTurnSelection(restoreFocus = false) {
+    if (!turnSelection) return;
+    const { turns, trigger } = turnSelection;
+    turnSelection = null;
+    for (const turn of turns) turn.choice.remove();
+    $("chat-messages").classList.remove("is-selecting-turns");
+    $("chat-promote-bar").hidden = true;
+    $("chat-promote-title").value = "";
+    for (const id of ["chat-build-wiki-btn", "promote-chat-btn"]) $(id).setAttribute("aria-expanded", "false");
+    syncAnswerWikiButtons();
+    if (restoreFocus) trigger?.focus({ preventScroll: true });
+  }
+
+  async function requestConversationPromotion(buildWiki = false, trigger = null) {
+    if (!canPromote || promoteBusy) return;
+    const turns = completedTurns();
+    if (turns.length < 2) return promoteActiveConversation(buildWiki);
+    if (!turnSelection) {
+      turnSelection = { turns, titleEdited: false, trigger };
+      for (const [index, turn] of turns.entries()) {
+        const question = questionTitle(turn.question);
+        turn.choice = element("label", null, "chat-turn-choice");
+        turn.checkbox = element("input", null, "chat-turn-checkbox");
+        turn.checkbox.type = "checkbox";
+        turn.checkbox.setAttribute("aria-label", `${index + 1}번째 턴 선택${question ? " · " + question : ""}`);
+        turn.checkbox.addEventListener("change", renderTurnSelection);
+        turn.choice.append(turn.checkbox, element("span", "선택"));
+        turn.user.querySelector(".msg-role").append(turn.choice);
+      }
+      $("chat-messages").classList.add("is-selecting-turns");
+      $("chat-promote-bar").hidden = false;
+      for (const id of ["chat-build-wiki-btn", "promote-chat-btn"]) $(id).setAttribute("aria-expanded", "true");
+      setTurnSelection("recent");
+      syncAnswerWikiButtons();
+    }
+    turnSelection.trigger = trigger;
+    switchTab("chat");
+    const action = $(buildWiki ? "chat-promote-build" : "chat-promote-save");
+    (action.disabled ? $("chat-promote-title") : action).focus();
+  }
+
+  async function submitTurnSelection(buildWiki) {
+    if (!turnSelection || !canPromote || promoteBusy) return;
+    const selection = turnSelection;
+    const messageIds = selection.turns.filter(turn => turn.checkbox.checked)
+      .flatMap(turn => [turn.user.dataset.messageId, turn.assistant.dataset.messageId]);
+    if (!messageIds.length) return;
+    await promoteActiveConversation(buildWiki, {
+      messageIds,
+      title: $("chat-promote-title").value.trim(),
+      onSaved: card => {
+        if (selection !== turnSelection) return;
+        cancelTurnSelection();
+        card.box.focus({ preventScroll: true });
+      },
+    });
+  }
+
+  function markSelectionTitleEdited() {
+    if (turnSelection) turnSelection.titleEdited = true;
+  }
 
   function renderConversationList() {
     const list = $("conversation-list");
@@ -1132,7 +1273,7 @@ export function createChatController({
     };
   }
 
-  function appendMessageElement(role, content, receipts = [], warnings = [], readPaths, usage) {
+  function appendMessageElement(role, content, receipts = [], warnings = [], readPaths, usage, messageId) {
     const container = $("chat-messages");
     const follow = nearChatBottom(container);
     const empty = container.querySelector(".empty-state");
@@ -1143,6 +1284,7 @@ export function createChatController({
 
     const box = document.createElement("div");
     box.className = `msg msg-${role}`;
+    if (messageId) box.dataset.messageId = messageId;
 
     const roleEl = document.createElement("div");
     roleEl.className = "msg-role";
@@ -1151,8 +1293,9 @@ export function createChatController({
 
     const bodyEl = document.createElement("div");
     bodyEl.className = "msg-body";
-    const evidence = { content, receipts, readPaths: readPaths || [] };
-    let trace, actions;
+    const evidence = { content, receipts, readPaths: readPaths || [], retrievalUsage: usage };
+    messageDetails.set(box, evidence);
+    let trace, actions, copy;
     function selectAnswer() {
       const previous = container.querySelector(".msg-focused");
       previous?.classList.remove("msg-focused");
@@ -1178,10 +1321,23 @@ export function createChatController({
       if (content && (readPaths || usage)) trace.append(traceSummary(readPaths, receipts, usage));
       box.append(trace);
       actions = element("div", null, "msg-actions");
-      actions.hidden = !content;
-      const copy = copyButton("답변 복사", () => formatAnswerForCopy(evidence.content, evidence.receipts), "btn-sm answer-copy answer-copy-btn");
+      actions.hidden = !content && !messageId;
+      copy = copyButton("답변 복사", () => formatAnswerForCopy(evidence.content, evidence.receipts), "btn-sm answer-copy answer-copy-btn");
       copy.title = "원문 마크다운과 검증된 출처 복사";
-      actions.append(copy);
+      copy.hidden = !content;
+      const wiki = actionButton("이 답변 위키화", event => {
+        event.stopPropagation();
+        const answerId = box.dataset.messageId;
+        if (!canPromote || promoteBusy || turnSelection || !answerId || !container.contains(box)) return;
+        const messages = chatMessageBoxes();
+        const previous = messages[messages.indexOf(box) - 1];
+        const userId = previous?.classList.contains("msg-user") && previous.dataset.messageId;
+        const messageIds = userId ? [userId, answerId] : [answerId];
+        const title = userId ? questionTitle(messageDetails.get(previous).content) : "";
+        promoteActiveConversation(true, { messageIds, title }).catch(reportError);
+      }, "btn-sm answer-wiki-btn");
+      wiki.hidden = true;
+      actions.append(copy, wiki);
       bodyEl.appendChild(answerMarkdown(content, receipts));
     } else {
       bodyEl.textContent = content;
@@ -1206,10 +1362,11 @@ export function createChatController({
     if (actions) box.append(actions);
     container.appendChild(box);
     if (follow) container.scrollTop = container.scrollHeight;
-    return { box, bodyEl, evidence, selectAnswer, trace, actions };
+    return { box, bodyEl, evidence, selectAnswer, trace, actions, copy };
   }
 
   async function loadConversation(convId) {
+    cancelTurnSelection();
     const request = ++chatRequest;
     disposeActiveTraceFn?.(true);
     state.activeAbort?.abort();
@@ -1219,6 +1376,7 @@ export function createChatController({
     try {
       const conv = await apiGet(`/api/v2/conversations/${encodeURIComponent(convId)}`);
       if (request !== chatRequest || !state.conversations.some(item => item.id === convId)) return;
+      cancelTurnSelection();
       destroyMiniLooms();
       state.activeConversationId = conv.id;
       renderConversationList();
@@ -1229,7 +1387,7 @@ export function createChatController({
       $("stream-status").classList.add("hidden");
       let lastAnswer;
       for (const m of conv.messages || []) {
-        const message = appendMessageElement(m.role, m.content, m.receipts, m.warnings, m.readPaths, m.retrievalUsage);
+        const message = appendMessageElement(m.role, m.content, m.receipts, m.warnings, m.readPaths, m.retrievalUsage, m.id);
         if (m.role === "assistant") lastAnswer = message;
       }
       updatePromoteButtonVisibility();
@@ -1251,12 +1409,13 @@ export function createChatController({
   async function sendChatMessage(query, options = {}) {
     if (!query.trim() || state.activeAbort) return;
 
+    cancelTurnSelection();
     const request = ++chatRequest;
     const chat = $("chat-messages");
     const followAtStart = nearChatBottom(chat);
     const isDrillDown = Boolean(options.continueFromRunId && options.drillDownId);
     const selectedSearchMode = isDrillDown ? (options.searchMode || "auto") : ($("chat-search-mode-select")?.value || "auto");
-    appendMessageElement("user", query);
+    const userUi = appendMessageElement("user", query);
     const assistantUi = appendMessageElement("assistant", "");
     const trace = liveChatTrace(assistantUi.trace, selectedSearchMode);
     if (followAtStart) chat.scrollTop = chat.scrollHeight;
@@ -1325,6 +1484,7 @@ export function createChatController({
         for (const button of actions.children) button.disabled = true;
         await phase;
         if (request !== chatRequest || state.activeAbort || workspaceRoot !== state.workspaceRoot) return;
+        cancelTurnSelection();
         phase = streamReply("/api/v2/chat/resume", {
           runId: payload.runId, conversationId, optionId, expectedRoot: state.workspaceRoot,
         }, { card, message, actions });
@@ -1446,6 +1606,8 @@ export function createChatController({
           } else if (eventType === "done") {
             completed = true;
             state.activeConversationId = payload.conversationId || state.activeConversationId;
+            if (payload.userMessageId) userUi.box.dataset.messageId = payload.userMessageId;
+            if (payload.assistantMessageId) assistantUi.box.dataset.messageId = payload.assistantMessageId;
             verifiedReceipts = payload.verifiedCitations || verifiedReceipts;
             if (Array.isArray(payload.readPaths)) {
               const paths = payload.readPaths.filter(path => typeof path === "string" && path);
@@ -1453,6 +1615,7 @@ export function createChatController({
             }
             finishScan();
             retrievalUsage = payload.retrievalUsage || null;
+            assistantUi.evidence.retrievalUsage = retrievalUsage;
             warnings = payload.warnings || warnings;
             break;
           }
@@ -1494,7 +1657,8 @@ export function createChatController({
           assistantUi.box.appendChild(warnEl);
         }
         assistantUi.box.append(assistantUi.actions);
-        assistantUi.actions.hidden = !accumulated;
+        assistantUi.copy.hidden = !accumulated;
+        assistantUi.actions.hidden = !accumulated && !assistantUi.box.dataset.messageId;
         if (follow) jumpChat(true);
         await refreshConversations().catch(reportError);
         updatePromoteButtonVisibility();
@@ -1520,7 +1684,8 @@ export function createChatController({
         }
         trace.fail(err.message, { stopped });
         assistantUi.bodyEl.replaceChildren(answerMarkdown(accumulated || (stopped ? "사용자가 생성을 중지했습니다." : err.message), verifiedReceipts));
-        assistantUi.actions.hidden = !accumulated;
+        assistantUi.copy.hidden = !accumulated;
+        assistantUi.actions.hidden = !accumulated && !assistantUi.box.dataset.messageId;
         if (!stopped) showToast(err.message, "error");
       } finally {
         if (!interruptCard) trace.dispose();
@@ -1552,6 +1717,7 @@ export function createChatController({
   }
 
   function newConversation() {
+    cancelTurnSelection();
     destroyMiniLooms();
     disposeActiveTraceFn?.(true);
     ++chatRequest;
@@ -1579,5 +1745,11 @@ export function createChatController({
     renderChatOpening,
     loadConversation,
     sendChatMessage,
+    requestConversationPromotion,
+    submitTurnSelection,
+    setTurnSelection,
+    cancelTurnSelection,
+    syncPromotionControls,
+    markSelectionTitleEdited,
   };
 }

@@ -7,6 +7,8 @@ updated: 2026-12-17
 
 # Maintenance log
 
+- 2026-12-17 — Studio v2 위키 모드에서 답변 하나 또는 여러 문답을 선택해 원문을 저장하거나 위키 초안을 만들 수 있게 했다. 최근 주제 사전 선택은 이미 저장된 열람 경로와 후속 질문 문맥을 사용한다. 대화 전체 저장 API를 유지하고 선택한 메시지 묶음마다 별도 원문 경로를 사용한다. [사용 안내](../../studio/README.md#대화에서-위키-만들기) · [데이터 흐름](../../docs/repo-map/DATA_FLOW.md).
+
 - 2026-12-17 — Studio v2 채팅에 질문별 답변 구조와 검증 인용 상첨자를 적용했다. Outlook은 미리보기를 200통씩 펼치고 500통 단위로 저장하며, 저장 중 100통마다 중복 인덱스를 기록한다. 대량 저장 후 키워드 색인을 먼저 갱신하고 ONNX 벡터는 백그라운드에서 갱신한다. [Studio v2 사용 안내](../../studio/README.md).
 
 - 2026-12-17 — Tauri Windows 데스크톱 번들에서 Classic Outlook 이메일 가져오기가 실패하는 원인을 수정했다. [requirements-studio.txt](../../requirements-studio.txt)에 `html2text`와 Windows 전용 `pywin32`를 추가하고, [build_backend.py](../../packaging/build_backend.py)·[studio_sidecar.py](../../packaging/studio_sidecar.py)·[smoke_backend.py](../../packaging/smoke_backend.py)에 `pywin32`/`html2text` PyInstaller hidden-import·메인 스레드 사전 로드·`/api/v2/outlook/status` 스모크 검증을 연결했으며, [outlook_mail.py](../../studio/core/outlook_mail.py)에 DLL import 오류 진단·`win32com.client.dynamic.Dispatch` 폴백·OneDrive 클라우드 폴더(`IO_REPARSE_TAG_CLOUD*`) 허용(심볼릭 링크·정션만 거부) 방어를 추가했다. [패키징 테스트](../../tests/test_studio_desktop_packaging.py) · [Outlook 테스트](../../tests/test_outlook_to_markdown.py).

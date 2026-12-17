@@ -540,10 +540,12 @@ function renderRawSourceChecklist() {
 function updatePromoteButtonVisibility() {
   const canPromote = state.mode === "wiki" && Boolean(state.activeConversationId)
     && Boolean($("chat-messages").querySelector(".msg-user, .msg-assistant"));
+  const busy = promotingChat || Boolean(state.activeAbort || state.ingestGraph);
   for (const id of ["promote-chat-btn", "chat-build-wiki-btn"]) {
     $(id).classList.toggle("hidden", !canPromote);
-    $(id).disabled = promotingChat || Boolean(state.activeAbort || state.ingestGraph);
+    $(id).disabled = busy;
   }
+  chatController?.syncPromotionControls(canPromote, busy);
 }
 
 function knownPathSet() {
@@ -1068,7 +1070,9 @@ function renderIngestState(runState) { return ingestController?.renderIngestStat
 function showRunOnLoom(run) { return ingestController?.showRunOnLoom(run); }
 function destroyMiniLooms() { return ingestController?.destroyMiniLooms(); }
 function restoreMiniCards(conversationId) { return ingestController?.restoreMiniCards(conversationId); }
-function createMiniCard(path, conversationId, position) { return ingestController?.createMiniCard(path, conversationId, position); }
+function createMiniCard(path, conversationId, position, anchorMessageId) {
+  return ingestController?.createMiniCard(path, conversationId, position, anchorMessageId);
+}
 function stopIngest() { return ingestController?.stopIngest(); }
 async function runIngest(options, card = null) { return ingestController?.runIngest(options, card); }
 
@@ -1151,8 +1155,8 @@ function buildFromChatSource(path, card) {
   return runIngest(boardOptions([path]), card);
 }
 
-async function promoteActiveConversation(buildWiki = false) {
-  return intakeController?.promoteActiveConversation(buildWiki);
+async function promoteActiveConversation(buildWiki = false, options) {
+  return intakeController?.promoteActiveConversation(buildWiki, options);
 }
 
 async function copyDiagnostics() {
@@ -2427,6 +2431,7 @@ chatController = createChatController({
   renderGraphPanel,
   renderReceiptsInspector,
   updatePromoteButtonVisibility,
+  promoteActiveConversation,
   refreshConversations,
   switchTab,
   destroyMiniLooms,
@@ -2905,8 +2910,18 @@ $("graph-focus-toggle").addEventListener("click", () => {
 });
 $("refresh-graph-btn").addEventListener("click", () => refreshGraph().catch(reportError));
 $("refresh-board-btn").addEventListener("click", () => refreshRawBoard().catch(reportError));
-$("chat-build-wiki-btn").addEventListener("click", () => promoteActiveConversation(true).catch(reportError));
-$("promote-chat-btn").addEventListener("click", () => promoteActiveConversation().catch(reportError));
+$("chat-build-wiki-btn").addEventListener("click", event => {
+  chatController.requestConversationPromotion(true, event.currentTarget).catch(reportError);
+});
+$("promote-chat-btn").addEventListener("click", event => {
+  chatController.requestConversationPromotion(false, event.currentTarget).catch(reportError);
+});
+$("chat-promote-select-all").addEventListener("click", () => chatController.setTurnSelection("all"));
+$("chat-promote-recent").addEventListener("click", () => chatController.setTurnSelection("recent"));
+$("chat-promote-title").addEventListener("input", () => chatController.markSelectionTitleEdited());
+$("chat-promote-build").addEventListener("click", () => chatController.submitTurnSelection(true).catch(reportError));
+$("chat-promote-save").addEventListener("click", () => chatController.submitTurnSelection(false).catch(reportError));
+$("chat-promote-cancel").addEventListener("click", () => chatController.cancelTurnSelection(true));
 $("copy-diag-btn").addEventListener("click", copyDiagnostics);
 
 for (const btn of document.querySelectorAll(".filter-btn")) {

@@ -504,6 +504,7 @@ class AgenticLaneTests(unittest.TestCase):
         with patch.object(self.retrieval, "search", side_effect=record_search):
             _, state = self.run_turn(graph, "그럼 대응 일정이랑 담당자도 알려줘", search_mode="fast", history=history)
         self.assertEqual(state.status, "completed")
+        self.assertIs(state.retrieval_usage["followupCarryover"], True)
         self.assertIn("hbm4", seen_queries[0].casefold())
         self.assertEqual(state.candidate_paths[0], "wiki/hbm4_schedule.md")
         self.assertEqual(state.verified_citations[0]["path"], "wiki/hbm4_schedule.md")
@@ -530,8 +531,9 @@ class AgenticLaneTests(unittest.TestCase):
         for switched in ("DDR5 대응 일정은?", "그럼 DDR5 일정은?", "Why are capacitors failing?"):
             seen_queries.clear()
             with patch.object(self.retrieval, "search", side_effect=record_search):
-                self.run_turn(graph, switched, search_mode="fast", history=history)
+                _, state = self.run_turn(graph, switched, search_mode="fast", history=history)
             self.assertEqual(seen_queries[0], switched)
+            self.assertNotIn("followupCarryover", state.retrieval_usage)
 
         # Scope boundary break: General DDR5 -> dropped email -> follow-up must NOT jump back to DDR5 or leak SECRET99.
         mixed_history = [
@@ -544,11 +546,12 @@ class AgenticLaneTests(unittest.TestCase):
         ]
         seen_queries.clear()
         with patch.object(self.retrieval, "search", side_effect=record_search):
-            self.run_turn(
+            _, state = self.run_turn(
                 graph, "그럼 대응 일정은?", search_mode="fast", history=mixed_history,
                 source_scope={"general": True, "email": False, "wiki": True, "raw": False},
             )
         self.assertEqual(seen_queries[0], "그럼 대응 일정은?")
+        self.assertNotIn("followupCarryover", state.retrieval_usage)
 
     def test_followup_evidence_check_rejects_wrong_product_document(self):
         # Only DDR5 exists; follow-up about prior HBM4 must NOT pass as supported on DDR5's schedule.
@@ -596,6 +599,7 @@ class AgenticLaneTests(unittest.TestCase):
         self.assertEqual(paused.status, "interrupted")
         resumed_events = list(graph.resume_stream(paused.run_id, option_id="recent_7d"))
         self.assertEqual(resumed_events[-1][1].status, "completed")
+        self.assertIs(resumed_events[-1][1].retrieval_usage["followupCarryover"], True)
         reduce_req = model.answer_requests[-1]
         # Prior history is passed inside <conversation_context> user data (not trusted assistant role) with [S1] stripped.
         self.assertEqual([m.role for m in reduce_req.messages], ["system", "user"])

@@ -9,6 +9,34 @@ superseded_by: N/A
 
 ## Changed
 
+Studio v2 saves a single chat answer and its question or a selection of completed turns to `raw/chat-notes/`. Saved and streamed message IDs connect the browser selection to the conversation promotion API. The raw note preserves message order and citations, and the existing draft flow can start from its path. Requests without a message selection keep the existing full-conversation export. [Usage](../studio/README.md#대화에서-위키-만들기) · [API and stream checks](../tests/test_studio_v2_chat_promotion.py) · [Browser controller checks](../tests/studio_chat_promotion_frontend.mjs)
+
+- `docs/CURRENT_STATE.md`
+- `docs/FEATURES.md`
+- `docs/IMPACT_SUMMARY.md`
+- `docs/repo-map/DATA_FLOW.md`
+- `docs/repo-map/MODULES.md`
+- `docs/repo-map/SYMBOL_GRAPH.md`
+- `studio/README.md`
+- `studio/api/documents.py`
+- `studio/api/routes_graphs.py`
+- `studio/core/store.py`
+- `studio/graphs/chat_graph.py`
+- `studio/web/app.js`
+- `studio/web/chat.js`
+- `studio/web/index.html`
+- `studio/web/ingest.js`
+- `studio/web/intake.js`
+- `studio/web/styles.css`
+- `tests/studio_chat_promotion_frontend.mjs`
+- `tests/test_studio_v2_agentic_lanes.py`
+- `tests/test_studio_v2_chat_lint_ux.py`
+- `tests/test_studio_v2_chat_promotion.py`
+- `tests/test_studio_v2_ui_layout_and_tree.py`
+- `wiki/_meta/log.md`
+
+## Previous Studio v2 chat presentation and Outlook import
+
 Studio v2 uses compact verified citation chips and question-specific answer layouts. Outlook import preserves workspace-wide duplicate detection, newest-first folder grouping and cancellation while adding chunked export, progress totals, index checkpoints, progressive preview and background vector refresh. [Usage](../studio/README.md) · [Outlook frontend checks](../tests/studio_outlook_frontend.mjs) · [Chat evidence checks](../tests/test_studio_v2_evidence_check.py)
 
 - `docs/CURRENT_STATE.md`

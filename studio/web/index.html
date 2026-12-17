@@ -85,7 +85,7 @@
         <div class="section-header">
           <h2>대화 목록</h2>
           <div class="header-actions">
-            <button id="promote-chat-btn" class="btn-sm hidden" type="button" title="현재 대화를 raw/ 원문으로 저장">원문 저장</button>
+            <button id="promote-chat-btn" class="btn-sm hidden" type="button" title="대화를 raw/ 원문으로 저장" aria-controls="chat-promote-bar" aria-expanded="false">원문 저장</button>
             <button id="new-chat-btn" class="btn-sm" type="button">+ 새 대화</button>
           </div>
         </div>
@@ -126,7 +126,7 @@
         </template>
         <div id="chat-messages" class="chat-messages"></div>
 
-        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button" title="위키 파일 추가 탭에서 선택한 검토 및 자동 처리 설정을 사용합니다.">대화로 위키 만들기</button></div>
+        <div class="chat-wiki-actions"><button id="chat-build-wiki-btn" class="btn-sm hidden" type="button" title="위키 파일 추가 탭에서 선택한 검토 및 자동 처리 설정을 사용합니다." aria-controls="chat-promote-bar" aria-expanded="false">대화로 위키 만들기</button></div>
         <div id="stream-status" class="stream-status hidden">
           <div id="node-pills" class="node-pills" aria-label="답변 생성 단계"></div>
         </div>
@@ -135,6 +135,21 @@
           <button id="chat-jump-top" class="btn-sm" type="button">↑ 맨 위</button>
           <button id="chat-jump-bottom" class="btn-sm" type="button">↓ 맨 아래</button>
         </div>
+        <section id="chat-promote-bar" class="chat-promote-bar" aria-label="위키화할 대화 턴 선택" hidden>
+          <div class="chat-promote-options">
+            <span id="chat-promote-count" role="status"></span>
+            <button id="chat-promote-select-all" class="btn-sm" type="button">전체 선택</button>
+            <button id="chat-promote-recent" class="btn-sm" type="button">최근 주제만</button>
+          </div>
+          <label class="chat-promote-title" for="chat-promote-title">제목
+            <input id="chat-promote-title" type="text" autocomplete="off" />
+          </label>
+          <div class="chat-promote-actions">
+            <button id="chat-promote-build" class="btn-primary btn-sm" type="button">선택한 턴 위키화</button>
+            <button id="chat-promote-save" class="btn-secondary btn-sm" type="button">원문만 저장</button>
+            <button id="chat-promote-cancel" class="btn-sm" type="button">취소</button>
+          </div>
+        </section>
         <form id="chat-form" class="chat-composer">
           <div id="chat-scope-bar" class="chat-scope-bar" role="group" aria-label="답변 근거 범위" hidden>
             <span class="scope-group-label">출처</span>

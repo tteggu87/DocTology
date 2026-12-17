@@ -7,6 +7,8 @@ superseded_by: N/A
 
 # Modules
 
+- The [chat controller](../../studio/web/chat.js) pairs stored messages into selectable turns and suggests a topic using read paths and stored follow-up context. The [browser intake controller](../../studio/web/intake.js) saves the selection and hands the raw path to the existing draft flow. The [ingest controller](../../studio/web/ingest.js) anchors the result card to the selected answer.
+
 - [LLM client](../../studio/core/llm.py) owns URL-scoped cache key fallback and token usage normalization. [Ingest](../../studio/graphs/ingest_graph.py) accumulates usage in the [run state](../../studio/graphs/state.py), which the [completion summary](../../studio/web/ingest.js) reads.
 
 - [Studio intake](../../studio/api/intake.py), [retrieval refresh](../../studio/core/retrieval_refresh.py), and [ONNX/lexical settings](../../studio/core/onnx_config.py) (`refresh_lexical_fts` and `save_onnx_config(..., disabled=True)`) call the bundled [raw FTS builder](../../.agents/skills/llm-wiki-bootstrap/scripts/raw_retrieval.py), with `POST /api/v2/retrieval/refresh-fts` exposed via [routes_settings.py](../../studio/api/routes_settings.py). [Vector search](../../studio/core/vector_search.py) tracks validated raw paths before ranking cuts the candidate list. [Unified retrieval](../../studio/core/retrieval.py) probes both Hangul and attached alphanumeric raw compounds (`_probe_raw_compounds`), preserves live-file-verified FTS hits in `precise` mode without returning stale SQLite ghosts, uses vector coverage for fusion, and checks the FTS coverage of raw paths skipped by the body scan.

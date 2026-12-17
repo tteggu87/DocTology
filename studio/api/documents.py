@@ -5,6 +5,7 @@ import datetime as dt
 import difflib
 import hashlib
 from itertools import islice
+import json
 import os
 from pathlib import Path
 import re
@@ -517,10 +518,33 @@ def _build_raw_source_board(app: "StudioServerApp") -> dict[str, Any]:
 
 def _promote_conversation_to_raw(
     app: "StudioServerApp", conv: dict[str, Any], *, title_override: str = "",
+    message_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Export a saved conversation into raw/chat-notes/*.md atomically for later ingest."""
+    """Export all or selected conversation messages atomically for later ingest."""
     messages = conv.get("messages") or []
-    if not messages:
+    total_count = len(messages)
+    title_default = str(conv.get("title") or "대화 노트")
+    suffix = ""
+    if message_ids is not None:
+        if not isinstance(message_ids, list) or not message_ids or not all(
+            isinstance(message_id, str) for message_id in message_ids
+        ):
+            raise ValueError("messageIds must be a non-empty list of strings")
+        selected_ids = set(message_ids)
+        messages = [msg for msg in messages if msg.get("id") in selected_ids]
+        ordered_ids = [msg["id"] for msg in messages]
+        if selected_ids.difference(ordered_ids):
+            raise ValueError("messageIds must belong to the conversation")
+        selection = json.dumps(ordered_ids, separators=(",", ":")).encode("utf-8")
+        suffix = "-" + hashlib.sha256(selection).hexdigest()[:12]
+        if not title_override:
+            first_user = next((msg for msg in messages if msg.get("role") == "user"), messages[0])
+            for msg in (first_user, messages[0]):
+                first_line = str(msg.get("content") or "").strip().splitlines()
+                if first_line:
+                    title_default = first_line[0].strip()
+                    break
+    elif not messages:
         raise ValueError("Conversation has no messages to promote")
 
     raw_dir = app.workspace_root / "raw"
@@ -530,11 +554,11 @@ def _promote_conversation_to_raw(
             raise ValueError("Target raw/ directory must not be a symlink")
     notes_dir.mkdir(parents=True, exist_ok=True)
 
-    title = (title_override or str(conv.get("title") or "대화 노트")).strip()[:120]
+    title = (title_override or title_default).strip()[:120]
     slug = _SLUG_RE.sub("-", title.lower()).strip("-")[:48] or "chat-note"
     short_id = str(conv.get("id") or uuid.uuid4().hex[:8]).replace("conv_", "")[:8]
     date_str = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
-    target = notes_dir / f"{date_str}-{slug}-{short_id}.md"
+    target = notes_dir / f"{date_str}-{slug}-{short_id}{suffix}.md"
     if target.is_symlink():
         raise ValueError("Target raw file must not be a symlink")
     resolved_target = target.resolve()
@@ -546,8 +570,11 @@ def _promote_conversation_to_raw(
         "",
         f"- 출처 대화: `{conv.get('id')}`",
         f"- 저장 시각 (UTC): {dt.datetime.now(dt.UTC).isoformat()}",
-        "",
     ]
+    partial = len(messages) < total_count
+    if partial:
+        lines.append(f"- 포함 범위: 선택된 {len(messages)}개 메시지 (전체 {total_count}개 중)")
+    lines.append("")
     for msg in messages:
         role_label = "질문" if msg.get("role") == "user" else "답변"
         lines.append(f"## {role_label}")
@@ -574,12 +601,15 @@ def _promote_conversation_to_raw(
                 pass
 
     rel = target.relative_to(app.workspace_root).as_posix()
-    return {
+    result = {
         "path": rel,
         "sha256": file_digest(target),
         "bytes": len(content.encode("utf-8")),
         "conversationId": conv.get("id"),
     }
+    if message_ids is not None:
+        result.update(selectedMessageCount=len(messages), totalMessageCount=total_count, partial=partial)
+    return result
 
 
 def _list_workspace_files(
