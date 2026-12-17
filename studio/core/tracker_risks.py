@@ -16,7 +16,7 @@ _DATE_OR_WEEK = re.compile(
     r"\b\d{4}[-./]\d{1,2}[-./]\d{1,2}\b"
     r"|\b\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일"
     r"|\b\d{1,2}\s*월\s*\d{1,2}\s*일"
-    r"|(?<!\d)(?:0?[1-9]|1[0-2])[./](?:0?[1-9]|[12]\d|3[01])(?!\d)"
+    r"|(?<!\d)(?:0?[1-9]|1[0-2])[./](?:0?[1-9]|[12]\d|3[01])(?=\s*(?:기준|예정|까지|보고|현재|\())"
     r"|\b(?:20\d{2}-)?w\d{1,2}\b"
     r"|\b\d{1,2}\s*주\s*차",
     re.IGNORECASE,
@@ -24,6 +24,8 @@ _DATE_OR_WEEK = re.compile(
 _PROGRESS_NUMBERS = re.compile(r"[+-]?\d+(?:[.,]\d+)*(?:\s*/\s*\d+(?:[.,]\d+)*)?\s*%?")
 _WORDS = re.compile(r"[^\W_]+")
 _ALIBI_LIMIT = 16
+_ALIBI_CANDIDATE_POOL = 48
+_ALIBI_SEMANTIC_FLOOR = 0.45
 _ALIBI_MAX_SCAN_FILES = 400
 _MAX_OBSERVATION_GAP_DAYS = 14
 _cache_lock = Lock()
@@ -87,10 +89,11 @@ def observation_risks(observations, repeat_weeks):
                          "similarity": round(score, 3)}
     due_history = []
     handoffs = []
-    for row in observations:
+    for row in weekly.values():
         due = row["due_date"]
         if due and (not due_history or due_history[-1] != due):
             due_history.append(due)
+    for row in observations:
         department = row.get("department")
         if department and (not handoffs or handoffs[-1] != department):
             handoffs.append(department)
@@ -167,14 +170,14 @@ class TrackerAlibiSearch:
             }
             self.inventory = DocumentInventory(self.retrieval, paths)
         query = " ".join((title, owner)).strip()
-        result = self.retrieval.search(query, lexical_only=False, limit=_ALIBI_LIMIT,
+        result = self.retrieval.search(query, lexical_only=False, limit=_ALIBI_CANDIDATE_POOL,
                                        max_scan_files=_ALIBI_MAX_SCAN_FILES, inventory=self.inventory)
         # Retrieval can match query terms independently. Require title overlap
-        # on lexical-only hits, while allowing semantic/hybrid ONNX hits through.
+        # on lexical-only hits, while requiring a score floor on semantic/hybrid hits.
         terms = {word for word in _WORDS.findall(_normalized(title)) if len(word) >= 2}
         full_title = " ".join(_WORDS.findall(_normalized(title)))
         hits = []
-        for candidate in result.candidates[:_ALIBI_LIMIT]:
+        for candidate in result.candidates[:_ALIBI_CANDIDATE_POOL]:
             path = candidate.path
             if path not in self.inventory:
                 continue
@@ -192,7 +195,7 @@ class TrackerAlibiSearch:
                 bool(terms) and sum(term in text for term in terms) * 2 > len(terms)
             )
             semantic_match = (
-                candidate.score > 0
+                candidate.score >= _ALIBI_SEMANTIC_FLOOR
                 and ("semantic" in (candidate.source or "") or "hybrid" in (candidate.source or "")
                      or candidate.passage is not None)
             )
@@ -201,4 +204,5 @@ class TrackerAlibiSearch:
             hits.append({"path": path, "title": candidate.title,
                          "date": day, "snippet": candidate.snippet})
         hits.sort(key=lambda row: (row["date"], row["path"]), reverse=True)
+        hits = hits[:_ALIBI_LIMIT]
         return {"status": "activity_detected" if hits else "silent", "count": len(hits), "hits": hits}

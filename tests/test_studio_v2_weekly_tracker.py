@@ -419,6 +419,49 @@ class TrackerFixture(unittest.TestCase):
         self.assertEqual(alibi["status"], "activity_detected")
         self.assertEqual([hit["path"] for hit in alibi["hits"]], [paraphrased])
 
+    def test_cross_dept_same_title_respects_tie_break_rejection(self):
+        self.source("2026-12-01", "품질", [self.action("정기 안전 점검", status="in_progress")])
+        self.source("2026-12-08", "생산", [self.action("정기 안전 점검", status="done")])
+        self.sync(model=self.model(tie_break=lambda pairs: {"links": []}))
+        items = self.state()["items"]
+        self.assertEqual(len(items), 2)
+        statuses = {item["department"]: item["status"] for item in items}
+        self.assertEqual(statuses["생산"], "done")
+        self.assertNotEqual(statuses["품질"], "done")
+
+    def test_duplicate_titles_in_one_report_preserve_pin_on_reextract(self):
+        a = self.action("설비 점검", evidence="A동 설비 점검 진행 중")
+        b = self.action("설비 점검", evidence="B동 설비 점검 진행 중")
+        path = self.source("2026-12-01", "설비", [a, b], body="A동 설비 점검 진행 중\nB동 설비 점검 진행 중")
+        self.sync()
+        items = self.state()["items"]
+        self.assertEqual(len(items), 2)
+        target = next(item for item in items if "A동" in item["mentions"][0]["evidenceQuote"])
+        self.store.update_tracker_item(self.workspace, target["id"], {"pinned": True, "note": "중요"})
+        # Modify report bytes slightly to force a new sha256 re-extraction.
+        self.write(path, (self.root / path).read_text(encoding="utf-8") + "\n추가 메모\n")
+        self.sync()
+        reloaded = {item["id"]: item for item in self.state()["items"]}
+        self.assertIn(target["id"], reloaded)
+        self.assertTrue(reloaded[target["id"]]["pinned"])
+        self.assertEqual(reloaded[target["id"]]["note"], "중요")
+
+    def test_progress_fraction_not_stripped_as_date_and_yearless_korean_due_date_accepted(self):
+        self.source("2026-12-01", "품질", [
+            self.action("체크리스트 검증", summary="완료 5/10 진행"),
+            self.action("장비 납품", evidence="장비 납품 12월 20일까지 완료 예정", due="2026-12-20"),
+        ], body="보낸 사람: 품질팀장\n\n체크리스트 검증 완료 5/10 진행\n장비 납품 12월 20일까지 완료 예정")
+        self.source("2026-12-08", "품질", [
+            self.action("체크리스트 검증", summary="완료 6/10 진행"),
+        ])
+        self.source("2026-12-15", "품질", [
+            self.action("체크리스트 검증", summary="완료 7/10 진행"),
+        ])
+        self.sync()
+        by_title = self.by_title()
+        self.assertNotEqual(by_title["체크리스트 검증"]["status"], "copy_paste_stalled")
+        self.assertEqual(by_title["장비 납품"]["dueDate"], "2026-12-20")
+
     def test_due_date_slips_across_weeks_have_count_and_cumulative_days(self):
         due_dates = ["2026-12-20", "2026-12-27", "2027-01-03"]
         for n, (day, due) in enumerate(zip(("2026-12-01", "2026-12-08", "2026-12-15"), due_dates)):

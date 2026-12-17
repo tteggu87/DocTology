@@ -7,6 +7,7 @@ from datetime import date
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -274,8 +275,15 @@ class StudioStore:
             resolved_parent = candidate.parent.resolve()
             if not resolved_parent.is_relative_to(self.workspace_root):
                 raise ValueError("Studio database path escapes workspace root")
+            for protected in ("raw", "wiki"):
+                if resolved_parent.is_relative_to(self.workspace_root / protected):
+                    raise ValueError("Studio database path must not enter raw/ or wiki/")
         for check_path in (candidate.parent, candidate):
-            if check_path.is_symlink():
+            if (
+                check_path.is_symlink()
+                or getattr(check_path, "is_junction", lambda: False)()
+                or (os.name == "nt" and check_path.exists() and check_path.resolve() != check_path.absolute())
+            ):
                 raise ValueError("Studio database path or parent must not be a symlink")
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(candidate) + suffix)
@@ -1307,7 +1315,14 @@ class StudioStore:
             observation_id = hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()
             active_ids.add(observation_id)
             rows.append((observation_id, *values))
-            previous_ids = by_title[_tracker_signature("", row["title"])] or by_quote[quote]
+            title_ids = by_title[_tracker_signature("", row["title"])]
+            quote_ids = by_quote[quote]
+            if len(quote_ids) == 1:
+                previous_ids = quote_ids
+            elif len(title_ids) == 1:
+                previous_ids = title_ids
+            else:
+                previous_ids = title_ids & quote_ids
             if not previous_ids:
                 previous_ids = {
                     entry["item_id"] for entry in by_line.get(row.get("line_start"), ())

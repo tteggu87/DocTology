@@ -261,13 +261,19 @@ def _preprocess_report(report: str) -> tuple[str, int, dict]:
     lines = report[start:].split("\n")
     headers = [re.sub(r"\*\*|__", "", line) for line in lines]
     end = len(lines)
+    seen_body = False
     for index, line in enumerate(headers):
-        if _ORIGINAL_MESSAGE.fullmatch(line) or _SIGNATURE.fullmatch(line) or _REPLY_FROM_KO.match(line):
+        if _ORIGINAL_MESSAGE.fullmatch(line) or _SIGNATURE.fullmatch(line):
             end = index
             break
-        if _REPLY_FROM.match(line) and any(_REPLY_SENT.search(field) for field in headers[index:index + 6]):
+        if seen_body and _REPLY_FROM_KO.match(line):
             end = index
             break
+        if seen_body and _REPLY_FROM.match(line) and any(_REPLY_SENT.search(field) for field in headers[index:index + 6]):
+            end = index
+            break
+        if line.strip() and not line.strip().startswith("#"):
+            seen_body = True
     # Outlook converters often leave a block of quoted lines at the bottom.
     tail = end
     quoted = False
@@ -353,10 +359,17 @@ def _extract(llm: LLMClient, source, report, aliases, cache_key, cancel_check):
             due = _day(due_date)
         except ValueError:
             due = None
-        # Require year, month and day explicitly, including common Outlook date spellings.
-        explicit_date = due and re.search(
-            rf"(?<!\d){due.year}\s*[-./년]\s*0?{due.month}\s*[-./월]\s*0?{due.day}(?!\d)", context
-        )
+        # Accept YYYY-MM-DD spellings as well as year-omitted Korean/slash dates (e.g. 12/20, 12월 20일)
+        # when the extracted due year matches the report's timeframe.
+        report_year = int(source["report_date"][:4]) if source.get("report_date") else None
+        explicit_date = bool(due and (
+            re.search(rf"(?<!\d){due.year}\s*[-./년]\s*0?{due.month}\s*[-./월]\s*0?{due.day}(?!\d)", context)
+            or (
+                report_year is not None
+                and abs(due.year - report_year) <= 1
+                and re.search(rf"(?<!\d)0?{due.month}\s*(?:[-./]\s*0?{due.day}(?!\d)|월\s*0?{due.day}\s*일)", context)
+            )
+        ))
         extracted.append({
             "title": title,
             "raw_department": raw_department,
@@ -628,16 +641,21 @@ def get_tracker_state(
             available.add(path)
     mentions = defaultdict(list)
     for row in snapshot["mentions"]:
-        if row["source_path"] in available:
+        path = row["source_path"]
+        if path in available and row["source_sha256"] == cached[path]["sha256"]:
             mentions[row["item_id"]].append(row)
     covered_paths = set()
     for row in snapshot["coverage"]:
         if row["source_path"] in available:
             coverage[row["department"]].add(row["report_week"])
             covered_paths.add(row["source_path"])
-    for path in available - covered_paths:
+    for path in available:
         source = cached[path]
-        coverage[source["department"]].add(source["report_week"])
+        if path not in covered_paths and source.get("skipped_count", 0) > 0:
+            # All extracted items were quarantined; do not advance coverage as a clean empty report.
+            continue
+        if source["department"] and (path not in covered_paths or source["department"] != "미분류"):
+            coverage[source["department"]].add(source["report_week"])
     latest = {department: max(weeks) for department, weeks in coverage.items()}
     global_latest = max(latest.values(), default="")
     days = [date.fromisoformat(row["report_date"]) for row in inventory.values() if row["report_date"]]

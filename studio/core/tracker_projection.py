@@ -90,9 +90,11 @@ def _conflicting_identifiers(previous: str, current: str) -> bool:
     return any(prefix in right and values.isdisjoint(right[prefix]) for prefix, values in left.items())
 
 
-def _match_score(previous: dict, current: dict, vectors: dict) -> float:
+def _match_score(previous: dict, current: dict, vectors: dict, *, linked: bool | None = None) -> float:
     lexical = tracker_text_similarity(previous["title"], current["title"])
     same_thread = bool(previous["conversation_id"] and previous["conversation_id"] == current["conversation_id"])
+    same_dept = bool(previous.get("department") and previous.get("department") == current.get("department"))
+    same_owner = bool(previous.get("owner") and previous.get("owner") == current.get("owner"))
     if same_thread and lexical >= .72:
         return max(_AUTO_LINK, lexical)
     score = lexical
@@ -102,7 +104,18 @@ def _match_score(previous: dict, current: dict, vectors: dict) -> float:
         score = max(score, .90 * semantic + .10 * lexical)
     if same_thread and score >= .52:
         score += .13
-    return min(1.0, score)
+    score = min(1.0, score)
+    # Require tie-break verification before auto-merging cross-department titles
+    # when their status or summary diverges (e.g., dept B "done" closing dept A "in_progress"),
+    # unless they share thread, owner, identical source bytes, or prior approval.
+    divergent = (
+        previous.get("analysis_status") != current.get("analysis_status")
+        or previous.get("summary") != current.get("summary")
+    )
+    same_bytes = bool(previous.get("source_sha256") and previous.get("source_sha256") == current.get("source_sha256"))
+    if not same_dept and not same_thread and not same_owner and not same_bytes and divergent and linked is not True and score >= _AUTO_LINK:
+        score = _AUTO_LINK - 0.01
+    return score
 
 
 def _pair_id(previous: dict, current: dict) -> str:
@@ -137,11 +150,19 @@ def cluster_tracker_observations(
         current_id = current["observation_id"]
         path = current["source_path"]
         anchor = current.get("protected_id", "")
-        # An exact title is the maximum score. Check its own recency bucket
-        # first to skip the shared token and trigram buckets on repeated reports.
+        # An exact title is the maximum score only when it is not rejected and
+        # shares department, thread, owner, or an explicit prior approval.
         exact = next((
-            index for index, _ in reversed(indices[("exact", compact)][-80:])
-            if path not in sources[index] and (not anchor or protected[index] in {"", anchor})
+            index for index, prev in reversed(indices[("exact", compact)][-80:])
+            if path not in sources[index]
+            and (not anchor or protected[index] in {"", anchor})
+            and decisions.get(tuple(sorted((prev["observation_id"], current_id)))) is not False
+            and (
+                prev.get("department") == current.get("department")
+                or (current["conversation_id"] and prev["conversation_id"] == current["conversation_id"])
+                or (current.get("owner") and prev.get("owner") == current.get("owner"))
+                or decisions.get(tuple(sorted((prev["observation_id"], current_id)))) is True
+            )
         ), None) if compact else None
         best_group = exact
         best_score = 1.0 if exact is not None else 0.0
@@ -162,9 +183,11 @@ def cluster_tracker_observations(
                     continue
                 edge = tuple(sorted((previous["observation_id"], current_id)))
                 linked = decisions.get(edge)
+                if linked is False:
+                    continue
                 if not linked and _conflicting_identifiers(previous["title"], current["title"]):
                     continue
-                score = _match_score(previous, current, vectors)
+                score = _match_score(previous, current, vectors, linked=linked)
                 if linked and score < _AUTO_LINK:
                     score = _AUTO_LINK
                 if score < _BORDERLINE or score <= best_score:
@@ -173,12 +196,12 @@ def cluster_tracker_observations(
                     pair_id = _pair_id(previous, current)
                     if linked is None and (undecided is None or score > undecided[0]):
                         undecided = (score, pair_id, previous)
-                    if linked is False or (linked is None and score < _LOCAL_LINK):
+                    if linked is None and score < _LOCAL_LINK:
                         continue
                 best_group, best_score = index, score
                 best_semantic_link = (
                     edge if vectors and linked is None and score >= _LOCAL_LINK
-                    and _match_score(previous, current, {}) < _LOCAL_LINK else None
+                    and _match_score(previous, current, {}, linked=linked) < _LOCAL_LINK else None
                 )
                 if score == 1.0:
                     break

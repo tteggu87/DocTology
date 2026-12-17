@@ -382,7 +382,11 @@ class StudioServerApp:
             if self._tracker_store is None:
                 state_dir = self.workspace_root / "state"
                 database = state_dir / "studio_v2.sqlite"
-                if state_dir.is_symlink() or getattr(state_dir, "is_junction", lambda: False)():
+                if (
+                    state_dir.is_symlink()
+                    or getattr(state_dir, "is_junction", lambda: False)()
+                    or (os.name == "nt" and state_dir.exists() and state_dir.resolve() != state_dir.absolute())
+                ):
                     raise PermissionError("Linked tracker state directories are forbidden")
                 for suffix in ("", "-journal", "-wal", "-shm"):
                     path = database.with_name(database.name + suffix)

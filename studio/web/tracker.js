@@ -192,6 +192,7 @@ export function createTrackerController({
   let request = 0;
   let sync = null;
   let configBusy = false;
+  let foldersLoaded = false;
   let sourceLimit = 100;
   let detailId = null;
   let mergeTarget = "";
@@ -923,6 +924,9 @@ export function createTrackerController({
   async function openManagement() {
     const dialog = $("tracker-management-dialog");
     const folders = $("tracker-folder-list");
+    const saveButton = $("tracker-folder-form").querySelector('button[type="submit"]');
+    foldersLoaded = false;
+    if (saveButton) saveButton.disabled = true;
     folders.replaceChildren(element("p", "폴더를 불러오는 중입니다.", "doc-meta"));
     if (!dialog.open) dialog.showModal();
     if (!data) await refresh();
@@ -940,6 +944,8 @@ export function createTrackerController({
       input.value = path;
       folders.append(label);
     }
+    foldersLoaded = true;
+    if (saveButton) saveButton.disabled = false;
   }
 
   async function startSync(payload) {
@@ -1109,8 +1115,9 @@ export function createTrackerController({
     bind("tracker-management-close", "click", () => $("tracker-management-dialog").close());
     bind("tracker-detail-close", "click", () => $("tracker-detail-dialog").close());
     bind("tracker-folder-form", "submit", () => {
+      if (!data || !foldersLoaded) return;
       const folders = [...$("tracker-folder-list").querySelectorAll("input:checked")].map(input => input.value);
-      return data && saveConfig({ sourceFolders: folders });
+      return saveConfig({ sourceFolders: folders });
     });
     bind("tracker-source-search", "input", () => {
       sourceLimit = 100;
