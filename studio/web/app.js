@@ -5,7 +5,7 @@
 
 import { renderKnowledgeGraph } from "/graph.js";
 import { createKnowledgeLoom } from "/loom.js";
-import { createPipelineDeck } from "/pipeline_deck.js";
+import { createPipelineDeck, createTrackerPipelineDeck } from "/pipeline_deck.js";
 import { createOutlookController } from "/outlook.js";
 import { createTrackerController } from "/tracker.js";
 import { createIntakeController } from "/intake.js";
@@ -2369,6 +2369,9 @@ readerController = createReaderController({
   openDocumentProxy: (...args) => openDocument(...args),
 });
 
+const trackerDeck = $("tracker-deck-host")
+  ? createTrackerPipelineDeck($("tracker-deck-host"), { onSelectPath: openDocument })
+  : null;
 const trackerController = createTrackerController({
   $,
   state,
@@ -2380,6 +2383,7 @@ const trackerController = createTrackerController({
   showToast,
   openDocument,
   copyText,
+  trackerDeck,
   onChat: query => {
     switchTab("chat");
     const input = $("chat-input");

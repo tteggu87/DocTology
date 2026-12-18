@@ -191,7 +191,7 @@ function sparkline(item, recentWeeks) {
 }
 
 export function createTrackerController({
-  $, state, element, actionButton, apiGet, apiPost, readEvents, showToast, openDocument, copyText, onChat,
+  $, state, element, actionButton, apiGet, apiPost, readEvents, showToast, openDocument, copyText, onChat, trackerDeck,
 }) {
   let data = null;
   let filters;
@@ -268,11 +268,37 @@ export function createTrackerController({
     return button;
   }
 
+  async function loadAlibis(version, itemIds) {
+    if (!itemIds.length) return;
+    try {
+      const params = new URLSearchParams({ ids: itemIds.join(",") });
+      const result = await get("/alibis", params);
+      if (version !== request || !data || !result?.alibis) return;
+      let changed = false;
+      for (const item of data.items) {
+        if (Object.prototype.hasOwnProperty.call(result.alibis, item.id)) {
+          item.alibi = result.alibis[item.id];
+          changed = true;
+        }
+      }
+      if (changed) {
+        renderBoard();
+        if ($("tracker-detail-dialog").open) reopenDetail();
+      }
+    } catch {
+      // Progressive alibi lookup is best-effort and must not disrupt the loaded board.
+    }
+  }
+
   async function refresh() {
     if ($("tab-tracker").hidden) return;
     const version = ++request;
     const timeline = filters.mode === "timeline";
-    const params = new URLSearchParams({ includeDeleted: "true", preset: timeline ? filters.preset : "all" });
+    const params = new URLSearchParams({
+      includeDeleted: "true",
+      includeAlibi: "false",
+      preset: timeline ? filters.preset : "all",
+    });
     if (timeline && filters.from) params.set("from", filters.from);
     if (timeline && filters.to) params.set("to", filters.to);
     try {
@@ -292,6 +318,10 @@ export function createTrackerController({
       notice("");
       render();
       if ($("tracker-management-dialog").open) renderSources();
+      const missingAlibis = data.items
+        .filter(item => item.status === "silent_drop" && !item.deletedAt && item.alibi === undefined)
+        .map(item => item.id);
+      if (missingAlibis.length) void loadAlibis(version, missingAlibis);
     } catch (error) {
       if (version !== request) return;
       notice(`트래커를 불러오지 못했습니다. ${error.message}`, "error");
@@ -945,11 +975,12 @@ export function createTrackerController({
     if (saveButton) saveButton.disabled = true;
     folders.replaceChildren(element("p", "폴더를 불러오는 중입니다.", "doc-meta"));
     if (!dialog.open) dialog.showModal();
-    if (!data) await refresh();
-    if (!data) return;
-    renderSources();
     const root = state.workspaceRoot;
-    const result = await get("/folders");
+    const foldersPromise = get("/folders");
+    if (!data) await refresh();
+    if (!data) { foldersPromise.catch(() => {}); return; }
+    renderSources();
+    const result = await foldersPromise;
     if (root !== state.workspaceRoot || !dialog.open) return;
     const available = new Map(result.folders.map(folder => [folder.path, folder.fileCount]));
     for (const path of data.config.sourceFolders) if (!available.has(path)) available.set(path, null);
@@ -972,11 +1003,21 @@ export function createTrackerController({
     const bar = $("tracker-progress-bar");
     const label = $("tracker-progress-text");
     const cancel = $("tracker-cancel");
+    const deckPanel = $("tracker-deck-panel");
+    const deckSummary = $("tracker-deck-summary");
     $("tracker-sync-options").open = false;
     bar.removeAttribute("value");
     label.textContent = "보고서를 스캔하는 중입니다.";
     host.hidden = false;
     cancel.disabled = true;
+    if (trackerDeck) {
+      trackerDeck.beginRun({ parallelism: payload.parallelism || 4 });
+      if (deckPanel) {
+        deckPanel.hidden = false;
+        deckPanel.open = true;
+      }
+      if (deckSummary) deckSummary.textContent = "추출 관제데크 · LangGraph DAG 실행 중…";
+    }
     renderSources();
     try {
       const response = await fetch(API + "/sync/stream", {
@@ -993,10 +1034,23 @@ export function createTrackerController({
         throw new Error(error.error || `HTTP ${response.status}`);
       }
       let final;
+      const stageNames = {
+        scan_and_batch: "스캔·분류",
+        plan_batches: "배치 편성",
+        verify_and_store: "근거 검증·원장 저장",
+        embed_and_cluster: "임베딩·클러스터링",
+        tie_break_links: "경계 유사도 판정",
+        project_radar: "레이더 투영",
+      };
       for await (const { eventType, payload: event } of readEvents(response)) {
+        if (trackerDeck && ["start", "node_start", "node_end", "unit_started", "unit_done", "unit_failed", "done", "error"].includes(eventType)) {
+          trackerDeck.handleEvent(eventType, event);
+        }
         if (eventType === "start") {
           run.id = event.runId;
           cancel.disabled = !run.id;
+        } else if (eventType === "node_start") {
+          if (!run.cancelling && stageNames[event.node]) label.textContent = `${stageNames[event.node]} 중…`;
         } else if (eventType === "progress") {
           bar.max = Math.max(1, event.total);
           bar.value = event.completed;
@@ -1011,7 +1065,18 @@ export function createTrackerController({
       }
       if (!final) throw new Error("동기화가 끝나기 전에 연결이 종료됐습니다.");
       const failures = final.failures?.length || 0;
-      showToast(`동기화 ${final.cancelled ? "취소" : "완료"} · ${final.completed}건 처리${failures ? ` · 실패 ${failures}건` : ""}`);
+      const usage = final.llmUsage;
+      const cacheNote = usage?.promptTokens > 0 && usage.cachedTokens > 0
+        ? ` · 캐시 히트 ${Math.round((usage.cacheHitRate || 0) * 100)}%` : "";
+      const summaryParts = [
+        `동기화 ${final.cancelled ? "취소" : "완료"}`,
+        `${final.completed}건 처리`,
+        final.batches ? `${final.batches}배치` : "",
+        final.emptySkipped ? `빈 스킵 ${final.emptySkipped}건` : "",
+        failures ? `실패 ${failures}건` : "",
+      ].filter(Boolean).join(" · ") + cacheNote;
+      if (deckSummary) deckSummary.textContent = `추출 관제데크 · ${summaryParts}`;
+      showToast(summaryParts);
       run.failures = final.failures;
     } finally {
       sync = null;
@@ -1141,9 +1206,12 @@ export function createTrackerController({
     });
     bind("tracker-sync-form", "submit", () => {
       if (!data?.config.sourceFolders.length) throw new Error("수집 폴더를 먼저 지정하세요.");
+      const parallelEl = $("tracker-parallelism");
+      const parallelism = parallelEl ? Number(parallelEl.value) || 4 : 4;
       return startSync({
         ...fieldsForDates("tracker-sync-from", "tracker-sync-to"),
         forceReprocess: $("tracker-force").checked,
+        parallelism,
       });
     });
     bind("tracker-cancel", "click", cancelSync);

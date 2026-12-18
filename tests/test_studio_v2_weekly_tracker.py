@@ -874,5 +874,196 @@ class TrackerHTTPGuards(unittest.TestCase):
         self.assertFalse((self.root / "state" / "studio_v2.sqlite").exists())
 
 
+    def test_sync_stream_rejects_invalid_parallelism(self):
+        app, handler = self.server("wiki")
+        for bad in (0, 9, "fast", True):
+            with self.subTest(parallelism=bad):
+                status = self.request(
+                    handler, "POST", "sync/stream",
+                    body={"expectedRoot": str(self.root), "parallelism": bad},
+                )[0]
+                self.assertEqual(status, 400)
+
+
+class TrackerLangGraphUpgradeTests(TrackerFixture):
+    def test_extract_forces_no_reasoning_and_4096_max_tokens(self):
+        self.source("2026-12-10", "품질팀", body="- 라인 A 센서 교체 진행 중")
+        captured = []
+
+        def complete(request):
+            captured.append(request)
+            return json.dumps({
+                "items": [self.action("라인 A 센서 교체", summary="진행 중", evidence="라인 A 센서 교체 진행 중")]
+            }, ensure_ascii=False)
+
+        res = sync_tracker(self.root, self.store, CallableLLMClient(complete), parallelism=1)
+        self.assertEqual(res["completed"], 1)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].reasoning_effort, "")
+        self.assertEqual(captured[0].max_tokens, 4096)
+
+    def test_empty_boilerplate_report_skipped_with_zero_llm_calls(self):
+        self.source("2026-12-10", "품질팀", body="금주 특이사항 없음.")
+        self.source("2026-12-10", "설비팀", body="- 냉각기 필터 교체 예정 (12/20)")
+        calls = []
+
+        def complete(request):
+            calls.append(request)
+            return json.dumps({
+                "items": [self.action("냉각기 필터 교체", summary="예정", due="2026-12-20", evidence="냉각기 필터 교체 예정 (12/20)")]
+            }, ensure_ascii=False)
+
+        res = sync_tracker(self.root, self.store, CallableLLMClient(complete), parallelism=1)
+        self.assertEqual(res["emptySkipped"], 1)
+        self.assertEqual(res["completed"], 2)
+        self.assertEqual(len(calls), 1)
+
+    def test_micro_batch_extraction_and_malformed_fallback(self):
+        paths = []
+        for idx in range(1, 5):
+            rel = self.source(f"2026-12-1{idx}", "품질팀", body=f"- 설비 {idx}번 점검 완료")
+            paths.append(rel)
+
+        batch_calls = 0
+
+        def batch_complete(request):
+            nonlocal batch_calls
+            batch_calls += 1
+            payload = json.loads(request.messages[-1].content)
+            self.assertIn("reports", payload)
+            return json.dumps({
+                "reports": [
+                    {
+                        "source_id": entry["source_id"],
+                        "items": [self.action(f"설비 {i}번 점검", summary="완료", status="done", evidence=f"설비 {i}번 점검 완료")],
+                    }
+                    for i, entry in enumerate(payload["reports"], 1)
+                ]
+            }, ensure_ascii=False)
+
+        res = sync_tracker(self.root, self.store, CallableLLMClient(batch_complete), parallelism=1, batch_size=4)
+        self.assertEqual(res["batches"], 1)
+        self.assertEqual(res["completed"], 4)
+        self.assertEqual(batch_calls, 1)
+
+        fallback_calls = 0
+
+        def malformed_batch_then_single(request):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            payload = json.loads(request.messages[-1].content)
+            if "reports" in payload:
+                return json.dumps({"bad_key": True})
+            body = payload.get("body", "")
+            for i in range(1, 5):
+                if f"설비 {i}번 점검 완료" in body:
+                    return json.dumps({
+                        "items": [self.action(f"설비 {i}번 점검", summary="완료", status="done", evidence=f"설비 {i}번 점검 완료")]
+                    }, ensure_ascii=False)
+            return json.dumps({"items": []})
+
+        res2 = sync_tracker(
+            self.root, self.store, CallableLLMClient(malformed_batch_then_single),
+            force_reprocess=True, parallelism=1, batch_size=4,
+        )
+        self.assertEqual(res2["completed"], 4)
+        self.assertEqual(res2["failures"], [])
+        self.assertEqual(fallback_calls, 5)
+
+    def test_sqlite_title_vector_cache_skips_reembedding_cached_titles(self):
+        self.source("2026-12-03", "품질팀", body="- 펌프 진동 측정 진행")
+        model_file = self.write("models/fake.onnx", "onnx")
+        tok_file = self.write("models/tokenizer.json", "{}")
+        embedded_batches: list[list[str]] = []
+
+        class FakeProvider:
+            def embed_documents(self, texts):
+                embedded_batches.append(list(texts))
+                return [[1.0, 0.0, 0.0, float(len(t) % 5)] for t in texts]
+            def close(self):
+                pass
+
+        fake_mod = SimpleNamespace(
+            resolve_onnx_config=lambda root, ns: SimpleNamespace(model_path=str(model_file), tokenizer_path=str(tok_file)),
+            provider_from_config=lambda cfg: FakeProvider(),
+        )
+
+        def complete(request):
+            raw = request.messages[-1].content
+            if "펌프 진동 측정" in raw:
+                return json.dumps({"items": [self.action("펌프 진동 측정", summary="진행", evidence="펌프 진동 측정 진행")]}, ensure_ascii=False)
+            return json.dumps({"items": [self.action("밸브 교체 작업", summary="착수", evidence="밸브 교체 작업 착수")]}, ensure_ascii=False)
+
+        with unittest.mock.patch("studio.core.model_preferences.disabled", return_value=False), unittest.mock.patch("studio.core.retrieval.WikiBootstrapBinding._load_module", return_value=fake_mod):
+            res1 = sync_tracker(self.root, self.store, CallableLLMClient(complete), parallelism=1)
+            self.assertEqual(res1["embedStats"]["embeddedVectors"], 1)
+            self.assertEqual(res1["embedStats"]["cachedVectors"], 0)
+
+            self.source("2026-12-10", "품질팀", body="- 밸브 교체 작업 착수")
+            res2 = sync_tracker(self.root, self.store, CallableLLMClient(complete), parallelism=1)
+            self.assertEqual(res2["embedStats"]["cachedVectors"], 1)
+            self.assertEqual(res2["embedStats"]["embeddedVectors"], 1)
+            self.assertEqual(embedded_batches[-1], ["밸브 교체 작업"])
+
+    def test_langgraph_6_stage_events_emitted(self):
+        self.source("2026-12-10", "품질팀", body="- 열교환기 세척 완료")
+        events: list[tuple[str, dict]] = []
+
+        def complete(request):
+            return json.dumps({
+                "items": [self.action("열교환기 세척", summary="완료", status="done", evidence="열교환기 세척 완료")]
+            }, ensure_ascii=False)
+
+        res = sync_tracker(
+            self.root, self.store, CallableLLMClient(complete), parallelism=2,
+            on_event=lambda etype, payload: events.append((etype, payload)),
+        )
+        self.assertEqual(res["completed"], 1)
+        node_ends = {p.get("node") for t, p in events if t == "node_end"}
+        self.assertTrue({"scan_and_batch", "verify_and_store", "embed_and_cluster", "tie_break_links", "project_radar"}.issubset(node_ends))
+        self.assertTrue(any(t == "unit_started" and p.get("workerSlot") in (1, 2) for t, p in events))
+        self.assertTrue(any(t == "unit_done" for t, p in events))
+
+    def test_report_meta_stat_cache_skips_rereading_unchanged_files(self):
+        from studio.core import weekly_tracker as wt
+
+        p1 = self.source("2026-12-03", "품질팀", body="- 과제 1 진행")
+        p2 = self.source("2026-12-10", "설비팀", body="- 과제 2 진행")
+        config = self.store.tracker_config(self.workspace)
+
+        first = list(wt._reports(self.root, config))
+        self.assertEqual(len(first), 2)
+
+        with unittest.mock.patch.object(wt, "_read_report", wraps=wt._read_report) as spy:
+            second = list(wt._reports(self.root, config))
+            self.assertEqual(len(second), 2)
+            self.assertEqual(spy.call_count, 0)
+
+            target = self.root / p2
+            target.write_text(target.read_text(encoding="utf-8") + "\n- 추가 내용\n", encoding="utf-8")
+            third = list(wt._reports(self.root, config))
+            self.assertEqual(len(third), 2)
+            self.assertEqual(spy.call_count, 1)
+
+    def test_state_include_alibi_false_and_get_tracker_alibis(self):
+        from studio.core.weekly_tracker import get_tracker_alibis
+
+        self.source("2026-11-26", "품질팀", [self.action("패키지 수율 개선", evidence="패키지 수율 개선 진행")])
+        self.source("2026-12-10", "품질팀", [self.action("신규 라인 점검", evidence="신규 라인 점검 착수")])
+        self.sync()
+        self.write(
+            "raw/outlook/general/2026-12-12-followup.md",
+            "---\nsubject: Re: 패키지 수율 개선\nreceived_at: 2026-12-12T14:00:00+09:00\n---\n패키지 수율 개선 작업 완료했습니다.\n",
+        )
+
+        fast_state = get_tracker_state(self.root, self.store, preset="all", today=TODAY, include_alibi=False)
+        drop = next(it for it in fast_state["items"] if it["title"] == "패키지 수율 개선")
+        self.assertEqual(drop["status"], "silent_drop")
+        self.assertNotIn("alibi", drop)
+
+        alibi_res = get_tracker_alibis(self.root, self.store, item_ids=[drop["id"]], today=TODAY)
+        self.assertIn(drop["id"], alibi_res["alibis"])
+        self.assertEqual(alibi_res["alibis"][drop["id"]]["status"], "activity_detected")
+
 if __name__ == "__main__":
     unittest.main()

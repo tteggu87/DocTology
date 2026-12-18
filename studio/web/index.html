@@ -444,6 +444,14 @@
                     <label>수집 시작 <input id="tracker-sync-from" type="date"></label>
                     <label>수집 종료 <input id="tracker-sync-to" type="date"></label>
                   </div>
+                  <label class="tracker-check">병렬 워커
+                    <select id="tracker-parallelism" aria-label="병렬 워커 수">
+                      <option value="2">2</option>
+                      <option value="4" selected>4 (권장)</option>
+                      <option value="6">6</option>
+                      <option value="8">8</option>
+                    </select>
+                  </label>
                   <label class="tracker-check"><input id="tracker-force" type="checkbox"> 처리한 보고서도 재추출</label>
                   <button class="btn-primary" type="submit">동기화 시작</button>
                 </form>
@@ -499,6 +507,10 @@
             <span id="tracker-progress-text" role="status"></span>
             <button id="tracker-cancel" class="btn-secondary" type="button" disabled>취소</button>
           </div>
+          <details id="tracker-deck-panel" class="tracker-deck-panel" hidden>
+            <summary id="tracker-deck-summary">추출 관제데크 · LangGraph DAG</summary>
+            <div id="tracker-deck-host" class="tracker-deck-host"></div>
+          </details>
           <p id="tracker-notice" class="tracker-notice" role="status" hidden></p>
           <p id="tracker-missing" class="tracker-missing" hidden></p>
           <div id="tracker-agenda" class="tracker-selection" hidden></div>

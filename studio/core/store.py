@@ -464,6 +464,14 @@ class StudioStore:
                     created_at REAL NOT NULL,
                     PRIMARY KEY (workspace_root, signature)
                 );
+                CREATE TABLE IF NOT EXISTS tracker_title_vectors (
+                    workspace_root TEXT NOT NULL,
+                    model_key TEXT NOT NULL,
+                    title_hash TEXT NOT NULL,
+                    vector_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (workspace_root, model_key, title_hash)
+                );
                 CREATE INDEX IF NOT EXISTS tracker_sources_by_date
                     ON tracker_processed_sources(workspace_root, report_date);
                 CREATE INDEX IF NOT EXISTS tracker_items_by_department
@@ -1411,6 +1419,54 @@ class StudioStore:
         )}
         return observations, overrides, suppressed, decisions
 
+    def get_tracker_title_vectors(
+        self, root: str, model_key: str, title_hashes: list[str],
+    ) -> dict[str, tuple[float, ...]]:
+        if not title_hashes or not model_key:
+            return {}
+        root = str(root)
+        found: dict[str, tuple[float, ...]] = {}
+        with self._lock:
+            for start in range(0, len(title_hashes), 400):
+                chunk = title_hashes[start:start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"""SELECT title_hash, vector_json FROM tracker_title_vectors
+                        WHERE workspace_root = ? AND model_key = ? AND title_hash IN ({placeholders})""",
+                    (root, model_key, *chunk),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        parsed = json.loads(row["vector_json"])
+                        if isinstance(parsed, list) and parsed:
+                            found[row["title_hash"]] = tuple(float(v) for v in parsed)
+                    except (TypeError, ValueError):
+                        continue
+        return found
+
+    def put_tracker_title_vectors(
+        self, root: str, model_key: str, vectors: dict[str, tuple[float, ...]],
+    ) -> None:
+        if not vectors or not model_key or self.read_only_workspace:
+            return
+        root = str(root)
+        now = time.time()
+        rows = [
+            (root, model_key, title_hash, json.dumps(list(vec), separators=(",", ":")), now)
+            for title_hash, vec in vectors.items()
+            if vec
+        ]
+        if not rows:
+            return
+        with self._tracker_write():
+            self._conn.executemany(
+                """INSERT INTO tracker_title_vectors (workspace_root, model_key, title_hash, vector_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(workspace_root, model_key, title_hash)
+                   DO UPDATE SET vector_json = excluded.vector_json, updated_at = excluded.updated_at""",
+                rows,
+            )
+
     def reproject_tracker(self, root: str, *, llm=None, cancel_check=None) -> None:
         """Plan optional sync-time tie-breaks outside the ledger's write lock."""
         root = str(root)
@@ -1423,7 +1479,7 @@ class StudioStore:
             revision = self.tracker_revision(root)
             observations, _, _, decisions = self._tracker_projection_input(root)
         titles = list(dict.fromkeys(row["title"] for row in observations))
-        vectors = tracker_title_vectors(Path(root), titles, cancel_check)
+        vectors = tracker_title_vectors(Path(root), titles, cancel_check, store=self)
         _, pairs, _ = cluster_tracker_observations(observations, decisions, vectors, collect_pairs=True)
         picked = resolve_tracker_pairs(llm, pairs, cancel_check)
         with self._tracker_write():
@@ -1683,7 +1739,7 @@ class StudioStore:
                 sources = self._conn.execute(
                     "DELETE FROM tracker_processed_sources WHERE workspace_root = ?", (root,)
                 ).rowcount
-                for table in ("items", "observations", "extraction_cache", "overrides", "suppressed_signatures"):
+                for table in ("items", "observations", "extraction_cache", "overrides", "suppressed_signatures", "title_vectors"):
                     self._conn.execute(f"DELETE FROM tracker_{table} WHERE workspace_root = ?", (root,))
                 self._bump_tracker_revision(root, dirty=False)
                 return {"sources": sources, "mentions": mentions}

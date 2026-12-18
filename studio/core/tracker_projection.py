@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from studio.core.llm import LLMCancelledError, LLMMessage, LLMRequest
+from studio.core.llm import LLMCancelledError, LLMMessage, LLMRequest, merge_usage_summary
 
 
 _AUTO_LINK = 0.86
@@ -235,7 +235,7 @@ def cluster_tracker_observations(
     return groups, pairs, semantic_links
 
 
-def resolve_tracker_pairs(llm, pairs: list[dict], cancel_check=None) -> dict[str, bool]:
+def resolve_tracker_pairs(llm, pairs: list[dict], cancel_check=None, *, usage_out: dict | None = None) -> dict[str, bool]:
     if not pairs or llm is None or (cancel_check and cancel_check()):
         return {}
     resolved: dict[str, bool] = {}
@@ -260,7 +260,10 @@ def resolve_tracker_pairs(llm, pairs: list[dict], cancel_check=None) -> dict[str
             cancel_check=cancel_check,
         )
         try:
-            response = llm.complete(request).content.strip()
+            llm_response = llm.complete(request)
+            if usage_out is not None:
+                usage_out.update(merge_usage_summary(usage_out, getattr(llm_response, "usage", None)))
+            response = llm_response.content.strip()
             fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", response, re.DOTALL | re.IGNORECASE)
             links = json.loads(fenced[1] if fenced else response)["links"]
             if not isinstance(links, list) or not all(isinstance(link, str) for link in links):
@@ -279,31 +282,72 @@ def resolve_tracker_pairs(llm, pairs: list[dict], cancel_check=None) -> dict[str
     return resolved
 
 
-def tracker_title_vectors(root: Path, titles: list[str], cancel_check=None) -> dict[str, tuple]:
-    """Use Studio's optional existing ONNX binding during sync."""
+def _title_hash(title: str) -> str:
+    return hashlib.sha256(title.encode("utf-8")).hexdigest()[:32]
+
+
+def tracker_title_vectors(
+    root: Path, titles: list[str], cancel_check=None, *, store=None, stats_out: dict | None = None,
+) -> dict[str, tuple]:
+    """Use Studio's optional existing ONNX binding during sync, caching title vectors in SQLite."""
     from studio.core.model_preferences import disabled
     from studio.core.retrieval import WikiBootstrapBinding
     if not titles or disabled(root) or (cancel_check and cancel_check()):
+        if stats_out is not None:
+            stats_out.update({"totalTitles": len(titles), "cachedVectors": 0, "embeddedVectors": 0})
         return {}
     mod = WikiBootstrapBinding._load_module(root)
     if mod is None:
+        if stats_out is not None:
+            stats_out.update({"totalTitles": len(titles), "cachedVectors": 0, "embeddedVectors": 0})
         return {}
     try:
         config = mod.resolve_onnx_config(root, argparse.Namespace())
         model = getattr(config, "model_path", None) or getattr(config, "onnx_model", None)
         tokenizer = getattr(config, "tokenizer_path", None) or getattr(config, "onnx_tokenizer", None)
         if not (model and tokenizer and Path(model).is_file() and Path(tokenizer).is_file()):
+            if stats_out is not None:
+                stats_out.update({"totalTitles": len(titles), "cachedVectors": 0, "embeddedVectors": 0})
             return {}
-        result = {}
-        with closing(mod.provider_from_config(config)) as provider:
-            for start in range(0, len(titles), 32):
-                if cancel_check and cancel_check():
-                    break
-                batch = titles[start:start + 32]
-                for title, vector in zip(batch, provider.embed_documents(batch)):
-                    norm = math.sqrt(sum(float(value) ** 2 for value in vector))
-                    if norm > 0 and math.isfinite(norm):
-                        result[title] = tuple(float(value) / norm for value in vector)
+        model_path = Path(model)
+        try:
+            model_key = f"{model_path.name}:{model_path.stat().st_size}"
+        except OSError:
+            model_key = str(model_path.name)
+        hashes = {title: _title_hash(title) for title in titles}
+        result: dict[str, tuple] = {}
+        cached_count = 0
+        if store is not None and hasattr(store, "get_tracker_title_vectors"):
+            cached_by_hash = store.get_tracker_title_vectors(str(root), model_key, list(hashes.values()))
+            for title, thash in hashes.items():
+                if thash in cached_by_hash:
+                    result[title] = cached_by_hash[thash]
+                    cached_count += 1
+        missing = [title for title in titles if title not in result]
+        newly_embedded: dict[str, tuple[float, ...]] = {}
+        if missing:
+            with closing(mod.provider_from_config(config)) as provider:
+                for start in range(0, len(missing), 32):
+                    if cancel_check and cancel_check():
+                        break
+                    batch = missing[start:start + 32]
+                    for title, vector in zip(batch, provider.embed_documents(batch)):
+                        norm = math.sqrt(sum(float(value) ** 2 for value in vector))
+                        if norm > 0 and math.isfinite(norm):
+                            unit = tuple(float(value) / norm for value in vector)
+                            result[title] = unit
+                            newly_embedded[hashes[title]] = unit
+            if newly_embedded and store is not None and hasattr(store, "put_tracker_title_vectors"):
+                try:
+                    store.put_tracker_title_vectors(str(root), model_key, newly_embedded)
+                except Exception:
+                    pass
+        if stats_out is not None:
+            stats_out.update({
+                "totalTitles": len(titles),
+                "cachedVectors": cached_count,
+                "embeddedVectors": len(newly_embedded),
+            })
         return result
     except Exception as exc:
         _LOG.warning("Tracker embeddings fell back to local matching (%s)", type(exc).__name__)

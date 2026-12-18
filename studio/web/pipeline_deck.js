@@ -609,3 +609,453 @@ export function createPipelineDeck(hostElement, { onSelectPath, onOpenReview } =
   render();
   return { setIdlePreview, beginRun, handleEvent, applyFinalState, getSnapshot };
 }
+
+const trackerStages = {
+  scan_and_batch: "스캔·분류",
+  verify_and_store: "검증·저장",
+  embed_and_cluster: "임베딩·군집",
+  tie_break_links: "경계 판정",
+  project_radar: "레이더 투영",
+};
+const trackerColumns = {
+  queued: "대기 · 빈 스킵",
+  extracting: "배치 추출 중",
+  verifying: "검증 · 클러스터링",
+  done: "완료 · 실패",
+};
+const trackerLabels = {
+  idle: "대기", running: "진행 중", done: "완료", skipped: "빈 스킵",
+  queued: "대기", extracting: "배치 추출 중", verifying: "검증·군집",
+  failed: "실패", cancelled: "취소",
+};
+const trackerFieldLabels = {
+  sourceCount: "발견 보고서", activeSourceCount: "대상 보고서", emptySkipped: "0-LLM 빈 스킵",
+  batchCount: "마이크로 배치", parallelism: "병렬 워커",
+  completed: "추출 완료", quarantinedCount: "격리 항목", failedCount: "실패",
+  totalTitles: "고유 과제명", cachedVectors: "벡터 캐시 히트", embeddedVectors: "신규 임베딩",
+  pairCount: "경계 후보 쌍", linkedPairs: "병합 확정 쌍",
+  itemCount: "투영 과제", durationMs: "소요 시간", error: "오류",
+};
+const trackerLaneCount = n => Math.min(8, Math.max(1, Math.floor(Number(n)) || 4));
+const trackerColumnOf = status => {
+  if (status === "queued" || status === "skipped") return "queued";
+  if (status === "extracting") return "extracting";
+  if (status === "verifying") return "verifying";
+  return "done";
+};
+
+function freshTrackerRun(parallelism) {
+  return {
+    id: "",
+    status: "idle",
+    parallelism: trackerLaneCount(parallelism),
+    cards: new Map(),
+    nodes: Object.fromEntries(Object.keys(trackerStages).map(key => [key, { status: "idle", data: {} }])),
+    current: "scan_and_batch",
+    llmUsage: null,
+  };
+}
+
+function trackerStageDetail(key, run) {
+  const { data, status } = run.nodes[key];
+  switch (key) {
+    case "scan_and_batch":
+      if (data.batchCount != null) {
+        return data.batchCount + "배치" + (data.emptySkipped ? " · 스킵 " + data.emptySkipped : "");
+      }
+      return trackerLabels[status] || status;
+    case "verify_and_store":
+      if (data.completed != null) {
+        return data.completed + "건" + (data.failedCount ? " · 실패 " + data.failedCount : "");
+      }
+      return trackerLabels[status] || status;
+    case "embed_and_cluster":
+      if (data.totalTitles != null) {
+        return "캐시 " + (data.cachedVectors || 0) + "/" + data.totalTitles;
+      }
+      return trackerLabels[status] || status;
+    case "tie_break_links":
+      if (data.pairCount != null) return (data.linkedPairs || 0) + "/" + data.pairCount + "쌍";
+      return trackerLabels[status] || status;
+    case "project_radar":
+      if (data.itemCount != null) return data.itemCount + "과제 투영";
+      return trackerLabels[status] || status;
+    default:
+      return trackerLabels[status] || status;
+  }
+}
+
+function buildTrackerDiagram(canvas, count, select) {
+  const pitch = 48, height = Math.max(230, count * pitch + 52), mid = Math.round(height / 2) + 10;
+  const nodes = new Map(), edges = [], group = svg("g", {});
+  canvas.setAttribute("viewBox", "0 0 700 " + height);
+  canvas.replaceChildren(group);
+  const edgeLayer = svg("g", { "aria-hidden": "true" });
+  group.append(edgeLayer);
+  function caption(x, y, value) {
+    const el = svg("text", { x, y, class: "dag-caption" });
+    el.textContent = value;
+    group.append(el);
+    return el;
+  }
+  caption(13, 22, "스캔 · 배치");
+  const workerCaption = caption(165, 22, "병렬 배치 추출 · " + count + "개 워커");
+  caption(405, 22, "검증 · 군집 · 레이더");
+
+  function node(key, x, y, w, lane = 0) {
+    const h = 40;
+    const g = svg("g", {
+      class: "dag-node",
+      transform: "translate(" + x + " " + (y - h / 2) + ")",
+      role: "button",
+      tabindex: "0",
+      "data-node": key,
+    });
+    g.addEventListener("click", () => select(key));
+    g.addEventListener("keydown", e => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(key); }
+    });
+    const title = svg("title", {});
+    const box = svg("rect", { class: "dag-shell", width: w, height: h, rx: 6 });
+    const area = svg("foreignObject", { x: 8, y: 2, width: w - 16, height: h - 4 });
+    const body = html("div", "dag-body"), head = html("div", "dag-node-head");
+    head.append(html("i", "dag-dot"), html("strong", lane ? "dag-worker-id" : "", lane ? "W" + lane : trackerStages[key]));
+    const stats = html("span", "dag-count");
+    if (lane) head.append(stats);
+    const detail = html("div", "dag-detail");
+    body.append(head, detail);
+    area.append(body);
+    g.append(title, box, area);
+    const port = (px, py) => g.append(svg("circle", { cx: px, cy: py, r: 2.6, class: "dag-port" }));
+    if (!["tie_break_links", "project_radar"].includes(key)) port(0, h / 2);
+    if (!["embed_and_cluster", "tie_break_links", "project_radar"].includes(key)) port(w, h / 2);
+    if (["tie_break_links", "project_radar"].includes(key)) port(w / 2, 0);
+    if (["embed_and_cluster", "tie_break_links"].includes(key)) port(w / 2, h);
+    group.append(g);
+    nodes.set(key, { g, detail, stats, title, lane });
+  }
+  function edge(from, to, d) {
+    const line = svg("path", { class: "dag-edge", d, "data-from": from, "data-to": to });
+    edgeLayer.append(line);
+    edges.push({ from, to, line });
+  }
+  function pipe(from, to, x1, y1, x2, y2) {
+    const bend = (x1 + x2) / 2;
+    edge(from, to, "M" + x1 + " " + y1 + " C" + bend + " " + y1 + " " + bend + " " + y2 + " " + x2 + " " + y2);
+  }
+  node("scan_and_batch", 13, mid, 110);
+  for (let n = 1; n <= count; n++) {
+    const key = workerKey(n), y = mid + (n - (count + 1) / 2) * pitch;
+    node(key, 165, y, 195, n);
+    pipe("scan_and_batch", key, 123, mid, 165, y);
+    pipe(key, "verify_and_store", 360, y, 405, mid);
+  }
+  node("verify_and_store", 405, mid, 115);
+  node("embed_and_cluster", 560, mid - 65, 125);
+  node("tie_break_links", 560, mid, 125);
+  node("project_radar", 560, mid + 65, 125);
+  pipe("verify_and_store", "embed_and_cluster", 520, mid, 560, mid - 65);
+  edge("embed_and_cluster", "tie_break_links", "M622.5 " + (mid - 45) + " v25");
+  edge("tie_break_links", "project_radar", "M622.5 " + (mid + 20) + " v25");
+  return { nodes, edges, workerCaption };
+}
+
+function createTrackerBoardCard(card, onSelectPath) {
+  const path = card.sourcePath || card.sourcePaths?.[0] || "";
+  const button = action("kanban-card", "", () => { if (path) onSelectPath?.(path); });
+  button.dataset.card = card.id;
+  button.dataset.status = card.status;
+  const label = card.title || (path ? fileName(path) : card.id);
+  button.title = [label, card.reportCount ? card.reportCount + "건 배치" : "", card.error || ""].filter(Boolean).join("\n");
+  const head = html("span", "kanban-card-head");
+  head.append(
+    html("span", "file-format", card.reportCount > 1 ? "BATCH" : card.status === "skipped" ? "SKIP" : "MSG"),
+    html("strong", "card-filename", label),
+  );
+  button.append(head);
+  if (card.headingPath) button.append(html("span", "card-section", card.headingPath + (card.itemCount != null ? " · 항목 " + card.itemCount + "건" : "")));
+  else if (card.itemCount != null) button.append(html("span", "card-section", "항목 " + card.itemCount + "건"));
+  if (card.error) button.append(html("span", "card-target", card.error));
+  const foot = html("span", "kanban-card-foot");
+  foot.append(html("span", "card-status", trackerLabels[card.status] || card.status));
+  if (card.workerSlot) foot.append(html("span", "slot-badge", "W" + card.workerSlot));
+  if (card.cached) foot.append(html("span", "conflict-badge", "캐시"));
+  if (card.durationMs != null) foot.append(html("span", "card-duration", seconds(card.durationMs)));
+  button.append(foot);
+  return button;
+}
+
+export function createTrackerPipelineDeck(hostElement, { onSelectPath } = {}) {
+  let run = freshTrackerRun(4), selected = "", diagram, drawnCount;
+  const boardColumns = new Map();
+  const viewport = html("div", "dag-viewport");
+  viewport.tabIndex = 0;
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "주간 트래커 LangGraph 진행 그래프");
+  const canvas = svg("svg", { class: "dag-canvas", role: "group", "aria-label": "추출 단계와 병렬 워커" });
+  viewport.append(canvas);
+
+  const inspector = html("section", "node-inspector-bar"), inspectorTitle = html("h4"),
+    telemetry = html("dl", "deck-telemetry");
+  inspector.setAttribute("aria-label", "단계 상세");
+  const inspectorHead = html("div", "inspector-heading");
+  inspectorHead.append(inspectorTitle);
+  inspector.append(inspectorHead, telemetry);
+
+  const boardHead = html("div", "deck-board-heading"), boardTitle = html("h3", "", "배치 칸반");
+  const filter = action("deck-filter", "", () => {
+    const old = selected;
+    selected = "";
+    render();
+    diagram?.nodes.get(old)?.g.focus();
+  });
+  filter.setAttribute("aria-label", "필터 해제");
+  boardHead.append(boardTitle, filter);
+
+  const board = html("div", "kanban-board");
+  for (const [key, label] of Object.entries(trackerColumns)) {
+    const col = html("section", "kanban-col"), head = html("header"), list = html("div", "kanban-list"),
+      count = html("span", "kanban-count"), empty = html("span", "kanban-empty", "항목 없음"),
+      more = html("span", "kanban-more");
+    col.dataset.column = key;
+    head.append(html("h4", "", label), count);
+    list.append(empty, more);
+    col.append(head, list);
+    board.append(col);
+    boardColumns.set(key, { count, list, empty, more, items: new Map() });
+  }
+  hostElement.replaceChildren(viewport, inspector, boardHead, board);
+
+  function select(key) {
+    selected = selected === key ? "" : key;
+    render();
+  }
+  function beginRun({ parallelism = 4 } = {}) {
+    run = freshTrackerRun(parallelism);
+    run.status = run.nodes.scan_and_batch.status = "running";
+    run.nodes.scan_and_batch.data.parallelism = run.parallelism;
+    selected = "";
+    render();
+  }
+  function handleEvent(eventType, event = {}) {
+    if (eventType === "start") {
+      run.id = event.runId || run.id;
+      if (event.parallelism) run.parallelism = trackerLaneCount(event.parallelism);
+      run.status = "running";
+    } else if (eventType === "node_start" && event.node && run.nodes[event.node]) {
+      run.current = event.node;
+      run.nodes[event.node].status = "running";
+      Object.assign(run.nodes[event.node].data, event);
+    } else if (eventType === "node_end" && event.node && run.nodes[event.node]) {
+      run.nodes[event.node].status = event.status || "done";
+      Object.assign(run.nodes[event.node].data, event);
+      if (event.node === "scan_and_batch") {
+        for (const unit of event.units || []) {
+          if (unit.unitId && !run.cards.has(unit.unitId)) {
+            run.cards.set(unit.unitId, {
+              id: unit.unitId,
+              unitId: unit.unitId,
+              sourcePath: unit.sourcePath || "",
+              title: unit.title || fileName(unit.sourcePath || unit.unitId),
+              headingPath: unit.headingPath || "",
+              status: "queued",
+            });
+          }
+        }
+      } else if (event.node === "project_radar") {
+        for (const card of run.cards.values()) {
+          if (card.status === "verifying") card.status = "done";
+        }
+      }
+    } else if (eventType === "unit_started" && event.unitId) {
+      const prev = run.cards.get(event.unitId) || {};
+      run.cards.set(event.unitId, {
+        ...prev,
+        id: event.unitId,
+        unitId: event.unitId,
+        title: event.title || prev.title || event.unitId,
+        sourcePath: event.sourcePath || prev.sourcePath || "",
+        headingPath: event.headingPath || prev.headingPath || "",
+        workerSlot: event.workerSlot || 1,
+        status: "extracting",
+      });
+    } else if (eventType === "unit_done" && event.unitId) {
+      const card = run.cards.get(event.unitId) || { id: event.unitId, unitId: event.unitId, title: event.title || event.unitId, sourcePath: event.sourcePath || "" };
+      Object.assign(card, {
+        title: event.title || card.title,
+        sourcePath: event.sourcePath || card.sourcePath,
+        headingPath: event.headingPath || card.headingPath || "",
+        workerSlot: event.workerSlot ?? card.workerSlot,
+        durationMs: event.durationMs,
+        itemCount: event.itemCount,
+        cached: Boolean(event.cached),
+        status: event.action === "empty_skip" ? "skipped" : (run.nodes.project_radar.status === "done" ? "done" : "verifying"),
+      });
+      run.cards.set(event.unitId, card);
+    } else if (eventType === "unit_failed" && event.unitId) {
+      const card = run.cards.get(event.unitId) || { id: event.unitId, unitId: event.unitId, title: event.title || event.unitId };
+      Object.assign(card, {
+        workerSlot: event.workerSlot ?? card.workerSlot,
+        durationMs: event.durationMs,
+        error: event.error || "추출 실패",
+        status: "failed",
+      });
+      run.cards.set(event.unitId, card);
+    } else if (eventType === "done") {
+      run.status = event.cancelled ? "cancelled" : "done";
+      run.llmUsage = event.llmUsage || null;
+      for (const node of Object.values(run.nodes)) {
+        if (node.status === "running") node.status = event.cancelled ? "cancelled" : "done";
+      }
+      for (const card of run.cards.values()) {
+        if (card.status === "verifying" || card.status === "extracting") {
+          card.status = event.cancelled ? "cancelled" : "done";
+        }
+      }
+    } else if (eventType === "error") {
+      run.status = "failed";
+      const cur = run.nodes[run.current];
+      if (cur) {
+        cur.status = "failed";
+        cur.data.error = event.error || event.message || "오류";
+      }
+    }
+    render();
+  }
+
+  function projection() {
+    const workers = new Map();
+    for (let n = 1; n <= run.parallelism; n++) {
+      workers.set(workerKey(n), { slot: n, status: "idle", active: null, processed: 0, units: [] });
+    }
+    for (const card of run.cards.values()) {
+      const lane = card.workerSlot && workers.get(workerKey(card.workerSlot));
+      if (!lane) continue;
+      lane.units.push(card.id);
+      if (card.status === "extracting") {
+        lane.status = "running";
+        lane.active = card;
+      } else {
+        lane.processed += 1;
+        if (lane.status === "idle") lane.status = card.status === "failed" ? "failed" : "done";
+      }
+    }
+    const buckets = { queued: [], extracting: [], verifying: [], done: [] };
+    for (const card of run.cards.values()) {
+      if (selected) {
+        if (selected.startsWith("worker-") && workerKey(card.workerSlot) !== selected) continue;
+      }
+      buckets[trackerColumnOf(card.status)].push(card);
+    }
+    return { workers, buckets };
+  }
+
+  function drawDiagram(view) {
+    if (!diagram || drawnCount !== run.parallelism) {
+      diagram = buildTrackerDiagram(canvas, run.parallelism, select);
+      drawnCount = run.parallelism;
+    }
+    setText(diagram.workerCaption, "병렬 배치 추출 · " + run.parallelism + "개 워커");
+    for (const [key, item] of diagram.nodes) {
+      const lane = view.workers.get(key);
+      const status = lane ? lane.status : run.nodes[key].status;
+      const detail = lane
+        ? (lane.active ? lane.active.title : lane.processed ? lane.processed + "배치 완료" : "대기")
+        : trackerStageDetail(key, run);
+      item.g.setAttribute("data-status", status);
+      item.g.setAttribute("aria-pressed", String(selected === key));
+      item.g.classList.toggle("selected", selected === key);
+      if (lane) setText(item.stats, lane.processed ? lane.processed + "건" : "");
+      setText(item.detail, detail);
+      setText(item.title, (lane ? "워커 " + lane.slot : trackerStages[key]) + " · " + detail);
+    }
+    for (const edge of diagram.edges) {
+      const fromLane = view.workers.get(edge.from);
+      const toLane = view.workers.get(edge.to);
+      const fromStatus = fromLane ? fromLane.status : run.nodes[edge.from]?.status;
+      const toStatus = toLane ? toLane.status : run.nodes[edge.to]?.status;
+      edge.line.setAttribute("data-state",
+        toStatus === "running" || fromStatus === "running" ? "active" :
+        fromStatus === "done" ? "done" : "idle");
+    }
+  }
+
+  function drawInspector(view) {
+    const key = selected || run.current;
+    const lane = view.workers.get(key);
+    setText(inspectorTitle, (lane ? "워커 " + lane.slot : trackerStages[key]) + " · " + (trackerLabels[lane ? lane.status : run.nodes[key].status] || ""));
+    filter.hidden = !selected;
+    if (selected) setText(filter, "필터: " + (lane ? "W" + lane.slot : trackerStages[selected]) + " ✕");
+    const fields = [];
+    if (lane) {
+      fields.push(["처리 배치", lane.processed + "건"]);
+      for (const id of lane.units) {
+        const c = run.cards.get(id);
+        fields.push([c.title || id, [trackerLabels[c.status], c.reportCount > 1 ? c.reportCount + "건" : "", c.durationMs == null ? "" : seconds(c.durationMs), c.error].filter(Boolean).join(" · ")]);
+      }
+    } else {
+      const data = run.nodes[key].data;
+      for (const [fKey, fLabel] of Object.entries(trackerFieldLabels)) {
+        const val = data[fKey];
+        if (val != null && (!Array.isArray(val) || val.length)) {
+          fields.push([fLabel, fKey === "durationMs" ? seconds(val) : displayValue(val)]);
+        }
+      }
+      if (run.llmUsage && key === "project_radar") {
+        const u = run.llmUsage;
+        fields.push(["토큰 사용", (u.totalTokens || 0) + " tok (캐시 " + Math.round((u.cacheHitRate || 0) * 100) + "%)"]);
+      }
+      if (!fields.length) fields.push(["상태", trackerStageDetail(key, run)]);
+    }
+    telemetry.replaceChildren(...fields.flatMap(([l, v]) => [html("dt", "", l), html("dd", "", v)]));
+  }
+
+  function drawColumn(col, cards) {
+    setText(col.count, String(cards.length));
+    col.empty.hidden = Boolean(cards.length);
+    col.more.hidden = cards.length <= 60;
+    if (!col.more.hidden) setText(col.more, "+" + (cards.length - 60) + "개 더 있음");
+    const visible = cards.slice(0, 60), keep = new Set(visible.map(c => c.id));
+    for (const [id, entry] of col.items) {
+      if (!keep.has(id)) { entry.el.remove(); col.items.delete(id); }
+    }
+    let next = col.more;
+    for (let i = visible.length - 1; i >= 0; i--) {
+      const card = visible[i], old = col.items.get(card.id), signature = JSON.stringify(card);
+      let button = old?.el;
+      if (signature !== old?.signature) {
+        const focused = button && button === document.activeElement;
+        button?.remove();
+        button = createTrackerBoardCard(card, onSelectPath);
+        col.items.set(card.id, { el: button, signature });
+        col.list.insertBefore(button, next);
+        if (focused) button.focus({ preventScroll: true });
+      } else if (button.nextSibling !== next) col.list.insertBefore(button, next);
+      next = button;
+    }
+  }
+
+  function render() {
+    const view = projection();
+    drawDiagram(view);
+    drawInspector(view);
+    for (const [key, col] of boardColumns) drawColumn(col, view.buckets[key]);
+  }
+
+  function getSnapshot() {
+    const view = projection();
+    return {
+      runId: run.id,
+      status: run.status,
+      parallelism: run.parallelism,
+      current: run.current,
+      stages: Object.fromEntries(Object.entries(run.nodes).map(([k, v]) => [k, v.status])),
+      workers: [...view.workers.values()].map(w => ({ slot: w.slot, status: w.status, processed: w.processed })),
+      buckets: Object.fromEntries(Object.entries(view.buckets).map(([k, v]) => [k, v.length])),
+    };
+  }
+
+  render();
+  return { beginRun, handleEvent, getSnapshot };
+}
+

@@ -1539,6 +1539,28 @@ body {
   .msg-loom .loom-canvas { height: 156px; }
   .raw-folder-group .source-row { margin-inline-start: 8px; }
 }
+.tracker-deck-panel {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-elevated, var(--surface));
+  overflow: hidden;
+}
+.tracker-deck-panel > summary {
+  cursor: pointer;
+  padding: 8px 12px;
+  font-size: var(--meta);
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+.tracker-deck-panel[open] > summary {
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+}
+.tracker-deck-host {
+  padding: 10px 12px 12px;
+}
 @media (prefers-reduced-motion: reduce) {
   .msg-body.is-streaming > :last-child::after { content: none; }
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }

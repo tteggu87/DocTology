@@ -16,7 +16,9 @@ from studio.core.weekly_tracker import (
     _date_bounds,
     build_followup_draft,
     discover_tracker_folders,
+    get_tracker_alibis,
     get_tracker_state,
+    invalidate_tracker_folder_cache,
     set_tracker_source_excluded,
     sync_tracker,
     validate_tracker_path,
@@ -113,7 +115,7 @@ def _query_bool(value: str, key: str) -> bool:
 
 
 def handle_tracker_get(handler: Any, app: StudioServerApp, route: str, query_string: str) -> bool:
-    if route not in {_PREFIX + "folders", _PREFIX + "state"}:
+    if route not in {_PREFIX + "folders", _PREFIX + "state", _PREFIX + "alibis"}:
         return False
     if not _wiki_access(handler, app):
         return True
@@ -128,8 +130,19 @@ def handle_tracker_get(handler: Any, app: StudioServerApp, route: str, query_str
     try:
         if route.endswith("/folders"):
             payload = {"folders": discover_tracker_folders(app.workspace_root)}
+        elif route.endswith("/alibis"):
+            raw_ids = query.get("ids")
+            item_ids = _query_departments(raw_ids) if raw_ids is not None else None
+            payload = get_tracker_alibis(
+                app.workspace_root,
+                app.tracker_store,
+                item_ids=item_ids,
+                retrieval=app.retrieval,
+                source_inventory=app.tracker_source_inventory,
+            )
         else:
             options = {key: values[0] for key, values in query.items()}
+            include_alibi = _query_bool(options.get("includeAlibi", "true"), "includeAlibi")
             payload = get_tracker_state(
                 app.workspace_root,
                 app.tracker_store,
@@ -142,6 +155,7 @@ def handle_tracker_get(handler: Any, app: StudioServerApp, route: str, query_str
                 include_deleted=_query_bool(options.get("includeDeleted", ""), "includeDeleted"),
                 retrieval=app.retrieval,
                 source_inventory=app.tracker_source_inventory,
+                include_alibi=include_alibi,
             )
         handler._send_json(payload)
     except (OSError, ValueError) as exc:
@@ -157,6 +171,9 @@ def _stream_sync(handler: Any, app: StudioServerApp, body: dict[str, Any]) -> No
     if source_path:
         validate_tracker_path(app.workspace_root, source_path)
     force = _bool_option(body, "forceReprocess", default=False)
+    raw_parallelism = body.get("parallelism", 4)
+    if isinstance(raw_parallelism, bool) or not isinstance(raw_parallelism, int) or not (1 <= raw_parallelism <= 8):
+        raise ValueError("parallelism must be an integer between 1 and 8")
     store = app.tracker_store
     cancel_event = _DisconnectCancelEvent(handler)
     run_id = app.tracker_sync.begin(cancel_event)
@@ -164,16 +181,27 @@ def _stream_sync(handler: Any, app: StudioServerApp, body: dict[str, Any]) -> No
         handler._send_json({"error": "Weekly Tracker already has an active sync"}, code=409)
         return
 
-    def progress(data: dict[str, Any]) -> None:
-        if not handler._send_sse_event("progress", {**data, "runId": run_id}):
+    sse_lock = threading.Lock()
+
+    def send_sse(event_type: str, payload: dict[str, Any]) -> bool:
+        with sse_lock:
+            ok = handler._send_sse_event(event_type, {**payload, "runId": run_id})
+        if not ok:
             cancel_event.set()
+        return ok
+
+    def progress(data: dict[str, Any]) -> None:
+        send_sse("progress", data)
+
+    def on_event(event_type: str, data: dict[str, Any]) -> None:
+        send_sse(event_type, data)
 
     try:
         try:
             handler._start_sse()
         except (ConnectionError, TimeoutError):
             return
-        if not handler._send_sse_event("start", {"runId": run_id}):
+        if not send_sse("start", {"parallelism": raw_parallelism}):
             return
         try:
             data = sync_tracker(
@@ -184,8 +212,11 @@ def _stream_sync(handler: Any, app: StudioServerApp, body: dict[str, Any]) -> No
                 date_to=date_to,
                 force_reprocess=force,
                 source_path=source_path,
+                parallelism=raw_parallelism,
+                run_id=run_id,
                 cancel_check=cancel_event.is_set,
                 on_progress=progress,
+                on_event=on_event,
             )
             if not data["cancelled"]:
                 invalidate_tracker_alibis(store)
@@ -196,7 +227,7 @@ def _stream_sync(handler: Any, app: StudioServerApp, body: dict[str, Any]) -> No
     finally:
         app.tracker_sync.finish(run_id)
         handler.close_connection = True
-    handler._send_sse_event(event_type, {**data, "runId": run_id})
+    send_sse(event_type, data)
 
 
 def _write_tracker(
@@ -213,6 +244,8 @@ def _write_tracker(
                 for path in folders
             ]
         config = store.save_tracker_config(root, patch)
+        app.tracker_source_inventory.invalidate()
+        invalidate_tracker_folder_cache()
         return {"config": {field: config[column] for column, field in _CONFIG_KEYS.items()}}
     if action == "items/merge":
         target_id = _string(body, "targetId")
@@ -232,6 +265,7 @@ def _write_tracker(
         if not isinstance(excluded, bool):
             raise ValueError("excluded must be a boolean")
         set_tracker_source_excluded(app.workspace_root, store, source_path, excluded)
+        app.tracker_source_inventory.invalidate()
         return {"ok": True, "sourcePath": source_path, "excluded": excluded}
     if action == "purge":
         source_path = _string(body, "sourcePath", optional=True)
@@ -246,6 +280,7 @@ def _write_tracker(
             date_to=_string(body, "dateTo", optional=True),
             reset_all=_bool_option(body, "resetAll", default=False),
         )
+        app.tracker_source_inventory.invalidate()
         return {"ok": True, **result}
     item_ids = _strings(body["itemIds"], "itemIds") if "itemIds" in body else None
     departments = _strings(body["departments"], "departments") if "departments" in body else None

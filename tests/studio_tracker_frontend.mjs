@@ -31,6 +31,25 @@ class Node {
   get classes() { return this.className.split(/\s+/).filter(Boolean); }
   get childElementCount() { return this.children.length; }
   get firstElementChild() { return this.children[0]; }
+  get nextSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return i >= 0 ? this.parentElement.children[i + 1] ?? null : null;
+  }
+  remove() {
+    if (!this.parentElement) return;
+    const i = this.parentElement.children.indexOf(this);
+    if (i >= 0) this.parentElement.children.splice(i, 1);
+    this.parentElement = null;
+  }
+  insertBefore(node, ref) {
+    node.remove?.();
+    node.parentElement = this;
+    const i = ref ? this.children.indexOf(ref) : -1;
+    if (i >= 0) this.children.splice(i, 0, node);
+    else this.children.push(node);
+    return node;
+  }
   append(...nodes) {
     for (const node of nodes.flatMap(node => node.tag === "fragment" ? node.children : [node])) {
       node.parentElement = this;
@@ -189,7 +208,15 @@ const controller = createTrackerController({
     assert.equal(url.searchParams.get("expectedRoot"), state.workspaceRoot);
     assert.equal(headers["X-Studio-Token"], state.token);
     if (url.pathname.endsWith("/folders")) return { folders: [{ path: config.sourceFolders[0], fileCount: 2 }] };
+    if (url.pathname.endsWith("/alibis")) {
+      const requested = (url.searchParams.get("ids") || "").split(",").filter(Boolean);
+      return {
+        revision: 1,
+        alibis: Object.fromEntries(requested.map(id => [id, { status: "silent", count: 0, hits: [] }])),
+      };
+    }
     assert.equal(url.pathname, "/api/v2/tracker/state");
+    assert.equal(url.searchParams.get("includeAlibi"), "false");
     const params = url.searchParams;
     requests.push(params);
     const from = params.get("from") || (params.get("preset") === "all" ? "2026-07-01" : "2026-11-23");
@@ -395,7 +422,7 @@ assert.equal(streamCalls[0].path, "/api/v2/tracker/sync/stream");
 assert.equal(streamCalls[0].options.method, "POST");
 assert.equal(streamCalls[0].options.headers["X-Studio-Token"], state.token);
 assert.deepEqual(JSON.parse(streamCalls[0].options.body), {
-  dateFrom: "2026-11-01", dateTo: "2026-12-17", forceReprocess: true, expectedRoot: state.workspaceRoot,
+  dateFrom: "2026-11-01", dateTo: "2026-12-17", forceReprocess: true, parallelism: 4, expectedRoot: state.workspaceRoot,
 });
 assert.deepEqual(posts.at(-1), { path: "/api/v2/tracker/sync/cancel", body: { runId: "run-1" } });
 await new Promise(resolve => setImmediate(resolve));
@@ -448,5 +475,45 @@ const sameMonthTail = sameMonth.querySelector(".tracker-tail");
 assert.equal(Number(sameMonthTail.getAttribute("x1")), december);
 assert.ok(Number(sameMonthTail.getAttribute("x2")) > december);
 assert.deepEqual(errors, []);
+
+const { createTrackerPipelineDeck } = await import("../studio/web/pipeline_deck.js");
+const deckHost = document.createElement("div");
+const deck = createTrackerPipelineDeck(deckHost, { onSelectPath: () => {} });
+deck.beginRun({ parallelism: 3 });
+deck.handleEvent("start", { runId: "trk-1", parallelism: 3 });
+deck.handleEvent("node_end", {
+  node: "scan_and_batch",
+  sourceCount: 3,
+  activeSourceCount: 3,
+  emptySkipped: 1,
+  batchCount: 1,
+  units: [
+    { unitId: "raw/outlook/a.md", sourcePath: "raw/outlook/a.md", title: "A 보고서", headingPath: "품질" },
+    { unitId: "raw/outlook/b.md", sourcePath: "raw/outlook/b.md", title: "B 보고서", headingPath: "설비" },
+    { unitId: "raw/outlook/empty.md", sourcePath: "raw/outlook/empty.md", title: "빈 보고서", headingPath: "품질" },
+  ],
+});
+deck.handleEvent("unit_done", { unitId: "raw/outlook/empty.md", sourcePath: "raw/outlook/empty.md", action: "empty_skip", itemCount: 0, durationMs: 0 });
+deck.handleEvent("unit_started", { unitId: "raw/outlook/a.md", sourcePath: "raw/outlook/a.md", title: "A 보고서", workerSlot: 1 });
+deck.handleEvent("unit_started", { unitId: "raw/outlook/b.md", sourcePath: "raw/outlook/b.md", title: "B 보고서", workerSlot: 2 });
+let snap = deck.getSnapshot();
+assert.equal(snap.parallelism, 3);
+assert.equal(snap.buckets.queued, 1);
+assert.equal(snap.buckets.extracting, 2);
+deck.handleEvent("unit_done", { unitId: "raw/outlook/a.md", sourcePath: "raw/outlook/a.md", workerSlot: 1, itemCount: 4, durationMs: 1200 });
+deck.handleEvent("unit_failed", { unitId: "raw/outlook/b.md", sourcePath: "raw/outlook/b.md", workerSlot: 2, error: "timeout", durationMs: 800 });
+deck.handleEvent("node_end", { node: "verify_and_store", completed: 2, failedCount: 1, durationMs: 5 });
+deck.handleEvent("node_end", { node: "embed_and_cluster", totalTitles: 4, cachedVectors: 3, embeddedVectors: 1, pairCount: 1, durationMs: 12 });
+deck.handleEvent("node_end", { node: "tie_break_links", pairCount: 1, linkedPairs: 1, durationMs: 250 });
+deck.handleEvent("node_end", { node: "project_radar", itemCount: 3, durationMs: 8 });
+deck.handleEvent("done", { completed: 2, total: 3, cancelled: false, llmUsage: { totalTokens: 1200, cacheHitRate: 0.75 } });
+snap = deck.getSnapshot();
+assert.equal(snap.status, "done");
+assert.equal(snap.stages.scan_and_batch, "done");
+assert.equal(snap.stages.project_radar, "done");
+assert.equal(snap.buckets.queued, 1);
+assert.equal(snap.buckets.done, 2);
+assert.equal(snap.workers[0].processed, 1);
+assert.equal(snap.workers[1].processed, 1);
 
 console.log("Studio weekly tracker frontend and CSP checks passed");

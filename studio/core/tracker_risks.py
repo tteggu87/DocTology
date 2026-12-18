@@ -180,25 +180,33 @@ class TrackerAlibiSearch:
         self.folders = tuple(folder.rstrip("/") for folder in folders)
         self.retrieval = retrieval if retrieval is not None else UnifiedRetrieval(self.root, mode="wiki")
         self.inventory = None
+        self._inv_lock = Lock()
         with _cache_lock:
             self.cache = _alibi_caches.get(store)
             if self.cache is None:
                 self.cache = _alibi_caches[store] = _AlibiCache()
+
+    def _ensure_inventory(self):
+        if self.inventory is not None:
+            return self.inventory
+        with self._inv_lock:
+            if self.inventory is None:
+                paths = {
+                    path: candidate for path, candidate in self.retrieval.inventory().items()
+                    if path.startswith(("raw/", "wiki/")) and not _in_weekly_folder(path, self.folders)
+                }
+                self.inventory = DocumentInventory(self.retrieval, paths)
+            return self.inventory
 
     def lookup(self, item_id, title, owner, last_seen, last_received_at=""):
         return self.cache.search(str(self.root), self.revision, item_id, (last_seen, last_received_at),
                                  lambda: self._search(title, owner, last_seen, _received_instant(last_received_at)))
 
     def _search(self, title, owner, last_seen, last_received_at):
-        if self.inventory is None:
-            paths = {
-                path: candidate for path, candidate in self.retrieval.inventory().items()
-                if path.startswith(("raw/", "wiki/")) and not _in_weekly_folder(path, self.folders)
-            }
-            self.inventory = DocumentInventory(self.retrieval, paths)
+        inventory = self._ensure_inventory()
         query = " ".join((title, owner)).strip()
         result = self.retrieval.search(query, lexical_only=False, limit=_ALIBI_CANDIDATE_POOL,
-                                       max_scan_files=_ALIBI_MAX_SCAN_FILES, inventory=self.inventory)
+                                       max_scan_files=_ALIBI_MAX_SCAN_FILES, inventory=inventory)
         # Retrieval can match query terms independently. Require title overlap
         # on lexical-only hits, while requiring a score floor on semantic/hybrid hits.
         terms = {word for word in _WORDS.findall(_normalized(title)) if len(word) >= 2}
@@ -206,11 +214,11 @@ class TrackerAlibiSearch:
         hits = []
         for candidate in result.candidates[:_ALIBI_CANDIDATE_POOL]:
             path = candidate.path
-            if path not in self.inventory:
+            if path not in inventory:
                 continue
             try:
                 header = self.retrieval.read_document(path, limit=8192, resolve_links=False)
-                day, received_at = _document_date(path, header.excerpt, self.inventory[path])
+                day, received_at = _document_date(path, header.excerpt, inventory[path])
             except (OSError, ValueError, RuntimeError):
                 continue
             later = received_at > last_received_at if received_at and last_received_at else day > last_seen
