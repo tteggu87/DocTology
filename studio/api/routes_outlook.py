@@ -4,17 +4,23 @@ from __future__ import annotations
 from contextlib import nullcontext
 from itertools import chain
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from studio.api.intake import _bool_option, _intake_segment, _refresh_after_intake
 from studio.core.outlook_mail import (
     EmailMessage,
     ExportResult,
+    OutlookMailService,
+    _check_output_dir,
+    _check_output_path,
     _dedup_key_for,
     dedupe_folder_paths,
     export_messages_to_raw,
     load_destination_index,
+    load_destination_index_with_stamps,
     load_workspace_outlook_index,
+    load_workspace_outlook_indexes,
     target_subdir_for_folder,
 )
 from studio.core.retrieval import WikiBootstrapBinding
@@ -263,7 +269,14 @@ def _export_batches(
                         grouped.setdefault(destinations[actual][0], []).append((actual, None))
 
             parent_index_cache: dict[Path, set[str]] = {}
-            workspace_skip_keys = set(load_workspace_outlook_index(root / "raw" / "outlook")) if grouped else set()
+            by_dir_indexes: dict[Path, tuple[dict[str, str], dict[str, list[int]]]] = {}
+            workspace_skip_keys: set[str] = set()
+            if grouped:
+                def _load_batch_indexes() -> tuple[dict[Path, tuple[dict[str, str], dict[str, list[int]]]], set[str]]:
+                    loaded_by_dir, merged = load_workspace_outlook_indexes(root / "raw" / "outlook")
+                    return loaded_by_dir, set(merged)
+
+                by_dir_indexes, workspace_skip_keys = app.get_outlook_batch_indexes(batch_id, _load_batch_indexes)
 
             def legacy_parent_keys(paths_in_group: Iterable[str], dest_dir: Path) -> set[str]:
                 if override:
@@ -280,9 +293,14 @@ def _export_batches(
                         except ValueError:
                             continue
                         resolved_anc = anc_dir.resolve()
-                        if resolved_anc in seen_dirs or not anc_dir.exists():
+                        if resolved_anc in seen_dirs:
                             continue
                         seen_dirs.add(resolved_anc)
+                        if resolved_anc in by_dir_indexes:
+                            keys.update(by_dir_indexes[resolved_anc][0])
+                            continue
+                        if not anc_dir.exists():
+                            continue
                         if resolved_anc not in parent_index_cache:
                             try:
                                 parent_index_cache[resolved_anc] = set(load_destination_index(anc_dir))
@@ -292,34 +310,53 @@ def _export_batches(
                 return keys
 
             def export_group(dest_dir: Path, selections: list[tuple[str, dict | None]]) -> None:
-                index = load_destination_index(dest_dir)
+                resolved_dest = dest_dir.resolve()
+                cached_dest = by_dir_indexes.get(resolved_dest)
+                if cached_dest is not None:
+                    index, dest_stamps = cached_dest
+                else:
+                    index, dest_stamps = load_destination_index_with_stamps(dest_dir)
+                    by_dir_indexes[resolved_dest] = (index, dest_stamps)
                 skip_keys = (
                     set(index)
                     | workspace_skip_keys
                     | legacy_parent_keys((path for path, _ in selections), dest_dir)
                 )
-                options = {
+                options: dict[str, Any] = {
                     "save_images": save_images,
                     "min_image_bytes": min_img,
                     "skip_dedup_keys": skip_keys,
                     "cancel_check": cancel_event.is_set,
                 }
+                if save_images and isinstance(svc, OutlookMailService):
+                    _check_output_dir(dest_dir)
+                    assets_dir = dest_dir / "assets"
+                    _check_output_path(assets_dir, directory=True)
+                    options["asset_staging_dir"] = assets_dir
                 pre_skipped = 0
                 current = dict.fromkeys((*count_fields, "processed"), 0)
                 fetch_errors: list[dict] = []
+                progress_lock = threading.Lock()
 
                 def progress(info: dict) -> None:
-                    current.update(info)
-                    emit_progress({
-                        **info, **{field: totals[field] + info[field] for field in count_fields},
-                        "processed": totals["scanned"] + info["processed"] + pre_skipped,
-                        "skipped": totals["skipped"] + info["skipped"] + pre_skipped,
-                    })
+                    with progress_lock:
+                        current.update(info)
+                        emit_progress({
+                            **info, **{field: totals[field] + info[field] for field in count_fields},
+                            "processed": totals["scanned"] + info["processed"] + pre_skipped,
+                            "skipped": totals["skipped"] + info["skipped"] + pre_skipped,
+                        })
 
                 def skip(_entry_id: str, _store_id: str) -> None:
                     nonlocal pre_skipped
-                    pre_skipped += 1
-                    progress({**current, "status": "skipped", "subject": ""})
+                    with progress_lock:
+                        pre_skipped += 1
+                        snapshot = {**current, "status": "skipped", "subject": ""}
+                        emit_progress({
+                            **snapshot, **{field: totals[field] + snapshot[field] for field in count_fields},
+                            "processed": totals["scanned"] + snapshot["processed"] + pre_skipped,
+                            "skipped": totals["skipped"] + snapshot["skipped"] + pre_skipped,
+                        })
 
                 def messages() -> Iterator[EmailMessage]:
                     pending: dict[str, list[dict]] = {}
@@ -382,7 +419,9 @@ def _export_batches(
                                 found.update((msg.entry_id, msg.dedup_key))
                                 yield msg
                         except (OSError, RuntimeError, ValueError) as exc:
-                            if len(requested_paths) == 1 and not current["processed"] and not pre_skipped:
+                            with progress_lock:
+                                processed_so_far = current["processed"] + pre_skipped
+                            if len(requested_paths) == 1 and not processed_so_far:
                                 raise
                             fetch_errors.append({"folder": path, "error": str(exc)})
                             continue
@@ -399,8 +438,10 @@ def _export_batches(
                 result = export_messages_to_raw(
                     messages(), dest_dir, save_images=save_images, min_image_bytes=min_img,
                     enable_ocr=enable_ocr, ocr_fn=ocr_fn,
-                    on_progress=progress, existing_index=index, extra_skip_keys=workspace_skip_keys,
+                    on_progress=progress, existing_index=index, existing_stamps=dest_stamps,
+                    extra_skip_keys=workspace_skip_keys,
                     cancel_check=cancel_event.is_set,
+                    workers=4,
                 ).to_dict()
                 for field in count_fields:
                     totals[field] += result[field]
@@ -429,7 +470,8 @@ def _export_batches(
             raise
     finally:
         totals["cancelled"], refresh_count = app.end_outlook_export(
-            cancel_event, batch_id=batch_id, exported=totals["exported"], skip_refresh=skip_refresh,
+            cancel_event, batch_id=batch_id, exported=totals["exported"],
+            skip_refresh=skip_refresh, failed=error is not None,
         )
         if totals["exported"]:
             app.invalidate_raw_board_cache()

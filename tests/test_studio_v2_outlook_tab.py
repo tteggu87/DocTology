@@ -846,8 +846,20 @@ class TestStudioV2OutlookTab(unittest.TestCase):
 
     def test_outlook_export_cancel_endpoint_stops_stream_and_preserves_saved_files(self) -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)
+        import time
+
+        class _SlowCancelMailItem(_FakeMailItem):
+            @property
+            def HTMLBody(self) -> str:
+                time.sleep(0.04)
+                return self._html_body
+
+            @HTMLBody.setter
+            def HTMLBody(self, value: str) -> None:
+                self._html_body = value
+
         items = [
-            _FakeMailItem(
+            _SlowCancelMailItem(
                 entry_id=f"CAN-{i}",
                 store_id="STORE-CAN",
                 subject=f"대량 메일 {i}",
@@ -922,6 +934,85 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertFalse(res2["cancelled"])
             self.assertEqual((res2["exported"], res2["skipped"]), (6 - saved_count, saved_count))
+
+    def test_chunked_batch_reuses_workspace_index_and_shares_ex_smtp_cache(self) -> None:
+        now = datetime.now(timezone.utc)
+        items = []
+        from studio.core.outlook_mail import PR_INTERNET_MESSAGE_ID, PR_SENDER_SMTP_ADDRESS
+
+        smtp_calls = 0
+        for idx in range(4):
+            item = _FakeMailItem(
+                entry_id=f"CHK-{idx}",
+                store_id="STORE-CHK",
+                subject=f"청크 메일 {idx}",
+                sender_email="/O=CORP/CN=SHARED-SENDER",
+                received=now - timedelta(minutes=idx),
+                text_body=f"청크 본문 {idx}",
+                internet_message_id=f"<CHK-{idx}@company.com>",
+            )
+            item.SenderEmailType = "EX"
+
+            def _make_getter(i: int):
+                def _get(tag: str):
+                    nonlocal smtp_calls
+                    if tag == PR_SENDER_SMTP_ADDRESS:
+                        smtp_calls += 1
+                        return "shared@company.com"
+                    if tag == PR_INTERNET_MESSAGE_ID:
+                        return f"<CHK-{i}@company.com>"
+                    raise KeyError(tag)
+                return _get
+
+            accessor = Mock(spec=["GetProperty"])
+            accessor.GetProperty = Mock(side_effect=_make_getter(idx))
+            item.PropertyAccessor = accessor
+            items.append(item)
+        inbox = _FakeFolder("받은 편지함", store_id="STORE-CHK", items=items)
+        store = _FakeFolder("user@company.com", store_id="STORE-CHK", subfolders=[inbox])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            (root / "wiki" / "index.md").write_text("# Index\n", encoding="utf-8")
+            app, base, _ = self._start_server(root, mode="wiki", outlook_app=_FakeOutlookApp([store]))
+
+            refs = [
+                {
+                    "entryId": f"CHK-{idx}",
+                    "storeId": "STORE-CHK",
+                    "folderPath": "user@company.com/받은 편지함",
+                    "dedupKey": f"sha256:{idx:064x}",
+                }
+                for idx in range(4)
+            ]
+            from studio.api import routes_outlook as routes_mod
+
+            real_loader = routes_mod.load_workspace_outlook_indexes
+            with patch.object(routes_mod, "load_workspace_outlook_indexes", side_effect=real_loader) as spy_loader:
+                code1, res1 = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                    "items": refs[:2],
+                    "saveImages": False,
+                    "skipRefresh": True,
+                    "batchId": "batch-chunk-cache-1",
+                    "expectedRoot": str(app.workspace_root),
+                })
+                code2, res2 = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                    "items": refs[2:],
+                    "saveImages": False,
+                    "skipRefresh": False,
+                    "batchId": "batch-chunk-cache-1",
+                    "expectedRoot": str(app.workspace_root),
+                })
+            self.assertEqual((code1, code2), (200, 200))
+            self.assertEqual((res1["exported"], res2["exported"]), (2, 2))
+            # Workspace index scanned only once across both 500-style chunks of the same batchId.
+            spy_loader.assert_called_once()
+            # Batch cache cleared after final chunk.
+            self.assertNotIn("batch-chunk-cache-1", app._outlook_batch_indexes)
+            # EX SMTP cache shared across both chunks -> PR_SENDER_SMTP_ADDRESS queried only on first item!
+            self.assertEqual(app._outlook_ex_smtp_cache.get("/O=CORP/CN=SHARED-SENDER"), "shared@company.com")
+            self.assertEqual(smtp_calls, 1)
 
 
 if __name__ == "__main__":

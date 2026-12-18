@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import stat
 import sys
@@ -31,6 +32,7 @@ import threading
 from time import perf_counter
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import unquote
+from uuid import uuid4
 
 # MAPI constants & property tags (Classic Outlook Object Model)
 OL_CLASS_MAIL = 43
@@ -50,6 +52,30 @@ PR_SENDER_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x5D01001F"
 PR_SENDER_EMAIL_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x0C1F001F"
 PR_SENDER_ADDRTYPE = "http://schemas.microsoft.com/mapi/proptag/0x0C1E001F"
 PR_INTERNET_MESSAGE_ID = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"
+PR_SUBJECT = "http://schemas.microsoft.com/mapi/proptag/0x0037001F"
+PR_SENDER_NAME = "http://schemas.microsoft.com/mapi/proptag/0x0C1A001F"
+PR_DISPLAY_TO = "http://schemas.microsoft.com/mapi/proptag/0x0E04001F"
+PR_DISPLAY_CC = "http://schemas.microsoft.com/mapi/proptag/0x0E03001F"
+PR_CONVERSATION_TOPIC = "http://schemas.microsoft.com/mapi/proptag/0x0070001F"
+
+_MAIL_META_PROPS = (
+    PR_SUBJECT,
+    PR_SENDER_NAME,
+    PR_SENDER_ADDRTYPE,
+    PR_SENDER_EMAIL_ADDRESS,
+    PR_SENDER_SMTP_ADDRESS,
+    PR_DISPLAY_TO,
+    PR_DISPLAY_CC,
+    PR_CONVERSATION_TOPIC,
+    PR_INTERNET_MESSAGE_ID,
+)
+_ATTACH_META_PROPS = (
+    PR_ATTACH_CONTENT_ID,
+    PR_ATTACH_CONTENT_LOCATION,
+    PR_ATTACH_FLAGS,
+)
+_EX_SMTP_CACHE_MAX = 10_000
+_EX_SMTP_CACHE_LOCK = threading.Lock()
 
 _PREVIEW_COLUMNS = (
     "EntryID", "Subject", "SenderName", PR_MESSAGE_DELIVERY_TIME, "MessageClass", PR_HASATTACH,
@@ -126,6 +152,7 @@ class AttachmentData:
     size: int = 0
     attach_type: int = OL_ATTACH_BY_VALUE
     content_bytes: bytes | None = None
+    staged_path: Path | None = None
 
     @property
     def suffix(self) -> str:
@@ -136,9 +163,11 @@ class AttachmentData:
         return self.suffix in IMAGE_EXTS
 
     def read_bytes(self) -> bytes:
-        if self.content_bytes is None:
-            raise ValueError(f"No attachment data: {self.filename}")
-        return self.content_bytes
+        if self.content_bytes is not None:
+            return self.content_bytes
+        if self.staged_path is not None:
+            return self.staged_path.read_bytes()
+        raise ValueError(f"No attachment data: {self.filename}")
 
 
 @dataclass(slots=True)
@@ -466,9 +495,16 @@ def _check_output_dir(directory: Path) -> None:
         _check_output_path(part, directory=True)
 
 
-def atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Write bytes atomically in the target directory with fsync + os.replace."""
-    _check_output_dir(target.parent)
+def atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    *,
+    fsync: bool = True,
+    validate_dir: bool = True,
+) -> None:
+    """Write bytes atomically in the target directory with optional fsync + os.replace."""
+    if validate_dir:
+        _check_output_dir(target.parent)
     _check_output_path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -482,7 +518,8 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
             tmp_path = Path(handle.name)
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
         os.replace(str(tmp_path), str(target))
     except BaseException:
         if tmp_path is not None:
@@ -493,8 +530,14 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
         raise
 
 
-def atomic_write_text(target: Path, text: str) -> None:
-    atomic_write_bytes(target, text.encode("utf-8"))
+def atomic_write_text(
+    target: Path,
+    text: str,
+    *,
+    fsync: bool = True,
+    validate_dir: bool = True,
+) -> None:
+    atomic_write_bytes(target, text.encode("utf-8"), fsync=fsync, validate_dir=validate_dir)
 
 
 def _yaml_quote(value: str) -> str:
@@ -519,26 +562,90 @@ def _safe_com_prop(accessor: Any, prop_tag: str, default: Any = "") -> Any:
         return default
 
 
+def _safe_com_props(accessor: Any, prop_tags: tuple[str, ...]) -> tuple[Any, ...] | None:
+    if accessor is None:
+        return None
+    try:
+        get_props = getattr(accessor, "GetProperties", None)
+        if not callable(get_props):
+            return None
+        values = get_props(list(prop_tags))
+    except Exception:
+        return None
+    if isinstance(values, (tuple, list)) and len(values) == len(prop_tags):
+        return tuple(values)
+    return None
+
+
 def _text_property(value: Any) -> str:
     # MAPI can return a numeric error in place of a missing string.
     return value.strip() if isinstance(value, str) else ""
 
 
-def _resolve_sender_email(item: Any, ex_cache: dict[str, str] | None = None) -> str:
-    sender_type = _text_property(getattr(item, "SenderEmailType", "")).upper()
-    raw_addr = _text_property(getattr(item, "SenderEmailAddress", ""))
-    if sender_type != "EX":
-        return raw_addr
+def _store_ex_cache(ex_cache: dict[str, str] | None, raw_addr: str, resolved: str) -> None:
+    if ex_cache is None or not raw_addr or not resolved:
+        return
+    with _EX_SMTP_CACHE_LOCK:
+        existing = ex_cache.get(raw_addr)
+        # Never overwrite a resolved SMTP address with an unresolved raw Exchange DN.
+        if existing and "@" in existing and "@" not in resolved:
+            return
+        if len(ex_cache) >= _EX_SMTP_CACHE_MAX and raw_addr not in ex_cache:
+            try:
+                del ex_cache[next(iter(ex_cache))]
+            except (StopIteration, KeyError):
+                pass
+        ex_cache[raw_addr] = resolved
 
-    try:
-        accessor = getattr(item, "PropertyAccessor", None)
-    except Exception:
-        accessor = None
-    smtp = _text_property(_safe_com_prop(accessor, PR_SENDER_SMTP_ADDRESS))
+
+def _resolve_sender_email(
+    item: Any,
+    ex_cache: dict[str, str] | None = None,
+    *,
+    sender_type: str | None = None,
+    raw_addr: str | None = None,
+    preloaded_smtp: str | None = None,
+) -> str:
+    resolved_type = (
+        sender_type.strip().upper()
+        if isinstance(sender_type, str) and sender_type.strip()
+        else _text_property(getattr(item, "SenderEmailType", "")).upper()
+    )
+    resolved_raw = (
+        raw_addr.strip()
+        if isinstance(raw_addr, str) and raw_addr.strip()
+        else _text_property(getattr(item, "SenderEmailAddress", ""))
+    )
+    if resolved_type != "EX":
+        return resolved_raw
+
+    # A valid per-message SMTP property already loaded via GetProperties() takes precedence at zero COM cost.
+    smtp = preloaded_smtp.strip() if isinstance(preloaded_smtp, str) else ""
     if smtp:
+        _store_ex_cache(ex_cache, resolved_raw, smtp)
         return smtp
-    if ex_cache is not None and raw_addr and raw_addr in ex_cache:
-        return ex_cache[raw_addr]
+
+    cached: str | None = None
+    if ex_cache is not None and resolved_raw:
+        with _EX_SMTP_CACHE_LOCK:
+            cached = ex_cache.get(resolved_raw)
+        if cached and "@" in cached:
+            return cached
+
+    if preloaded_smtp is None:
+        try:
+            accessor = getattr(item, "PropertyAccessor", None)
+        except Exception:
+            accessor = None
+        smtp = _text_property(_safe_com_prop(accessor, PR_SENDER_SMTP_ADDRESS))
+        if smtp:
+            _store_ex_cache(ex_cache, resolved_raw, smtp)
+            return smtp
+
+    # Avoid hammering offline GAL lookups when this EX DN already failed resolution.
+    if cached:
+        return cached
+
     sender = None
     try:
         sender = item.Sender
@@ -550,9 +657,8 @@ def _resolve_sender_email(item: Any, ex_cache: dict[str, str] | None = None) -> 
             smtp = _text_property(_safe_com_prop(sender.PropertyAccessor, PR_SMTP_ADDRESS))
         except Exception:
             pass
-    resolved = smtp or raw_addr
-    if ex_cache is not None and raw_addr:
-        ex_cache[raw_addr] = resolved
+    resolved = smtp or resolved_raw
+    _store_ex_cache(ex_cache, resolved_raw, resolved)
     return resolved
 
 
@@ -909,6 +1015,7 @@ class OutlookMailService:
         coinitialize: bool | None = None,
         app_factory: Callable[[], Any] | None = None,
         pythoncom_module: Any | None = None,
+        ex_smtp_cache: dict[str, str] | None = None,
     ) -> None:
         self._coinitialize_pref = coinitialize
         self._app_factory = app_factory
@@ -920,7 +1027,7 @@ class OutlookMailService:
         self._closed = False
         self.fetch_errors: list[dict[str, str]] = []
         self.last_preview_meta: dict[str, Any] = {}
-        self._ex_smtp_cache: dict[str, str] = {}
+        self._ex_smtp_cache: dict[str, str] = ex_smtp_cache if ex_smtp_cache is not None else {}
 
     def _check_thread(self) -> None:
         if threading.current_thread() is not self._owner_thread:
@@ -1278,6 +1385,125 @@ class OutlookMailService:
             pass
         self.fetch_errors.append(error)
 
+    def _iter_folder_messages_via_table(
+        self,
+        folder: Any,
+        path: str,
+        *,
+        cutoff_since: datetime | None,
+        cutoff_until: datetime | None,
+        limit: int | None,
+        processed: int,
+        save_images: bool,
+        min_image_bytes: int,
+        dedup_keys: set[str] | None,
+        skip_dedup_keys: set[str] | None,
+        match_extended: bool,
+        match_metadata: bool,
+        on_skip: Callable[[str, str], None] | None,
+        cancel_check: Callable[[], bool] | None,
+        temp_dir: Path | None,
+        asset_staging_dir: Path | None,
+    ) -> Iterator[EmailMessage]:
+        ns = self._ensure_connected()
+        get_item = getattr(ns, "GetItemFromID", None)
+        if not callable(getattr(folder, "GetTable", None)) or not callable(get_item):
+            raise NotImplementedError("GetTable or GetItemFromID unavailable")
+        table = _preview_table(folder)
+        sorted_desc = _sort_received(table, table=True)
+        folder_store_id = _text_property(getattr(folder, "StoreID", ""))
+        rows_iter = _table_rows(table)
+        yielded_any = False
+        for entry, subject, name, date, message_class, _has_attach, smtp, addr, _, internet_msg_id in rows_iter:
+            if cancel_check is not None and cancel_check():
+                return
+            if limit is not None and processed >= limit:
+                return
+            cls = _text_property(message_class).casefold()
+            if cls and cls != "ipm.note" and not cls.startswith("ipm.note."):
+                continue
+            received = _normalize_dt(date)
+            if sorted_desc and received is not None and cutoff_since and received < cutoff_since:
+                break
+            if not _within_cutoffs(received, cutoff_since, cutoff_until):
+                continue
+            entry_id = _text_property(entry)
+            if not entry_id:
+                continue
+            store_id = folder_store_id
+            dedup_key = _dedup_key_for(store_id, entry_id)
+            if dedup_keys is not None and not ({dedup_key, entry_id} & dedup_keys):
+                continue
+            if skip_dedup_keys:
+                quick_skip = bool({dedup_key, f"legacy:{entry_id}"} & skip_dedup_keys)
+                if not quick_skip and match_extended:
+                    raw_msgid = _text_property(internet_msg_id)
+                    if raw_msgid and len(raw_msgid) < 255:
+                        msgid_key = _message_id_key_for(raw_msgid)
+                        if msgid_key and msgid_key in skip_dedup_keys:
+                            quick_skip = True
+                    if not quick_skip and match_metadata:
+                        raw_subj = _text_property(subject) or "(제목 없음)"
+                        if len(raw_subj) < 255:
+                            sender_hint = _text_property(smtp) or _text_property(addr) or _text_property(name)
+                            meta_key = _meta_fingerprint_for(sender_hint, raw_subj, received)
+                            if meta_key and meta_key in skip_dedup_keys:
+                                quick_skip = True
+                if quick_skip:
+                    processed += 1
+                    yielded_any = True
+                    if on_skip is not None:
+                        on_skip(entry_id, store_id)
+                    continue
+            item = None
+            try:
+                item = get_item(entry_id, store_id) if store_id else get_item(entry_id)
+                if getattr(item, "Class", None) != OL_CLASS_MAIL:
+                    continue
+                actual_entry, actual_store = _item_identity(item)
+                identity = (actual_entry or entry_id, actual_store or store_id)
+                item_received = _normalize_dt(getattr(item, "ReceivedTime", None)) or received
+                if not _within_cutoffs(item_received, cutoff_since, cutoff_until):
+                    continue
+                if skip_dedup_keys and (
+                    _dedup_key_for(identity[1], identity[0]) in skip_dedup_keys
+                    or (
+                        match_extended
+                        and _matches_extended_skip(
+                            item, skip_dedup_keys, received_at=item_received,
+                            ex_smtp_cache=self._ex_smtp_cache, match_metadata=match_metadata,
+                        )
+                    )
+                ):
+                    processed += 1
+                    yielded_any = True
+                    if on_skip is not None:
+                        on_skip(*identity)
+                    continue
+                message = self._extract_mail_item(
+                    item, path, item_received,
+                    save_images=save_images, min_image_bytes=min_image_bytes,
+                    temp_dir=temp_dir, asset_staging_dir=asset_staging_dir, identity=identity,
+                )
+            except NotImplementedError:
+                if not yielded_any:
+                    raise
+                self.fetch_errors.append({"folder": path, "entryId": entry_id, "error": "GetItemFromID unavailable"})
+                continue
+            except Exception as exc:
+                if item is not None:
+                    self._record_item_error(item, path, exc)
+                else:
+                    self.fetch_errors.append({"folder": path, "entryId": entry_id, "error": str(exc)})
+                continue
+            finally:
+                del item
+            processed += 1
+            yielded_any = True
+            yield message
+            del message
+            self._ensure_connected()
+
     def iter_messages(
         self,
         folder_path: str,
@@ -1293,6 +1519,7 @@ class OutlookMailService:
         skip_dedup_keys: set[str] | None = None,
         on_skip: Callable[[str, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        asset_staging_dir: Path | None = None,
     ) -> Iterator[EmailMessage]:
         """Yield detached mail on this thread, excluding undated items only for bounded periods."""
         self._check_thread()
@@ -1302,9 +1529,42 @@ class OutlookMailService:
         processed = 0
         match_extended, match_metadata = _extended_skip_modes(skip_dedup_keys)
         with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
+            temp_path = Path(tmp)
             for folder, path in self._walk_folders(root, _normalize_folder_path(folder_path), include_subfolders):
                 if cancel_check is not None and cancel_check():
                     return
+                if limit is not None and processed >= limit:
+                    return
+                if callable(getattr(folder, "GetTable", None)) and callable(getattr(self._namespace, "GetItemFromID", None)):
+                    table_skipped = 0
+
+                    def _table_skip(entry_id: str, store_id: str) -> None:
+                        nonlocal table_skipped
+                        table_skipped += 1
+                        if on_skip is not None:
+                            on_skip(entry_id, store_id)
+
+                    table_yielded = 0
+                    try:
+                        for message in self._iter_folder_messages_via_table(
+                            folder, path,
+                            cutoff_since=cutoff_since, cutoff_until=cutoff_until,
+                            limit=limit, processed=processed,
+                            save_images=save_images, min_image_bytes=min_image_bytes,
+                            dedup_keys=dedup_keys, skip_dedup_keys=skip_dedup_keys,
+                            match_extended=match_extended, match_metadata=match_metadata,
+                            on_skip=_table_skip, cancel_check=cancel_check,
+                            temp_dir=temp_path, asset_staging_dir=asset_staging_dir,
+                        ):
+                            table_yielded += 1
+                            yield message
+                        processed += table_yielded + table_skipped
+                        if limit is not None and processed >= limit:
+                            return
+                        continue
+                    except Exception:
+                        if table_yielded or table_skipped:
+                            raise
                 items = folder.Items
                 sorted_desc = _sort_received(items)
                 for item in items:
@@ -1341,7 +1601,7 @@ class OutlookMailService:
                             continue
                         message = self._extract_mail_item(
                             item, path, received, save_images=save_images, min_image_bytes=min_image_bytes,
-                            temp_dir=Path(tmp), identity=identity,
+                            temp_dir=temp_path, asset_staging_dir=asset_staging_dir, identity=identity,
                         )
                     except Exception as exc:
                         self._record_item_error(item, path, exc)
@@ -1364,6 +1624,7 @@ class OutlookMailService:
         skip_dedup_keys: set[str] | None = None,
         on_skip: Callable[[str, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        asset_staging_dir: Path | None = None,
     ) -> Iterator[EmailMessage]:
         """Look up selected mail directly by EntryID and optional StoreID."""
         ns = self._ensure_connected()
@@ -1373,6 +1634,7 @@ class OutlookMailService:
             raise NotImplementedError("GetItemFromID unavailable")
         match_extended, match_metadata = _extended_skip_modes(skip_dedup_keys)
         with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
+            temp_path = Path(tmp)
             for ref in refs:
                 if cancel_check is not None and cancel_check():
                     return
@@ -1404,7 +1666,8 @@ class OutlookMailService:
                         continue
                     message = self._extract_mail_item(
                         item, path, received,
-                        save_images=save_images, min_image_bytes=min_image_bytes, temp_dir=Path(tmp), identity=identity,
+                        save_images=save_images, min_image_bytes=min_image_bytes,
+                        temp_dir=temp_path, asset_staging_dir=asset_staging_dir, identity=identity,
                     )
                 except NotImplementedError:
                     raise
@@ -1426,79 +1689,152 @@ class OutlookMailService:
         save_images: bool = True,
         min_image_bytes: int = 1024,
         temp_dir: Path | None = None,
+        asset_staging_dir: Path | None = None,
         identity: tuple[str, str] | None = None,
     ) -> EmailMessage:
-        if temp_dir is None and save_images:
+        if temp_dir is None and asset_staging_dir is None and save_images:
             with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
                 return self._extract_mail_item(
                     item, folder_path, received_at, save_images=save_images, min_image_bytes=min_image_bytes,
-                    temp_dir=Path(tmp), identity=identity,
+                    temp_dir=Path(tmp), asset_staging_dir=asset_staging_dir, identity=identity,
                 )
         entry_id, store_id = identity or _item_identity(item)
         attachments: list[AttachmentData] = []
         raw_attachments = getattr(item, "Attachments", None)
-        if raw_attachments is not None:
-            for idx, att in enumerate(raw_attachments):
-                att_type = int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE)
-                if att_type != OL_ATTACH_BY_VALUE:
-                    continue
-                fname = str(getattr(att, "FileName", "") or getattr(att, "DisplayName", "") or "attachment")
-                size = int(getattr(att, "Size", 0) or 0)
-                raw_bytes = None
-                ext = Path(fname).suffix.lower()
-                if save_images and ext in IMAGE_EXTS:
-                    if 0 < size < min_image_bytes:
+        staging_dir_ready = False
+        try:
+            if raw_attachments is not None:
+                for idx, att in enumerate(raw_attachments):
+                    att_type = int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE)
+                    if att_type != OL_ATTACH_BY_VALUE:
                         continue
-                    assert temp_dir is not None
-                    destination = temp_dir / f"att_{idx}{ext}"
-                    try:
-                        att.SaveAsFile(str(destination))
-                        raw_bytes = destination.read_bytes()
-                    finally:
-                        destination.unlink(missing_ok=True)
-                accessor = getattr(att, "PropertyAccessor", None)
-                content_id = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_ID, "") or "").strip()
-                content_loc = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_LOCATION, "") or "").strip()
-                flags = _safe_com_prop(accessor, PR_ATTACH_FLAGS, 0)
-                is_inline = bool(content_id or content_loc or (isinstance(flags, int) and (flags & 4)))
-                attachments.append(
-                    AttachmentData(
-                        filename=fname,
-                        content_id=content_id,
-                        content_location=content_loc,
-                        is_inline=is_inline,
-                        size=size,
-                        attach_type=att_type,
-                        content_bytes=raw_bytes,
+                    fname = str(getattr(att, "FileName", "") or getattr(att, "DisplayName", "") or "attachment")
+                    size = int(getattr(att, "Size", 0) or 0)
+                    raw_bytes = None
+                    staged_path: Path | None = None
+                    ext = Path(fname).suffix.lower()
+                    if save_images and ext in IMAGE_EXTS:
+                        if 0 < size < min_image_bytes:
+                            continue
+                        if asset_staging_dir is not None:
+                            if not staging_dir_ready:
+                                asset_staging_dir.mkdir(parents=True, exist_ok=True)
+                                staging_dir_ready = True
+                            destination = asset_staging_dir / f".outlook-att-{uuid4().hex[:12]}_{idx}{ext}"
+                            try:
+                                att.SaveAsFile(str(destination))
+                                actual_size = destination.stat().st_size
+                            except BaseException:
+                                destination.unlink(missing_ok=True)
+                                raise
+                            if min_image_bytes > 0 and actual_size < min_image_bytes:
+                                destination.unlink(missing_ok=True)
+                                continue
+                            staged_path = destination
+                            size = actual_size
+                        else:
+                            assert temp_dir is not None
+                            destination = temp_dir / f"att_{idx}{ext}"
+                            try:
+                                att.SaveAsFile(str(destination))
+                                raw_bytes = destination.read_bytes()
+                            finally:
+                                destination.unlink(missing_ok=True)
+                    accessor = getattr(att, "PropertyAccessor", None)
+                    batch_att = _safe_com_props(accessor, _ATTACH_META_PROPS)
+                    if batch_att is not None:
+                        cid_raw, loc_raw, flags_raw = batch_att
+                        content_id = _text_property(cid_raw)
+                        content_loc = _text_property(loc_raw)
+                        flags = flags_raw if type(flags_raw) is int and 0 <= flags_raw <= 0x7FFFFFFF else 0
+                    else:
+                        content_id = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_ID, "") or "").strip()
+                        content_loc = str(_safe_com_prop(accessor, PR_ATTACH_CONTENT_LOCATION, "") or "").strip()
+                        flags = _safe_com_prop(accessor, PR_ATTACH_FLAGS, 0)
+                    is_inline = bool(content_id or content_loc or (isinstance(flags, int) and (flags & 4)))
+                    attachments.append(
+                        AttachmentData(
+                            filename=fname,
+                            content_id=content_id,
+                            content_location=content_loc,
+                            is_inline=is_inline,
+                            size=size,
+                            attach_type=att_type,
+                            content_bytes=raw_bytes,
+                            staged_path=staged_path,
+                        )
                     )
-                )
 
-        body_html = str(getattr(item, "HTMLBody", "") or "")
-        visible_html = _INVISIBLE_HTML_RE.sub("", body_html)
-        has_visible_body = (
-            any(
-                any(value and value.strip() for value in src.groups())
-                for tag in _IMG_TAG_RE.findall(visible_html) if (src := _SRC_ATTR_RE.search(tag))
+            # Batch scalar metadata in 1 COM RPC; fall back per field when missing/oversized (>32KB).
+            try:
+                item_accessor = getattr(item, "PropertyAccessor", None)
+            except Exception:
+                item_accessor = None
+            meta_batch = _safe_com_props(item_accessor, _MAIL_META_PROPS)
+            if meta_batch is not None:
+                (
+                    raw_subject, raw_sender_name, raw_sender_type, raw_sender_addr,
+                    raw_sender_smtp, raw_to, raw_cc, raw_conv_topic, raw_msgid,
+                ) = meta_batch
+                subject_val = raw_subject.strip() if isinstance(raw_subject, str) else _text_property(getattr(item, "Subject", ""))
+                sender_name_val = raw_sender_name.strip() if isinstance(raw_sender_name, str) else _text_property(getattr(item, "SenderName", ""))
+                sender_type_val = raw_sender_type if isinstance(raw_sender_type, str) else None
+                sender_addr_val = raw_sender_addr if isinstance(raw_sender_addr, str) else None
+                sender_smtp_val = raw_sender_smtp if isinstance(raw_sender_smtp, str) else ""
+                to_val = raw_to.strip() if isinstance(raw_to, str) else _text_property(getattr(item, "To", ""))
+                cc_val = raw_cc.strip() if isinstance(raw_cc, str) else _text_property(getattr(item, "CC", ""))
+                conv_topic_val = raw_conv_topic.strip() if isinstance(raw_conv_topic, str) else _text_property(getattr(item, "ConversationTopic", ""))
+                msgid_val = raw_msgid.strip() if isinstance(raw_msgid, str) else _item_internet_message_id(item)
+                sender_email_val = _resolve_sender_email(
+                    item,
+                    self._ex_smtp_cache,
+                    sender_type=sender_type_val,
+                    raw_addr=sender_addr_val,
+                    preloaded_smtp=sender_smtp_val,
+                )
+            else:
+                subject_val = str(getattr(item, "Subject", "") or "").strip()
+                sender_name_val = str(getattr(item, "SenderName", "") or "").strip()
+                sender_email_val = _resolve_sender_email(item, self._ex_smtp_cache)
+                to_val = str(getattr(item, "To", "") or "").strip()
+                cc_val = str(getattr(item, "CC", "") or "").strip()
+                conv_topic_val = str(getattr(item, "ConversationTopic", "") or "").strip()
+                msgid_val = _item_internet_message_id(item)
+
+            body_html = str(getattr(item, "HTMLBody", "") or "")
+            visible_html = _INVISIBLE_HTML_RE.sub("", body_html)
+            has_visible_body = (
+                any(
+                    any(value and value.strip() for value in src.groups())
+                    for tag in _IMG_TAG_RE.findall(visible_html) if (src := _SRC_ATTR_RE.search(tag))
+                )
+                or unescape(_HTML_TAG_RE.sub("", visible_html)).strip()
             )
-            or unescape(_HTML_TAG_RE.sub("", visible_html)).strip()
-        )
-        return EmailMessage(
-            entry_id=entry_id,
-            store_id=store_id,
-            folder_path=folder_path,
-            subject=str(getattr(item, "Subject", "") or "(제목 없음)").strip() or "(제목 없음)",
-            sender_name=str(getattr(item, "SenderName", "") or "").strip(),
-            sender_email=_resolve_sender_email(item, self._ex_smtp_cache),
-            to=str(getattr(item, "To", "") or "").strip(),
-            cc=str(getattr(item, "CC", "") or "").strip(),
-            received_at=received_at,
-            conversation_id=str(getattr(item, "ConversationID", "") or "").strip(),
-            conversation_topic=str(getattr(item, "ConversationTopic", "") or "").strip(),
-            body_html=body_html,
-            body_text="" if has_visible_body else str(getattr(item, "Body", "") or ""),
-            attachments=attachments,
-            internet_message_id=_item_internet_message_id(item),
-        )
+            return EmailMessage(
+                entry_id=entry_id,
+                store_id=store_id,
+                folder_path=folder_path,
+                subject=subject_val or "(제목 없음)",
+                sender_name=sender_name_val,
+                sender_email=sender_email_val,
+                to=to_val,
+                cc=cc_val,
+                received_at=received_at,
+                conversation_id=str(getattr(item, "ConversationID", "") or "").strip(),
+                conversation_topic=conv_topic_val,
+                body_html=body_html,
+                body_text="" if has_visible_body else str(getattr(item, "Body", "") or ""),
+                attachments=attachments,
+                internet_message_id=msgid_val,
+            )
+        except BaseException:
+            for att in attachments:
+                if att.staged_path is not None:
+                    try:
+                        att.staged_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
 
 
 def _file_stamp(path: Path) -> list[int] | None:
@@ -1509,9 +1845,12 @@ def _file_stamp(path: Path) -> list[int] | None:
     return [int(info.st_size), int(info.st_mtime_ns)]
 
 
-def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
-    """Use store-qualified keys plus Message-ID / legacy metadata fallback keys."""
+def _load_export_index_with_stamps(
+    index_path: Path, target_dir: Path,
+) -> tuple[dict[str, str], dict[str, list[int]]]:
+    """Use store-qualified keys plus Message-ID / legacy metadata fallback keys, returning validated stamps."""
     mapping: dict[str, str] = {}
+    valid_stamps: dict[str, list[int]] = {}
     indexed_names: set[str] = set()
     if _check_output_path(index_path):
         try:
@@ -1541,6 +1880,7 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
                     and saved_stamp == current_stamp
                 ):
                     valid = True
+                    valid_stamps[name] = current_stamp
             except (OSError, ValueError):
                 valid = False
             validated_names[name] = valid
@@ -1570,7 +1910,8 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
         if md_file.name in indexed_names:
             continue
         try:
-            if not _check_output_path(md_file):
+            stamp = _file_stamp(md_file)
+            if stamp is None:
                 continue
             with md_file.open(encoding="utf-8", errors="replace") as stream:
                 head = stream.read(8192)
@@ -1579,14 +1920,18 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
         if not head.startswith("---\n"):
             continue
         header = head[4:].partition("\n---\n")[0]
+        matched = False
         if match := _FRONTMATTER_KEY_RE.search(header):
             mapping[match[1]] = md_file.name
+            matched = True
         elif not re.search(r"^outlook_dedup_key:", header, re.MULTILINE):
             if entry := _FRONTMATTER_ENTRY_RE.search(header):
                 mapping["legacy:" + entry[1].strip()] = md_file.name
+                matched = True
         if msgid_match := _FRONTMATTER_MSGID_RE.search(header):
             if msgid_key := _message_id_key_for(msgid_match[1]):
                 mapping[msgid_key] = md_file.name
+                matched = True
         else:
             from_match = _FRONTMATTER_FROM_RE.search(header)
             subj_match = _FRONTMATTER_SUBJECT_RE.search(header)
@@ -1598,7 +1943,20 @@ def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
             )
             if meta_key:
                 mapping[meta_key] = md_file.name
-    return mapping
+                matched = True
+        if matched:
+            valid_stamps[md_file.name] = stamp
+    return mapping, valid_stamps
+
+
+def _load_export_index(index_path: Path, target_dir: Path) -> dict[str, str]:
+    """Use store-qualified keys plus Message-ID / legacy metadata fallback keys."""
+    return _load_export_index_with_stamps(index_path, target_dir)[0]
+
+
+def load_destination_index_with_stamps(target_dir: Path) -> tuple[dict[str, str], dict[str, list[int]]]:
+    _check_output_dir(target_dir)
+    return _load_export_index_with_stamps(target_dir / _INDEX_FILENAME, target_dir)
 
 
 def load_destination_index(target_dir: Path) -> dict[str, str]:
@@ -1606,46 +1964,66 @@ def load_destination_index(target_dir: Path) -> dict[str, str]:
     return _load_export_index(target_dir / _INDEX_FILENAME, target_dir)
 
 
-def load_workspace_outlook_index(outlook_root: Path) -> dict[str, str]:
-    """Merge export indexes across all non-symlink subdirectories under raw/outlook/."""
+def load_workspace_outlook_indexes(
+    outlook_root: Path,
+) -> tuple[dict[Path, tuple[dict[str, str], dict[str, list[int]]]], dict[str, str]]:
+    """Load per-directory (mapping, stamps) and merged workspace keys in a single pass."""
+    by_dir: dict[Path, tuple[dict[str, str], dict[str, list[int]]]] = {}
     merged: dict[str, str] = {}
     if not outlook_root.exists() or not _check_output_path(outlook_root, directory=True):
-        return merged
+        return by_dir, merged
     try:
-        root_idx = load_destination_index(outlook_root)
+        root_idx, root_stamps = load_destination_index_with_stamps(outlook_root)
+        by_dir[outlook_root.resolve()] = (root_idx, root_stamps)
         merged.update(root_idx)
     except (OSError, ValueError):
         pass
     try:
         children = sorted(outlook_root.iterdir(), key=lambda p: p.name.casefold())
     except OSError:
-        return merged
+        return by_dir, merged
     for child in children:
         if child.name.startswith(".") or child.name == "assets":
             continue
         try:
             if not child.is_dir() or not _check_output_path(child, directory=True):
                 continue
-            sub_idx = load_destination_index(child)
+            sub_idx, sub_stamps = load_destination_index_with_stamps(child)
         except (OSError, ValueError):
             continue
+        by_dir[child.resolve()] = (sub_idx, sub_stamps)
         for key, filename in sub_idx.items():
             merged.setdefault(key, f"{child.name}/{filename}")
-    return merged
+    return by_dir, merged
 
 
-def _save_export_index(index_path: Path, mapping: dict[str, str]) -> None:
+def load_workspace_outlook_index(outlook_root: Path) -> dict[str, str]:
+    """Merge export indexes across all non-symlink subdirectories under raw/outlook/."""
+    return load_workspace_outlook_indexes(outlook_root)[1]
+
+
+def _save_export_index(
+    index_path: Path,
+    mapping: dict[str, str],
+    *,
+    stamps: dict[str, list[int]] | None = None,
+) -> None:
     target_dir = index_path.parent
     entries = {k: v for k, v in mapping.items() if k.startswith("sha256:")}
     message_ids = {k: v for k, v in mapping.items() if k.startswith("msgid:")}
     meta_fingerprints = {k: v for k, v in mapping.items() if k.startswith("meta:")}
-    stamps: dict[str, list[int]] = {}
+    out_stamps: dict[str, list[int]] = {}
     all_names = set(entries.values()) | set(message_ids.values()) | set(meta_fingerprints.values())
     for name in all_names:
+        if stamps is not None and name in stamps:
+            out_stamps[name] = stamps[name]
+            continue
         try:
             stamp = _file_stamp(target_dir / name)
             if stamp is not None:
-                stamps[name] = stamp
+                out_stamps[name] = stamp
+                if stamps is not None:
+                    stamps[name] = stamp
         except (OSError, ValueError):
             continue
     payload = {
@@ -1654,9 +2032,9 @@ def _save_export_index(index_path: Path, mapping: dict[str, str]) -> None:
         "entries": entries,
         "messageIds": message_ids,
         "metaFingerprints": meta_fingerprints,
-        "stamps": stamps,
+        "stamps": out_stamps,
     }
-    atomic_write_text(index_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    atomic_write_text(index_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", fsync=True)
 
 
 def _render_email_markdown(
@@ -1738,6 +2116,24 @@ def _render_email_markdown(
     return "\n\n".join(sections).rstrip() + "\n"
 
 
+def _cleanup_staged_attachments(msg: EmailMessage) -> None:
+    for att in msg.attachments:
+        if att.staged_path is not None:
+            try:
+                att.staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _claim_keys(msg: EmailMessage) -> tuple[str, ...]:
+    keys = [msg.dedup_key, f"legacy:{msg.entry_id}"]
+    if msg.message_id_key:
+        keys.append(msg.message_id_key)
+    elif msg.meta_fingerprint:
+        keys.append(msg.meta_fingerprint)
+    return tuple(keys)
+
+
 def export_messages_to_raw(
     messages: Iterable[EmailMessage],
     output_dir: Path,
@@ -1749,8 +2145,10 @@ def export_messages_to_raw(
     dry_run: bool = False,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     existing_index: dict[str, str] | None = None,
+    existing_stamps: dict[str, list[int]] | None = None,
     extra_skip_keys: set[str] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    workers: int = 1,
 ) -> ExportResult:
     """Export normalized emails into `output_dir` (e.g. `<wiki>/raw/outlook/<folder>`)."""
     target_dir = Path(os.path.abspath(output_dir))
@@ -1758,23 +2156,31 @@ def export_messages_to_raw(
     assets_dir = target_dir / "assets"
     _check_output_path(assets_dir, directory=True)
     index_path = target_dir / _INDEX_FILENAME
-    existing = _load_export_index(index_path, target_dir) if existing_index is None else existing_index.copy()
+    if existing_index is None:
+        existing, stamps_map = _load_export_index_with_stamps(index_path, target_dir)
+    else:
+        existing = existing_index.copy()
+        stamps_map = existing_stamps.copy() if existing_stamps is not None else {}
 
     scanned = 0
     exported = 0
     skipped = 0
     failed = 0
     images_saved = 0
-    exported_files: list[str] = []
-    exported_by_key: list[tuple[str, str]] = []
+    exported_files_seq: list[tuple[int, str]] = []
+    exported_by_key_seq: list[tuple[int, tuple[str, str]]] = []
     errors: list[dict[str, str]] = []
     ocr_runner = ocr_fn or (_default_ocr_image if enable_ocr else None)
     index_error = ""
+    worker_count = 1 if dry_run else max(1, min(int(workers or 1), 8))
+    state_lock = threading.Lock()
+    in_flight_keys: set[str] = set()
+    dir_ready = False
 
     def _flush_index() -> None:
         nonlocal index_error
         try:
-            _save_export_index(index_path, existing)
+            _save_export_index(index_path, existing, stamps=stamps_map)
         except (OSError, ValueError) as exc:
             # Committed documents can rebuild the cache on the next run.
             index_error = str(exc)
@@ -1793,24 +2199,11 @@ def export_messages_to_raw(
                 "subject": subject,
             })
 
-    cancelled = False
-    for msg in messages:
-        if cancel_check is not None and cancel_check():
-            cancelled = True
-            break
-        scanned += 1
-        if not msg.entry_id:
-            failed += 1
-            errors.append({"subject": msg.subject, "error": "Missing EntryID"})
-            _notify("failed", msg.subject)
-            continue
-
-        lookup = msg.lookup_keys
-        if any(key in existing or (extra_skip_keys is not None and key in extra_skip_keys) for key in lookup):
-            skipped += 1
-            _notify("skipped", msg.subject)
-            continue
-
+    def _process_one(seq: int, msg: EmailMessage, claimed_keys: tuple[str, ...]) -> None:
+        nonlocal scanned, exported, failed, images_saved, dir_ready
+        staged_to_cleanup: set[Path] = {
+            att.staged_path for att in msg.attachments if att.staged_path is not None
+        }
         try:
             short_hash = hashlib.sha256(msg.dedup_key.encode("utf-8")).hexdigest()[:10]
             date_prefix = msg.received_at.strftime("%Y-%m-%d") if msg.received_at else "undated"
@@ -1822,7 +2215,7 @@ def export_messages_to_raw(
             cid_map: dict[str, str] = {}
             location_map: dict[str, str] = {}
             saved_assets: list[str] = []
-            saved_image_entries: list[tuple[str, str, bytes]] = []
+            saved_image_entries: list[tuple[str, str, bytes | None, Path | None]] = []
             non_image_attachments: list[AttachmentData] = []
             ocr_by_asset: dict[str, str] = {}
 
@@ -1833,9 +2226,16 @@ def export_messages_to_raw(
                     continue
                 if not save_images:
                     continue
-                raw_bytes = att.read_bytes()
-                if min_image_bytes > 0 and len(raw_bytes) < min_image_bytes:
-                    continue
+                raw_bytes: bytes | None = None
+                staged_path = att.staged_path
+                if staged_path is not None:
+                    actual_size = staged_path.stat().st_size
+                    if min_image_bytes > 0 and actual_size < min_image_bytes:
+                        continue
+                else:
+                    raw_bytes = att.read_bytes()
+                    if min_image_bytes > 0 and len(raw_bytes) < min_image_bytes:
+                        continue
                 img_index += 1
                 ext = att.suffix
                 safe_img = re.sub(r"[^\w-]+", "_", Path(att.filename).stem)[:36] or "image"
@@ -1843,7 +2243,7 @@ def export_messages_to_raw(
                 asset_rel = f"assets/{asset_name}"
                 _check_output_path(assets_dir / asset_name)
                 saved_assets.append(asset_rel)
-                saved_image_entries.append((att.filename, asset_rel, raw_bytes))
+                saved_image_entries.append((att.filename, asset_rel, raw_bytes, staged_path))
 
                 if att.content_id:
                     norm_cid = _normalize_cid(att.content_id)
@@ -1854,10 +2254,14 @@ def export_messages_to_raw(
                     location_map[att.content_location.strip().lower()] = asset_rel
 
                 if enable_ocr and ocr_runner is not None and not dry_run:
-                    with tempfile.TemporaryDirectory(prefix="outlook_ocr_") as tmp:
-                        preview = Path(tmp) / asset_name
-                        preview.write_bytes(raw_bytes)
-                        extracted_text = (ocr_runner(preview) or "").strip()
+                    if staged_path is not None:
+                        extracted_text = (ocr_runner(staged_path) or "").strip()
+                    else:
+                        assert raw_bytes is not None
+                        with tempfile.TemporaryDirectory(prefix="outlook_ocr_") as tmp:
+                            preview = Path(tmp) / asset_name
+                            preview.write_bytes(raw_bytes)
+                            extracted_text = (ocr_runner(preview) or "").strip()
                     if extracted_text:
                         ocr_by_asset[asset_rel] = extracted_text
 
@@ -1886,7 +2290,7 @@ def export_messages_to_raw(
 
             extra_images = [
                 (_image_label(fname), rel)
-                for fname, rel, _ in saved_image_entries if rel not in used_inline_assets
+                for fname, rel, _, _ in saved_image_entries if rel not in used_inline_assets
             ]
             markdown_doc = _render_email_markdown(
                 msg,
@@ -1902,38 +2306,194 @@ def export_messages_to_raw(
                 raise ValueError(
                     f"Markdown size {len(encoded):,} bytes exceeds Studio limit {MAX_MARKDOWN_BYTES:,} bytes"
                 )
+            md_stamp: list[int] | None = None
+            if cancel_check is not None and cancel_check():
+                with state_lock:
+                    for key in claimed_keys:
+                        in_flight_keys.discard(key)
+                return
             if not dry_run:
-                for _, relative, data in saved_image_entries:
-                    atomic_write_bytes(target_dir / relative, data)
-                atomic_write_bytes(md_path, encoded)
-            existing[msg.dedup_key] = md_filename
-            if msg.message_id_key:
-                existing[msg.message_id_key] = md_filename
-            elif msg.meta_fingerprint:
-                existing[msg.meta_fingerprint] = md_filename
-            if extra_skip_keys is not None:
-                extra_skip_keys.add(msg.dedup_key)
+                if not dir_ready:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    dir_ready = True
+                for _, relative, data, staged_path in saved_image_entries:
+                    dest_asset = target_dir / relative
+                    if staged_path is not None:
+                        _check_output_path(dest_asset)
+                        dest_asset.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(str(staged_path), str(dest_asset))
+                        staged_to_cleanup.discard(staged_path)
+                    else:
+                        assert data is not None
+                        atomic_write_bytes(dest_asset, data, fsync=False, validate_dir=False)
+                atomic_write_bytes(md_path, encoded, fsync=False, validate_dir=False)
+                md_stamp = _file_stamp(md_path)
+
+            with state_lock:
+                existing[msg.dedup_key] = md_filename
                 if msg.message_id_key:
-                    extra_skip_keys.add(msg.message_id_key)
+                    existing[msg.message_id_key] = md_filename
                 elif msg.meta_fingerprint:
-                    extra_skip_keys.add(msg.meta_fingerprint)
-            images_saved += len(saved_image_entries)
-            exported += 1
-            exported_files.append(md_path.as_posix())
-            exported_by_key.append((msg.dedup_key, md_path.as_posix()))
-            if not dry_run and exported % 100 == 0:
-                _flush_index()
-            _notify("exported", msg.subject)
+                    existing[msg.meta_fingerprint] = md_filename
+                if md_stamp is not None:
+                    stamps_map[md_filename] = md_stamp
+                if extra_skip_keys is not None:
+                    extra_skip_keys.add(msg.dedup_key)
+                    if msg.message_id_key:
+                        extra_skip_keys.add(msg.message_id_key)
+                    elif msg.meta_fingerprint:
+                        extra_skip_keys.add(msg.meta_fingerprint)
+                for key in claimed_keys:
+                    in_flight_keys.discard(key)
+                images_saved += len(saved_image_entries)
+                exported += 1
+                scanned += 1
+                exported_files_seq.append((seq, md_path.as_posix()))
+                exported_by_key_seq.append((seq, (msg.dedup_key, md_path.as_posix())))
+                if not dry_run and exported % 100 == 0:
+                    _flush_index()
+                _notify("exported", msg.subject)
         except Exception as exc:
-            failed += 1
-            errors.append({"entryId": msg.entry_id, "subject": msg.subject, "error": str(exc)})
-            _notify("failed", msg.subject)
+            with state_lock:
+                for key in claimed_keys:
+                    in_flight_keys.discard(key)
+                scanned += 1
+                failed += 1
+                errors.append({"entryId": msg.entry_id, "subject": msg.subject, "error": str(exc)})
+                _notify("failed", msg.subject)
+        finally:
+            for leftover in staged_to_cleanup:
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    cancelled = False
+    seq_counter = 0
+    if worker_count == 1:
+        for msg in messages:
+            if cancel_check is not None and cancel_check():
+                _cleanup_staged_attachments(msg)
+                cancelled = True
+                break
+            if not msg.entry_id:
+                _cleanup_staged_attachments(msg)
+                scanned += 1
+                failed += 1
+                errors.append({"subject": msg.subject, "error": "Missing EntryID"})
+                _notify("failed", msg.subject)
+                continue
+            lookup = msg.lookup_keys
+            if any(key in existing or (extra_skip_keys is not None and key in extra_skip_keys) for key in lookup):
+                _cleanup_staged_attachments(msg)
+                scanned += 1
+                skipped += 1
+                _notify("skipped", msg.subject)
+                continue
+            seq_counter += 1
+            _process_one(seq_counter, msg, _claim_keys(msg))
+    else:
+        work_queue: queue.Queue[tuple[int, EmailMessage, tuple[str, ...]] | None] = queue.Queue(maxsize=32)
+
+        def _worker_loop() -> None:
+            while True:
+                job = work_queue.get()
+                if job is None:
+                    return
+                seq, msg, claimed = job
+                if cancel_check is not None and cancel_check():
+                    _cleanup_staged_attachments(msg)
+                    with state_lock:
+                        for key in claimed:
+                            in_flight_keys.discard(key)
+                    continue
+                _process_one(seq, msg, claimed)
+
+        threads = [
+            threading.Thread(target=_worker_loop, name=f"outlook-export-worker-{idx}", daemon=True)
+            for idx in range(worker_count)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            for msg in messages:
+                if cancel_check is not None and cancel_check():
+                    _cleanup_staged_attachments(msg)
+                    cancelled = True
+                    break
+                if not msg.entry_id:
+                    _cleanup_staged_attachments(msg)
+                    with state_lock:
+                        scanned += 1
+                        failed += 1
+                        errors.append({"subject": msg.subject, "error": "Missing EntryID"})
+                        _notify("failed", msg.subject)
+                    continue
+                lookup = msg.lookup_keys
+                claimed = _claim_keys(msg)
+                with state_lock:
+                    if any(
+                        key in existing
+                        or key in in_flight_keys
+                        or (extra_skip_keys is not None and key in extra_skip_keys)
+                        for key in lookup
+                    ):
+                        scanned += 1
+                        skipped += 1
+                        _notify("skipped", msg.subject)
+                        already_present = True
+                    else:
+                        in_flight_keys.update(claimed)
+                        already_present = False
+                if already_present:
+                    _cleanup_staged_attachments(msg)
+                    continue
+                seq_counter += 1
+                while True:
+                    if cancel_check is not None and cancel_check():
+                        _cleanup_staged_attachments(msg)
+                        with state_lock:
+                            for key in claimed:
+                                in_flight_keys.discard(key)
+                        cancelled = True
+                        break
+                    try:
+                        work_queue.put((seq_counter, msg, claimed), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if cancelled:
+                    break
+        finally:
+            if cancelled:
+                # Drain queued-but-unstarted items immediately so cancellation returns promptly.
+                while True:
+                    try:
+                        pending = work_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if pending is not None:
+                        _, pending_msg, pending_claimed = pending
+                        _cleanup_staged_attachments(pending_msg)
+                        with state_lock:
+                            for key in pending_claimed:
+                                in_flight_keys.discard(key)
+            for _ in threads:
+                work_queue.put(None)
+            for thread in threads:
+                thread.join()
 
     if not cancelled and cancel_check is not None and cancel_check():
         cancelled = True
     if not dry_run and (exported or (existing and not index_path.exists())):
         _flush_index()
+    if existing_index is not None:
+        existing_index.update(existing)
+    if existing_stamps is not None:
+        existing_stamps.update(stamps_map)
 
+    exported_files_seq.sort(key=lambda item: item[0])
+    exported_by_key_seq.sort(key=lambda item: item[0])
     return ExportResult(
         index_error=index_error,
         cancelled=cancelled,
@@ -1943,8 +2503,8 @@ def export_messages_to_raw(
         skipped=skipped,
         failed=failed,
         images_saved=images_saved,
-        exported_files=tuple(exported_files),
-        exported_by_key=tuple(exported_by_key),
+        exported_files=tuple(path for _, path in exported_files_seq),
+        exported_by_key=tuple(pair for _, pair in exported_by_key_seq),
         errors=tuple(errors),
     )
 
@@ -1994,6 +2554,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         since_days = None if args.all else args.days
+        target_dir = Path(os.path.abspath(args.out))
+        existing_index, existing_stamps = load_destination_index_with_stamps(target_dir)
+        staging_dir = None if (args.dry_run or args.no_images) else (target_dir / "assets")
+        if staging_dir is not None:
+            _check_output_path(staging_dir, directory=True)
         messages = service.iter_messages(
             args.folder,
             since_days=since_days,
@@ -2001,6 +2566,8 @@ def main(argv: list[str] | None = None) -> int:
             include_subfolders=args.subfolders,
             save_images=not args.no_images,
             min_image_bytes=max(0, args.min_image_bytes),
+            skip_dedup_keys=set(existing_index),
+            asset_staging_dir=staging_dir,
         )
         result = export_messages_to_raw(
             messages,
@@ -2009,6 +2576,9 @@ def main(argv: list[str] | None = None) -> int:
             min_image_bytes=max(0, args.min_image_bytes),
             enable_ocr=args.ocr,
             dry_run=args.dry_run,
+            existing_index=existing_index,
+            existing_stamps=existing_stamps,
+            workers=4,
         )
         if service.fetch_errors:
             count = len(service.fetch_errors)

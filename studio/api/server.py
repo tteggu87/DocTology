@@ -161,6 +161,8 @@ class StudioServerApp:
         self._outlook_export_batch: str | None = None
         self._outlook_cancelled_batches: dict[str, None] = {}
         self._outlook_deferred_exports: dict[str | None, int] = {}
+        self._outlook_ex_smtp_cache: dict[str, str] = {}
+        self._outlook_batch_indexes: dict[str, tuple[dict[Path, tuple[dict[str, str], dict[str, list[int]]]], set[str]]] = {}
         self._raw_board_cache_lock = threading.Lock()
         self._raw_board_cache: dict[str, tuple[Any, ...]] = {}
 
@@ -180,7 +182,13 @@ class StudioServerApp:
             del self._outlook_cancelled_batches[next(iter(self._outlook_cancelled_batches))]
 
     def end_outlook_export(
-        self, event: threading.Event, *, batch_id: str | None = None, exported: int = 0, skip_refresh: bool = False,
+        self,
+        event: threading.Event,
+        *,
+        batch_id: str | None = None,
+        exported: int = 0,
+        skip_refresh: bool = False,
+        failed: bool = False,
     ) -> tuple[bool, int]:
         with self._outlook_cancel_lock:
             cancelled = event.is_set()
@@ -189,17 +197,43 @@ class StudioServerApp:
             if self._outlook_export_cancel is event:
                 self._outlook_export_cancel = None
                 self._outlook_export_batch = None
+            if failed and batch_id is not None:
+                self._outlook_batch_indexes.pop(batch_id, None)
             if skip_refresh and not cancelled:
                 if exported:
                     self._outlook_deferred_exports[batch_id] = self._outlook_deferred_exports.get(batch_id, 0) + exported
                 return cancelled, 0
+            if batch_id is not None:
+                self._outlook_batch_indexes.pop(batch_id, None)
             return cancelled, exported + self._outlook_deferred_exports.pop(batch_id, 0)
+
+    def get_outlook_batch_indexes(
+        self,
+        batch_id: str | None,
+        loader: Callable[[], tuple[dict[Path, tuple[dict[str, str], dict[str, list[int]]]], set[str]]],
+    ) -> tuple[dict[Path, tuple[dict[str, str], dict[str, list[int]]]], set[str]]:
+        if batch_id is None:
+            return loader()
+        with self._outlook_cancel_lock:
+            cached = self._outlook_batch_indexes.get(batch_id)
+        if cached is not None:
+            return cached
+        loaded = loader()
+        with self._outlook_cancel_lock:
+            existing = self._outlook_batch_indexes.get(batch_id)
+            if existing is not None:
+                return existing
+            if len(self._outlook_batch_indexes) >= 32:
+                del self._outlook_batch_indexes[next(iter(self._outlook_batch_indexes))]
+            self._outlook_batch_indexes[batch_id] = loaded
+        return loaded
 
     def cancel_outlook_export(self, batch_id: str | None = None) -> bool:
         with self._outlook_cancel_lock:
             if batch_id is not None:
                 # A later chunk can already be queued for the Outlook lock.
                 self._remember_outlook_cancellation(batch_id)
+                self._outlook_batch_indexes.pop(batch_id, None)
             event = self._outlook_export_cancel
             if event is None or self._outlook_export_batch != batch_id:
                 return False
@@ -214,6 +248,8 @@ class StudioServerApp:
         with self._outlook_cancel_lock:
             if self._outlook_export_cancel is not None and self._outlook_export_batch == batch_id:
                 return 0
+            if batch_id is not None:
+                self._outlook_batch_indexes.pop(batch_id, None)
             return self._outlook_deferred_exports.pop(batch_id, 0)
 
     def invalidate_raw_board_cache(self) -> None:
@@ -224,8 +260,11 @@ class StudioServerApp:
 
     def create_outlook_service(self) -> OutlookMailService:
         if self._outlook_factory is not None:
-            return self._outlook_factory()
-        return OutlookMailService(coinitialize=True)
+            svc = self._outlook_factory()
+            if isinstance(svc, OutlookMailService) and not svc._ex_smtp_cache:
+                svc._ex_smtp_cache = self._outlook_ex_smtp_cache
+            return svc
+        return OutlookMailService(coinitialize=True, ex_smtp_cache=self._outlook_ex_smtp_cache)
 
     def outlook_status(self) -> dict[str, Any]:
         info = outlook_availability()

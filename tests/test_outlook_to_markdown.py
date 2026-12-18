@@ -1050,6 +1050,197 @@ class TestOutlookToMarkdown(unittest.TestCase):
         self.assertFalse(res2.cancelled)
         self.assertEqual((res2.exported, res2.skipped), (3, 2))
 
+    def test_extract_mail_item_uses_get_properties_batch_with_oversized_field_fallback(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        att_props = Mock()
+        att_props.GetProperties = Mock(return_value=("cid-chart@x", "", 4))
+        att_props.GetProperty = Mock(side_effect=AssertionError("GetProperty should not be called when GetProperties succeeds"))
+        att = _FakeAttachment("chart.png", _PNG_BYTES)
+        att.PropertyAccessor = att_props
+
+        item = _FakeMailItem(
+            entry_id="BATCH-1",
+            store_id="STORE-B",
+            subject="fallback-subj",
+            html_body='<p>Report</p><img src="cid:cid-chart@x">',
+            received=ts,
+            attachments=[att],
+        )
+        item.To = "huge-list@company.com"
+        item.CC = "lead@company.com"
+        # Simulate MAPI_E_NOT_ENOUGH_MEMORY (-2147024882) on PR_DISPLAY_TO only.
+        item_props = Mock()
+        item_props.GetProperties = Mock(return_value=(
+            "주간 보고", "김팀장", "EX", "/O=CORP/CN=KIM", "kim@company.com",
+            -2147024882, "lead@company.com", "주간", "<BATCH-1@company.com>",
+        ))
+        item_props.GetProperty = Mock(side_effect=AssertionError("GetProperty should not be called"))
+        item.PropertyAccessor = item_props
+
+        inbox = _FakeFolder("Inbox", store_id="STORE-B", items=[item])
+        root = _FakeFolder("Mail", store_id="STORE-B", subfolders=[inbox])
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([root])) as svc:
+            msgs = list(svc.iter_messages("Mail/Inbox"))
+        self.assertEqual(len(msgs), 1)
+        msg = msgs[0]
+        self.assertEqual(msg.subject, "주간 보고")
+        self.assertEqual(msg.sender_name, "김팀장")
+        self.assertEqual(msg.sender_email, "kim@company.com")
+        self.assertEqual(msg.to, "huge-list@company.com")
+        self.assertEqual(msg.cc, "lead@company.com")
+        self.assertEqual(msg.internet_message_id, "<BATCH-1@company.com>")
+        self.assertEqual(msg.attachments[0].content_id, "cid-chart@x")
+        self.assertTrue(msg.attachments[0].is_inline)
+        item_props.GetProperties.assert_called_once()
+        att_props.GetProperties.assert_called_once()
+
+    def test_resolve_sender_email_checks_cache_before_com_and_caches_pr_sender_smtp(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        cache: dict[str, str] = {}
+        first = _FakeMailItem(
+            entry_id="EX-1", store_id="S-1", subject="a", received=ts, sender_email="/O=CORP/CN=USER1",
+        )
+        first.SenderEmailType = "EX"
+        first.PropertyAccessor = Mock()
+        first.PropertyAccessor.GetProperty = Mock(return_value="user1@corp.com")
+        self.assertEqual(outlook_mail._resolve_sender_email(first, cache), "user1@corp.com")
+        self.assertEqual(cache["/O=CORP/CN=USER1"], "user1@corp.com")
+        first.PropertyAccessor.GetProperty.assert_called_once()
+
+        # Second item with same EX DN must hit cache with 0 COM calls.
+        second = _FakeMailItem(
+            entry_id="EX-2", store_id="S-1", subject="b", received=ts, sender_email="/O=CORP/CN=USER1",
+        )
+        second.SenderEmailType = "EX"
+        second.PropertyAccessor = Mock()
+        second.PropertyAccessor.GetProperty = Mock(side_effect=AssertionError("COM should not be called on cache hit"))
+        self.assertEqual(outlook_mail._resolve_sender_email(second, cache), "user1@corp.com")
+
+    def test_iter_messages_uses_mapi_table_prefilter_to_skip_without_opening_items(self) -> None:
+        since = datetime(2026, 4, 10, 0, 0, 0, tzinfo=timezone.utc)
+        t_new = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        t_skip = datetime(2026, 4, 14, 10, 0, 0, tzinfo=timezone.utc)
+        t_old = datetime(2026, 4, 1, 10, 0, 0, tzinfo=timezone.utc)
+
+        def row(entry_id: str, dt: datetime, msgid: str = "") -> tuple:
+            return (entry_id, f"Subj {entry_id}", "Sender", dt, "IPM.Note", False, "s@x.com", "s@x.com", "SMTP", msgid)
+
+        table = _FakeTable([
+            row("E-NEW", t_new, "<NEW@x.com>"),
+            row("E-SKIP", t_skip, "<SKIP@x.com>"),
+            row("E-OLD", t_old, "<OLD@x.com>"),
+        ])
+        new_item = _FakeMailItem(entry_id="E-NEW", store_id="ST-1", subject="Subj E-NEW", received=t_new, text_body="hello")
+        skip_item = _FakeMailItem(entry_id="E-SKIP", store_id="ST-1", subject="Subj E-SKIP", received=t_skip, text_body="skip")
+        inbox = _FakeFolder("Inbox", store_id="ST-1", items=[new_item, skip_item])
+        inbox.GetTable = Mock(return_value=table)
+        root = _FakeFolder("Mail", store_id="ST-1", subfolders=[inbox])
+        app = _FakeOutlookApp([root])
+        ns = app.GetNamespace("MAPI")
+        opened: list[str] = []
+        by_id = {"E-NEW": new_item, "E-SKIP": skip_item}
+
+        def tracking_get(entry_id: str, _store_id: str = ""):
+            opened.append(entry_id)
+            return by_id[entry_id]
+
+        ns.GetItemFromID = tracking_get
+        skip_key = outlook_mail._dedup_key_for("ST-1", "E-SKIP")
+        skipped_ids: list[str] = []
+        with OutlookMailService(app_factory=lambda: app) as svc:
+            msgs = list(svc.iter_messages(
+                "Mail/Inbox", since=since, skip_dedup_keys={skip_key},
+                on_skip=lambda eid, _sid: skipped_ids.append(eid),
+            ))
+        self.assertEqual([m.entry_id for m in msgs], ["E-NEW"])
+        self.assertEqual(skipped_ids, ["E-SKIP"])
+        # Only E-NEW was opened via GetItemFromID; E-SKIP and E-OLD never opened a MailItem!
+        self.assertEqual(opened, ["E-NEW"])
+
+    def test_direct_asset_staging_single_write_and_cleanup_on_error(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        assets_dir = self.out / "assets"
+        ok_item = _FakeMailItem(
+            entry_id="STG-1", store_id="S-1", subject="Good", received=ts,
+            html_body='<p>Hi</p><img src="cid:img1@x">',
+            attachments=[
+                _FakeAttachment("tiny.png", b"\x89PNG" + b"0" * 10, content_id="tiny@x"),
+                _FakeAttachment("pic.png", _PNG_BYTES, content_id="img1@x"),
+            ],
+        )
+        # Second email exceeds MAX_MARKDOWN_BYTES so it fails after staging; its .tmp must be cleaned up.
+        bad_item = _FakeMailItem(
+            entry_id="STG-2", store_id="S-1", subject="TooBig", received=ts,
+            text_body="X" * (outlook_mail.MAX_MARKDOWN_BYTES + 100),
+            attachments=[_FakeAttachment("orphan.png", _PNG_BYTES)],
+        )
+        inbox = _FakeFolder("Inbox", store_id="S-1", items=[ok_item, bad_item])
+        root = _FakeFolder("Mail", store_id="S-1", subfolders=[inbox])
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([root])) as svc:
+            msgs = list(svc.iter_messages("Mail/Inbox", min_image_bytes=100, asset_staging_dir=assets_dir))
+            self.assertEqual(len(msgs), 2)
+            # Staged directly on disk without loading bytes into RAM.
+            self.assertIsNone(msgs[0].attachments[0].content_bytes)
+            self.assertIsNotNone(msgs[0].attachments[0].staged_path)
+            self.assertTrue(msgs[0].attachments[0].staged_path.exists())
+            res = export_messages_to_raw(msgs, self.out, min_image_bytes=100, workers=2)
+        self.assertEqual((res.exported, res.failed, res.images_saved), (1, 1, 1))
+        # No leftover .outlook-att-*.tmp files after commit and failure cleanup.
+        self.assertEqual(list(assets_dir.glob(".outlook-*")), [])
+        self.assertEqual(len(list(assets_dir.glob("*.png"))), 1)
+
+    def test_incremental_stamps_avoid_restatting_unchanged_files(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        first = EmailMessage(
+            entry_id="INC-1", store_id="S-1", folder_path="Inbox", subject="First",
+            received_at=ts, body_text="one",
+        )
+        second = EmailMessage(
+            entry_id="INC-2", store_id="S-1", folder_path="Inbox", subject="Second",
+            received_at=ts + timedelta(minutes=1), body_text="two",
+        )
+        export_messages_to_raw([first], self.out)
+        index, stamps = outlook_mail.load_destination_index_with_stamps(self.out)
+        first_name = index[first.dedup_key]
+        self.assertIn(first_name, stamps)
+
+        stat_targets: list[str] = []
+        real_stamp = outlook_mail._file_stamp
+
+        def tracking_stamp(path: Path) -> list[int] | None:
+            stat_targets.append(path.name)
+            return real_stamp(path)
+
+        with patch.object(outlook_mail, "_file_stamp", side_effect=tracking_stamp):
+            res = export_messages_to_raw([second], self.out, existing_index=index, existing_stamps=stamps)
+        self.assertEqual(res.exported, 1)
+        # First file was already in stamps so _file_stamp must NOT be called on it again.
+        self.assertNotIn(first_name, stat_targets)
+        self.assertIn(index[second.dedup_key], stat_targets)
+
+    def test_parallel_workers_dedup_in_flight_and_preserve_order(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+        msgs = [
+            EmailMessage(
+                entry_id=f"P-{i}", store_id="S-1", folder_path="Inbox", subject=f"Same Subject",
+                sender_email="a@corp.com", received_at=ts, body_text=f"body-{i}",
+                internet_message_id=f"<P-{i}@corp.com>",
+            )
+            for i in range(6)
+        ]
+        # Duplicate of P-0 in the same batch must be skipped via in_flight_keys / existing.
+        dup = EmailMessage(
+            entry_id="P-0-DUP", store_id="S-2", folder_path="Inbox", subject="Same Subject",
+            sender_email="a@corp.com", received_at=ts, body_text="body-dup",
+            internet_message_id="<P-0@corp.com>",
+        )
+        res = export_messages_to_raw([*msgs, dup], self.out, workers=4)
+        self.assertEqual((res.exported, res.skipped, res.failed), (6, 1, 0))
+        # Deterministic input ordering preserved despite 4 parallel workers.
+        bodies = [Path(p).read_text(encoding="utf-8") for p in res.exported_files]
+        for idx, text in enumerate(bodies):
+            self.assertIn(f"body-{idx}", text)
+
 
 if __name__ == "__main__":
     unittest.main()
