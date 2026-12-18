@@ -1072,7 +1072,7 @@ class TestOutlookToMarkdown(unittest.TestCase):
         item_props = Mock()
         item_props.GetProperties = Mock(return_value=(
             "주간 보고", "김팀장", "EX", "/O=CORP/CN=KIM", "kim@company.com",
-            -2147024882, "lead@company.com", "주간", "<BATCH-1@company.com>",
+            -2147024882, "lead@company.com", "주간", "<BATCH-1@company.com>", True,
         ))
         item_props.GetProperty = Mock(side_effect=AssertionError("GetProperty should not be called"))
         item.PropertyAccessor = item_props
@@ -1240,6 +1240,64 @@ class TestOutlookToMarkdown(unittest.TestCase):
         bodies = [Path(p).read_text(encoding="utf-8") for p in res.exported_files]
         for idx, text in enumerate(bodies):
             self.assertIn(f"body-{idx}", text)
+
+    def test_extract_mail_item_skips_attachments_com_when_pr_hasattach_false_and_no_cid(self) -> None:
+        ts = datetime(2026, 4, 15, 10, 0, 0, tzinfo=timezone.utc)
+
+        class _NoAttachAccessItem(_FakeMailItem):
+            @property
+            def Attachments(self):
+                raise AssertionError("Attachments COM should not be accessed when PR_HASATTACH=False and no cid:")
+
+            @Attachments.setter
+            def Attachments(self, value) -> None:
+                self._attachments = value
+
+        plain_item = _NoAttachAccessItem(
+            entry_id="NOATT-1", store_id="S-1", subject="Plain", received=ts,
+            html_body="<p>본문만 있는 메일</p>",
+        )
+        plain_item.PropertyAccessor = Mock()
+        plain_item.PropertyAccessor.GetProperties = Mock(return_value=(
+            "Plain", "Sender", "SMTP", "a@corp.com", "", "b@corp.com", "", "Plain", "<NOATT-1@corp.com>", False,
+        ))
+
+        # Hidden inline cid: image must still inspect Attachments even when PR_HASATTACH is False.
+        cid_att = _FakeAttachment("inline.png", _PNG_BYTES, content_id="hidden1@corp")
+        cid_item = _FakeMailItem(
+            entry_id="CID-1", store_id="S-1", subject="HiddenInline", received=ts,
+            html_body='<p>See <img src="cid:hidden1@corp"></p>',
+            attachments=[cid_att],
+        )
+        cid_item.PropertyAccessor = Mock()
+        cid_item.PropertyAccessor.GetProperties = Mock(return_value=(
+            "HiddenInline", "Sender", "SMTP", "a@corp.com", "", "b@corp.com", "", "HiddenInline", "<CID-1@corp.com>", False,
+        ))
+
+        inbox = _FakeFolder("Inbox", store_id="S-1", items=[plain_item, cid_item])
+        root = _FakeFolder("Mail", store_id="S-1", subfolders=[inbox])
+        with OutlookMailService(app_factory=lambda: _FakeOutlookApp([root])) as svc:
+            msgs = list(svc.iter_messages("Mail/Inbox"))
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0].attachments, [])
+        self.assertEqual(len(msgs[1].attachments), 1)
+        self.assertEqual(msgs[1].attachments[0].content_id, "hidden1@corp")
+
+    def test_html_to_markdown_strips_outlook_mso_bloat_and_preserves_non_mso_content(self) -> None:
+        html = (
+            "<html><head><style>.MsoNormal{margin:0;}</style>"
+            "<!--[if gte mso 9]><xml><o:OfficeDocumentSettings>bloat</o:OfficeDocumentSettings></xml><![endif]-->"
+            "</head><body>"
+            "<!--[if gte mso 15]><p>MSO-ONLY-NOISE</p><![endif]-->"
+            "<!--[if !mso]><!--><p>뉴스레터 핵심 본문</p><!--<![endif]-->"
+            "<p>실제 보고 내용</p>"
+            "</body></html>"
+        )
+        md = outlook_mail.html_to_markdown(html)
+        self.assertNotIn("MsoNormal", md)
+        self.assertNotIn("MSO-ONLY-NOISE", md)
+        self.assertIn("뉴스레터 핵심 본문", md)
+        self.assertIn("실제 보고 내용", md)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,7 @@ _MAIL_META_PROPS = (
     PR_DISPLAY_CC,
     PR_CONVERSATION_TOPIC,
     PR_INTERNET_MESSAGE_ID,
+    PR_HASATTACH,
 )
 _ATTACH_META_PROPS = (
     PR_ATTACH_CONTENT_ID,
@@ -76,6 +77,12 @@ _ATTACH_META_PROPS = (
 )
 _EX_SMTP_CACHE_MAX = 10_000
 _EX_SMTP_CACHE_LOCK = threading.Lock()
+_HTML2TEXT_TLS = threading.local()
+_OUTLOOK_HTML_BLOAT_RE = re.compile(
+    r"<(head|script|style|noscript|title|xml)\b[^>]*>.*?</\1\s*>"
+    r"|<!--\[if\s+gte\s+mso\s+\d+\]>.*?<!\[endif\]-->",
+    re.IGNORECASE | re.DOTALL,
+)
 
 _PREVIEW_COLUMNS = (
     "EntryID", "Subject", "SenderName", PR_MESSAGE_DELIVERY_TIME, "MessageClass", PR_HASATTACH,
@@ -916,27 +923,43 @@ class _FallbackHTMLToMarkdown(HTMLParser):
         return text.strip()
 
 
+def _strip_outlook_html_bloat(html_text: str) -> str:
+    """Remove Word/Outlook head/style/xml/mso-conditional blocks while keeping non-MSO content."""
+    return _OUTLOOK_HTML_BLOAT_RE.sub("", html_text)
+
+
 def html_to_markdown(html_text: str) -> str:
     """Convert Outlook HTML to clean UTF-8 Markdown (prefers `html2text`, falls back to stdlib)."""
     if not html_text or not html_text.strip():
+        return ""
+    cleaned_html = _strip_outlook_html_bloat(html_text)
+    if not cleaned_html.strip():
         return ""
     try:
         import html2text  # type: ignore[import-not-found]
     except ImportError:
         parser = _FallbackHTMLToMarkdown()
-        parser.feed(html_text)
+        parser.feed(cleaned_html)
         parser.close()
         return parser.markdown()
 
-    converter = html2text.HTML2Text()
-    converter.body_width = 0  # Critical for Korean text, URLs, and Markdown tables.
-    converter.unicode_snob = True
-    converter.ignore_images = False
-    converter.ignore_links = False
-    converter.protect_links = True
-    converter.bypass_tables = False
-    converter.mark_code = True
-    text = converter.handle(html_text)
+    converter = getattr(_HTML2TEXT_TLS, "converter", None)
+    if converter is None:
+        converter = html2text.HTML2Text()
+        converter.body_width = 0  # Critical for Korean text, URLs, and Markdown tables.
+        converter.unicode_snob = True
+        converter.ignore_images = False
+        converter.ignore_links = False
+        converter.protect_links = True
+        converter.bypass_tables = False
+        converter.mark_code = True
+        _HTML2TEXT_TLS.converter = converter
+    try:
+        converter.reset()
+        text = converter.handle(cleaned_html)
+    except BaseException:
+        _HTML2TEXT_TLS.converter = None
+        raise
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -1700,9 +1723,49 @@ class OutlookMailService:
                 )
         entry_id, store_id = identity or _item_identity(item)
         attachments: list[AttachmentData] = []
-        raw_attachments = getattr(item, "Attachments", None)
         staging_dir_ready = False
         try:
+            # Batch scalar metadata (including PR_HASATTACH) in 1 COM RPC before touching Attachments.
+            try:
+                item_accessor = getattr(item, "PropertyAccessor", None)
+            except Exception:
+                item_accessor = None
+            meta_batch = _safe_com_props(item_accessor, _MAIL_META_PROPS)
+            has_attach_prop: Any = None
+            if meta_batch is not None:
+                (
+                    raw_subject, raw_sender_name, raw_sender_type, raw_sender_addr,
+                    raw_sender_smtp, raw_to, raw_cc, raw_conv_topic, raw_msgid, has_attach_prop,
+                ) = meta_batch
+                subject_val = raw_subject.strip() if isinstance(raw_subject, str) else _text_property(getattr(item, "Subject", ""))
+                sender_name_val = raw_sender_name.strip() if isinstance(raw_sender_name, str) else _text_property(getattr(item, "SenderName", ""))
+                sender_type_val = raw_sender_type if isinstance(raw_sender_type, str) else None
+                sender_addr_val = raw_sender_addr if isinstance(raw_sender_addr, str) else None
+                sender_smtp_val = raw_sender_smtp if isinstance(raw_sender_smtp, str) else ""
+                to_val = raw_to.strip() if isinstance(raw_to, str) else _text_property(getattr(item, "To", ""))
+                cc_val = raw_cc.strip() if isinstance(raw_cc, str) else _text_property(getattr(item, "CC", ""))
+                conv_topic_val = raw_conv_topic.strip() if isinstance(raw_conv_topic, str) else _text_property(getattr(item, "ConversationTopic", ""))
+                msgid_val = raw_msgid.strip() if isinstance(raw_msgid, str) else _item_internet_message_id(item)
+                sender_email_val = _resolve_sender_email(
+                    item,
+                    self._ex_smtp_cache,
+                    sender_type=sender_type_val,
+                    raw_addr=sender_addr_val,
+                    preloaded_smtp=sender_smtp_val,
+                )
+            else:
+                subject_val = str(getattr(item, "Subject", "") or "").strip()
+                sender_name_val = str(getattr(item, "SenderName", "") or "").strip()
+                sender_email_val = _resolve_sender_email(item, self._ex_smtp_cache)
+                to_val = str(getattr(item, "To", "") or "").strip()
+                cc_val = str(getattr(item, "CC", "") or "").strip()
+                conv_topic_val = str(getattr(item, "ConversationTopic", "") or "").strip()
+                msgid_val = _item_internet_message_id(item)
+
+            body_html = str(getattr(item, "HTMLBody", "") or "")
+            no_attachments = (has_attach_prop is False) or (type(has_attach_prop) is int and has_attach_prop == 0)
+            skip_attachments = no_attachments and ("cid:" not in body_html.lower())
+            raw_attachments = None if skip_attachments else getattr(item, "Attachments", None)
             if raw_attachments is not None:
                 for idx, att in enumerate(raw_attachments):
                     att_type = int(getattr(att, "Type", OL_ATTACH_BY_VALUE) or OL_ATTACH_BY_VALUE)
@@ -1765,43 +1828,6 @@ class OutlookMailService:
                         )
                     )
 
-            # Batch scalar metadata in 1 COM RPC; fall back per field when missing/oversized (>32KB).
-            try:
-                item_accessor = getattr(item, "PropertyAccessor", None)
-            except Exception:
-                item_accessor = None
-            meta_batch = _safe_com_props(item_accessor, _MAIL_META_PROPS)
-            if meta_batch is not None:
-                (
-                    raw_subject, raw_sender_name, raw_sender_type, raw_sender_addr,
-                    raw_sender_smtp, raw_to, raw_cc, raw_conv_topic, raw_msgid,
-                ) = meta_batch
-                subject_val = raw_subject.strip() if isinstance(raw_subject, str) else _text_property(getattr(item, "Subject", ""))
-                sender_name_val = raw_sender_name.strip() if isinstance(raw_sender_name, str) else _text_property(getattr(item, "SenderName", ""))
-                sender_type_val = raw_sender_type if isinstance(raw_sender_type, str) else None
-                sender_addr_val = raw_sender_addr if isinstance(raw_sender_addr, str) else None
-                sender_smtp_val = raw_sender_smtp if isinstance(raw_sender_smtp, str) else ""
-                to_val = raw_to.strip() if isinstance(raw_to, str) else _text_property(getattr(item, "To", ""))
-                cc_val = raw_cc.strip() if isinstance(raw_cc, str) else _text_property(getattr(item, "CC", ""))
-                conv_topic_val = raw_conv_topic.strip() if isinstance(raw_conv_topic, str) else _text_property(getattr(item, "ConversationTopic", ""))
-                msgid_val = raw_msgid.strip() if isinstance(raw_msgid, str) else _item_internet_message_id(item)
-                sender_email_val = _resolve_sender_email(
-                    item,
-                    self._ex_smtp_cache,
-                    sender_type=sender_type_val,
-                    raw_addr=sender_addr_val,
-                    preloaded_smtp=sender_smtp_val,
-                )
-            else:
-                subject_val = str(getattr(item, "Subject", "") or "").strip()
-                sender_name_val = str(getattr(item, "SenderName", "") or "").strip()
-                sender_email_val = _resolve_sender_email(item, self._ex_smtp_cache)
-                to_val = str(getattr(item, "To", "") or "").strip()
-                cc_val = str(getattr(item, "CC", "") or "").strip()
-                conv_topic_val = str(getattr(item, "ConversationTopic", "") or "").strip()
-                msgid_val = _item_internet_message_id(item)
-
-            body_html = str(getattr(item, "HTMLBody", "") or "")
             visible_html = _INVISIBLE_HTML_RE.sub("", body_html)
             has_visible_body = (
                 any(
