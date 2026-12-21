@@ -269,6 +269,9 @@ def build_parser(common):
     orient_parser.add_argument("--paths", nargs="+", metavar="PATH", help="Paths to classify.")
     orient_parser.add_argument("--max-chars", type=positive_int, default=8000, help="Maximum serialized context size.")
     orient_parser.add_argument("--log-entries", type=nonnegative_int, default=5, help="Recent log entry limit.")
+    orient_parser.add_argument(
+        "--active-plans", type=nonnegative_int, default=10, help="Active plan limit, newest first (default: 10)."
+    )
     orient_parser.add_argument("--search-limit", type=nonnegative_int, default=5, help="Retrieval candidate limit.")
 
     impact_parser = sub["impact"]
@@ -765,9 +768,10 @@ def registered_entrypoints(root, validator):
     return entries
 
 
-def lifecycle_records(root, validator, patterns, fields, active_only=False):
+def lifecycle_records(root, validator, patterns, fields, active_only=False, newest_first=False):
     paths = {path for pattern in patterns for path in root.glob(pattern)}
-    records = []
+    dated_records = []
+    date_re = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
     for path in sorted(paths):
         if path.name.lower() == "readme.md":
             continue
@@ -781,13 +785,22 @@ def lifecycle_records(root, validator, patterns, fields, active_only=False):
             and not validator.metadata_values(metadata.get("next_action"))
         ):
             continue
-        record = {"path": path.relative_to(root).as_posix()}
+        rel_path = path.relative_to(root).as_posix()
+        record = {"path": rel_path}
         for field in fields:
             values = validator.metadata_values(metadata.get(field))
             if values:
                 record[field] = "; ".join(values)
-        records.append(record)
-    return records
+        date_key = ""
+        if newest_first:
+            for candidate in (*validator.metadata_values(metadata.get("last_updated")), rel_path):
+                if match := date_re.search(candidate):
+                    date_key = match.group(1)
+                    break
+        dated_records.append((date_key, rel_path, record))
+    if newest_first:
+        dated_records.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in dated_records]
 
 
 def recent_log(root, validator, limit):
@@ -904,6 +917,17 @@ def orient(root, args):
         root, validator, ("docs/adr/*.md", "docs/ADR*.md"),
         ("decision_id", "decision_status", "implementation_status", "title"),
     )
+    all_active_plans = lifecycle_records(
+        root, validator, ("docs/plans/*.md", "docs/*PLAN*.md"),
+        ("plan_id", "status", "title", "next_action"), active_only=True, newest_first=True,
+    )
+    plan_limit = getattr(args, "active_plans", 10)
+    active_plans = all_active_plans[:plan_limit]
+    if len(all_active_plans) > len(active_plans):
+        diagnostics["active_plans_limited"] = {
+            "shown": len(active_plans),
+            "total": len(all_active_plans),
+        }
     data = {
         "reading_order": reading_order,
         "entrypoints": entries,
@@ -914,10 +938,7 @@ def orient(root, args):
         "active_adrs": [
             adr for adr in adrs if adr.get("decision_status", "").lower() not in {"superseded", "rejected"}
         ],
-        "active_plans": lifecycle_records(
-            root, validator, ("docs/plans/*.md", "docs/*PLAN*.md"),
-            ("plan_id", "status", "title", "next_action"), active_only=True,
-        ),
+        "active_plans": active_plans,
         "recent_log_entries": recent_log(root, validator, args.log_entries),
         "intelligence_summary": intelligence_inventory(root, validator, diagnostics),
         "retrieval": orient_retrieval(root, args.task, args.search_limit, diagnostics),

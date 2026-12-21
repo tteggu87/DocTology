@@ -251,6 +251,38 @@ class RepoDocsHarnessExtensionTests(unittest.TestCase):
             self.assertIn("lessons_warning", res["diagnostics"])
             self.assertIn("inside the repository", res["diagnostics"]["lessons_warning"])
 
+    def test_orient_active_plans_limit_and_newest_first(self):
+        for day in range(1, 13):
+            self.write(
+                f"docs/plans/2026-12-{day:02d}-plan-{day:02d}.md",
+                f"---\nstatus: active\nplan_id: PLAN-{day:02d}\ntitle: Plan {day:02d}\n---\n# Plan {day:02d}\n",
+            )
+        # Frontmatter last_updated overrides an undated filename so newer updates sort first.
+        self.write(
+            "docs/plans/PLAN-UPDATED.md",
+            "---\nstatus: in_progress\nplan_id: PLAN-UPD\nlast_updated: 2026-12-20\ntitle: Updated\n---\n# Updated\n",
+        )
+
+        default_res = self.run_cli("orient")
+        default_ids = [item["plan_id"] for item in default_res["data"]["active_plans"]]
+        self.assertEqual(len(default_ids), 10)
+        self.assertEqual(default_ids[0], "PLAN-UPD")
+        self.assertEqual(default_ids[1], "PLAN-12")
+        self.assertEqual(default_ids[-1], "PLAN-04")
+        self.assertEqual(default_res["diagnostics"]["active_plans_limited"], {"shown": 10, "total": 13})
+
+        limited_res = self.run_cli("orient", "--active-plans", "2")
+        self.assertEqual([item["plan_id"] for item in limited_res["data"]["active_plans"]], ["PLAN-UPD", "PLAN-12"])
+        self.assertEqual(limited_res["diagnostics"]["active_plans_limited"], {"shown": 2, "total": 13})
+
+        zero_res = self.run_cli("orient", "--active-plans", "0")
+        self.assertEqual(zero_res["data"]["active_plans"], [])
+        self.assertEqual(zero_res["diagnostics"]["active_plans_limited"], {"shown": 0, "total": 13})
+
+        all_res = self.run_cli("orient", "--active-plans", "20")
+        self.assertEqual(len(all_res["data"]["active_plans"]), 13)
+        self.assertNotIn("active_plans_limited", all_res["diagnostics"])
+
 
 if __name__ == "__main__":
     unittest.main()
