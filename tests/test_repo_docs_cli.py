@@ -324,7 +324,8 @@ class RepoDocsCliTests(unittest.TestCase):
         self.assertNotIn("Old event", data["recent_log_entries"][0])
         self.assertLess(len(data["recent_log_entries"][0]), 1520)
         self.assertEqual(data["intelligence_summary"]["files"], ["intelligence/glossary.yaml"])
-        self.assertIn("pyyaml_unavailable", packet["diagnostics"])
+        self.assertEqual(data["intelligence_summary"]["yaml_keys"], {"intelligence/glossary.yaml": ["terms"]})
+        self.assertNotIn("pyyaml_unavailable", packet["diagnostics"])
         self.assertIn("ready", json.dumps(data["retrieval"]["status"]))
         hit, = data["retrieval"]["results"]
         self.assertEqual(hit["path"], "docs/README.md")

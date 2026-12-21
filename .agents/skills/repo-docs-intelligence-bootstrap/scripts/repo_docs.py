@@ -821,21 +821,25 @@ def intelligence_inventory(root, validator, diagnostics):
     directory = root / "intelligence"
     yaml_keys = {}
     files = []
-    if validator.yaml is None:
-        diagnostics["pyyaml_unavailable"] = "PyYAML is unavailable. Showing file paths."
     if in_repo(root, directory) is None:
         return {"files": files, "yaml_keys": yaml_keys}
+    if validator.yaml is not None:
+        yaml_loader = validator.yaml.safe_load
+        yaml_errors = (OSError, UnicodeError, RecursionError, validator.yaml.YAMLError)
+    else:
+        yaml_loader = load_sibling("repo_docs_yaml").parse_simple_yaml
+        yaml_errors = (OSError, UnicodeError, RecursionError, ValueError)
     for path in sorted(directory.rglob("*")):
         resolved = in_repo(root, path)
         if resolved is None or not resolved.is_file():
             continue
         relative = path.relative_to(root).as_posix()
         files.append(relative)
-        if validator.yaml is None or path.suffix.lower() not in {".yaml", ".yml"}:
+        if path.suffix.lower() not in {".yaml", ".yml"}:
             continue
         try:
-            payload = validator.yaml.safe_load(resolved.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, RecursionError, validator.yaml.YAMLError):
+            payload = yaml_loader(resolved.read_text(encoding="utf-8"))
+        except yaml_errors:
             diagnostics.setdefault("unparsed_intelligence", []).append(relative)
             continue
         if isinstance(payload, dict):
