@@ -383,17 +383,18 @@ class TestOutlookToMarkdown(unittest.TestCase):
     def test_asset_names_formats_and_bmp_metadata(self) -> None:
         attachments = [AttachmentData(f"도표 100% #(1) [note].{ext}", content_bytes=_PNG_BYTES)
                        for ext in ("PNG", "JPG", "JPEG", "GIF", "WEBP", "BMP")]
+        attachments.append(AttachmentData("summary.pdf", size=4096))
         attachments[0].content_id = "<img@local>"
         html = '<img data-src="thumb" src="cid:img%40local" alt="[도표]">'
         result = export_messages_to_raw(
             [EmailMessage("a", "s", "f", "test", body_html=html, attachments=attachments)], self.out)
         text = Path(result.exported_files[0]).read_text(encoding="utf-8")
-        self.assertEqual(result.images_saved, 5)
+        self.assertEqual(result.images_saved, 6)
         self.assertIn("![_도표_](assets/", text)
         self.assertIn("## 첨부 파일", text)
-        self.assertIn(".BMP", text)
+        self.assertIn("summary.pdf", text)
         for image in (self.out / "assets").iterdir():
-            self.assertRegex(image.name, r"^[\w-]+\.(png|jpg|jpeg|gif|webp)$")
+            self.assertRegex(image.name, r"^[\w-]+\.(png|jpg|jpeg|gif|webp|bmp)$")
             self.assertIn(f"](assets/{image.name})", text)
 
     def test_batch_index_and_utf8_byte_limit(self) -> None:
@@ -705,10 +706,11 @@ class TestOutlookToMarkdown(unittest.TestCase):
         with OutlookMailService(app_factory=lambda: _FakeOutlookApp([folder])) as svc:
             rows = svc.list_message_previews("Mail")
             self.assertEqual([m["senderEmail"] for m in rows], ["direct@x", "actual-sender@x", "gal@x", "gal@x"])
+            messages[0].Sender.GetExchangeUser.assert_not_called()
             self.assertEqual(svc._ex_smtp_cache[messages[3].SenderEmailAddress], "gal@x")
             list(svc.iter_messages("Mail", save_images=False))
         sender.GetExchangeUser.assert_called_once_with()
-        messages[0].Sender.GetExchangeUser.assert_not_called()
+        messages[0].Sender.GetExchangeUser.assert_called_once_with()
 
         sender.GetExchangeUser.side_effect = RuntimeError("offline")
         sender.PropertyAccessor = _FakePropertyAccessor({})
@@ -1298,6 +1300,114 @@ class TestOutlookToMarkdown(unittest.TestCase):
         self.assertNotIn("MSO-ONLY-NOISE", md)
         self.assertIn("뉴스레터 핵심 본문", md)
         self.assertIn("실제 보고 내용", md)
+
+
+    def test_sender_department_gal_lookup_and_cache(self) -> None:
+        now = datetime.now(timezone.utc)
+        ex_item_1 = _FakeMailItem(entry_id="d1", store_id="S", subject="보고 1", received=now,
+                                  sender_email="/O=CORP/CN=QUALITY")
+        ex_item_2 = _FakeMailItem(entry_id="d2", store_id="S", subject="보고 2", received=now,
+                                  sender_email="/O=CORP/CN=QUALITY")
+        ex_user = _FakeExchangeUser("q@corp.com")
+        ex_user.Department = "품질보증팀"
+        shared_sender = Mock(GetExchangeUser=Mock(return_value=ex_user), PropertyAccessor=_FakePropertyAccessor({}))
+        ex_item_1.Sender = ex_item_2.Sender = shared_sender
+
+        prop_item = _FakeMailItem(entry_id="d3", store_id="S", subject="보고 3", received=now,
+                                  sender_email="/O=CORP/CN=PROD")
+        empty_user = _FakeExchangeUser("p@corp.com")
+        empty_user.Department = ""
+        prop_sender = Mock(
+            GetExchangeUser=Mock(return_value=empty_user),
+            PropertyAccessor=_FakePropertyAccessor({outlook_mail.PR_DEPARTMENT_NAME: "생산기술팀"}),
+        )
+        prop_item.Sender = prop_sender
+
+        ext_item = _FakeMailItem(entry_id="d4", store_id="S", subject="외부", received=now,
+                                 sender_type="SMTP", sender_email="vendor@other.com")
+        ext_item.Sender = Mock(GetExchangeUser=Mock(side_effect=AssertionError("SMTP sender must not query GAL")))
+
+        folder = _FakeFolder("Inbox", items=[ex_item_1, ex_item_2, prop_item, ext_item])
+        smtp_cache: dict[str, str] = {}
+        dept_cache: dict[str, str] = {}
+        with OutlookMailService(
+            app_factory=lambda: _FakeOutlookApp([folder]),
+            ex_smtp_cache=smtp_cache,
+            ex_dept_cache=dept_cache,
+        ) as svc:
+            msgs = list(svc.iter_messages("Inbox", save_images=False))
+        by_id = {m.entry_id: m for m in msgs}
+        self.assertEqual(by_id["d1"].sender_department, "품질보증팀")
+        self.assertEqual(by_id["d2"].sender_department, "품질보증팀")
+        self.assertEqual(by_id["d3"].sender_department, "생산기술팀")
+        self.assertEqual(by_id["d4"].sender_department, "")
+        shared_sender.GetExchangeUser.assert_called_once_with()
+        ext_item.Sender.GetExchangeUser.assert_not_called()
+        result = export_messages_to_raw([by_id["d1"], by_id["d4"]], self.out)
+        md_q = Path(result.exported_files[0]).read_text(encoding="utf-8")
+        md_ext = Path(result.exported_files[1]).read_text(encoding="utf-8")
+        self.assertIn('sender_department: "품질보증팀"', md_q)
+        self.assertNotIn("sender_department:", md_ext)
+
+    def test_table_preview_sanitizes_exchange_dn_and_reuses_smtp_cache(self) -> None:
+        now = datetime.now(timezone.utc)
+        dn_cached = "/O=CORP/CN=KNOWN"
+        dn_unknown = "/O=CORP/CN=UNKNOWN"
+
+        class _TableFolder(_FakeFolder):
+            def GetTable(self):
+                rows = [
+                    ("e1", "Known", "김철수", now, "IPM.Note", False, "", dn_cached, "EX", ""),
+                    ("e2", "Unknown", "이영희", now, "IPM.Note", False, "", dn_unknown, "EX", ""),
+                ]
+                tbl = Mock()
+                tbl.Columns = Mock()
+                tbl.Sort = Mock()
+                idx = {"i": 0}
+                def _next():
+                    i = idx["i"]
+                    idx["i"] += 1
+                    row = Mock()
+                    row.GetValues = Mock(return_value=rows[i])
+                    return row
+                type(tbl).EndOfTable = property(lambda _self: idx["i"] >= len(rows))
+                tbl.GetNextRow = _next
+                return tbl
+
+        folder = _TableFolder("Inbox", store_id="S")
+        with OutlookMailService(
+            app_factory=lambda: _FakeOutlookApp([folder]),
+            ex_smtp_cache={dn_cached: "kim@corp.com"},
+        ) as svc:
+            previews = svc.list_message_previews("Inbox")
+        by_id = {p["entryId"]: p for p in previews}
+        self.assertEqual(by_id["e1"]["senderEmail"], "kim@corp.com")
+        self.assertEqual(by_id["e2"]["senderEmail"], "")
+
+    def test_save_document_attachments_and_oversized_skip(self) -> None:
+        msg = EmailMessage(
+            "doc1", "S", "Inbox", "첨부 테스트",
+            attachments=[
+                AttachmentData("report.txt", size=12, content_bytes=b"hello world!"),
+                AttachmentData("huge.pdf", size=30_000_000, content_bytes=b""),
+            ],
+        )
+        msg.attachments[1].oversized = True
+        called = []
+        result = export_messages_to_raw(
+            [msg], self.out,
+            save_attachments=True,
+            extract_attachments=True,
+            attachment_extractor=lambda path, rel: (called.append(rel), f"# Extracted {path.name}")[1],
+            dest_rel_dir="raw/outlook/inbox",
+        )
+        self.assertEqual(result.attachments_saved, 1)
+        saved_md = Path(result.exported_files[0]).read_text(encoding="utf-8")
+        self.assertIn("](attachments/", saved_md)
+        self.assertIn(".extracted.md)", saved_md)
+        self.assertIn("25MB 초과 미저장", saved_md)
+        self.assertEqual(len(called), 1)
+        self.assertTrue(called[0].startswith("raw/outlook/inbox/attachments/"))
 
 
 if __name__ == "__main__":

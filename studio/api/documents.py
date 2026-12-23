@@ -33,7 +33,14 @@ from studio.core.extractors import (
     parse_original_source_meta,
 )
 from studio.core.gates import file_digest, validate_source_path
-from studio.core.retrieval import DocumentInventory
+from studio.core.retrieval import (
+    DocumentInventory,
+    _MD_LINK_RE,
+    _WIKI_LINK_RE,
+    _file_stamp,
+    _read_regular_snapshot,
+    is_outlook_path,
+)
 from studio.core.source_status import source_outcomes
 
 if TYPE_CHECKING:
@@ -72,22 +79,255 @@ _RAW_MIME = {
 }
 
 
+_SNIPPET_MAX_CHARS = 180
+_SUGGESTED_LIMIT = 3
+_SUGGESTED_SCAN_FILES = 48
+_BACKLINK_CACHE_MAX = 512
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_BACKLINK_CACHE: dict[tuple[str, str, tuple[int, int, int, int, int]], dict[str, Any]] = {}
+
+
+def _clean_snippet(text: str, limit: int = _SNIPPET_MAX_CHARS) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _mask_fenced_code(text: str) -> str:
+    """Replace fenced code block contents with spaces while preserving char offsets and line breaks."""
+    out: list[str] = []
+    closing: re.Pattern[str] | None = None
+    for part in text.splitlines(keepends=True):
+        stripped = part.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+        ending = part[len(stripped):]
+        if closing is not None:
+            out.append(" " * len(stripped) + ending)
+            if closing.match(stripped.strip()):
+                closing = None
+            continue
+        match = _FENCE_OPEN_RE.match(stripped)
+        if match:
+            marker = match.group(1)
+            closing = re.compile(rf"^{re.escape(marker[0])}{{{len(marker)},}}\s*$")
+            out.append(" " * len(stripped) + ending)
+            continue
+        out.append(part)
+    return "".join(out)
+
+
+def _read_safe_text(app: "StudioServerApp", rel_path: str, inventory: DocumentInventory) -> str:
+    fpath = inventory.get(rel_path)
+    if fpath is None or not app.retrieval._is_safe_regular_file(fpath):
+        return ""
+    try:
+        before = fpath.lstat()
+        raw = _read_regular_snapshot(fpath, before)
+    except (OSError, ValueError):
+        return ""
+    return raw.decode("utf-8", errors="replace")
+
+
+def _extract_backlink_context(
+    app: "StudioServerApp", source_path: str, target_path: str, inventory: DocumentInventory,
+) -> dict[str, Any]:
+    fpath = inventory.get(source_path)
+    cache_key: tuple[str, str, tuple[int, int, int, int, int]] | None = None
+    if fpath is not None and _trust_stat_only_cache():
+        try:
+            cache_key = (str(fpath), target_path, _file_stamp(fpath.lstat()))
+            cached = _BACKLINK_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+        except OSError:
+            cache_key = None
+    text = _read_safe_text(app, source_path, inventory)
+    if not text:
+        return {"snippet": "", "offset": 0, "line": 0}
+    masked = _mask_fenced_code(text)
+    matches: list[tuple[int, str, bool]] = []
+    if "](" in masked:
+        for match in _MD_LINK_RE.finditer(masked):
+            raw_target = match.group(1).strip()
+            if raw_target and not raw_target.startswith(("http://", "https://", "mailto:")):
+                matches.append((match.start(), raw_target, True))
+    if "[[" in masked:
+        for match in _WIKI_LINK_RE.finditer(masked):
+            raw_target = match.group(1).strip()
+            if raw_target:
+                matches.append((match.start(), raw_target, False))
+    matches.sort(key=lambda item: item[0])
+    result = {"snippet": "", "offset": 0, "line": 0}
+    for pos, raw_target, is_md in matches:
+        resolved = app.retrieval._resolve_raw_link_targets(
+            source_path,
+            (raw_target,) if is_md else (),
+            () if is_md else (raw_target,),
+            inventory,
+        )
+        if target_path in resolved:
+            line_start = 0
+            line_no = 1
+            for br in _LINE_BREAK.finditer(text, 0, pos):
+                line_start = br.end()
+                line_no += 1
+            next_br = _LINE_BREAK.search(text, pos)
+            line_end = next_br.start() if next_br is not None else len(text)
+            snippet = _clean_snippet(text[line_start:line_end])
+            offset = pos if (pos - line_start) > (_PREVIEW_CHARS // 2) else line_start
+            result = {"snippet": snippet, "offset": offset, "line": line_no}
+            break
+    if cache_key is not None:
+        if len(_BACKLINK_CACHE) >= _BACKLINK_CACHE_MAX:
+            _BACKLINK_CACHE.pop(next(iter(_BACKLINK_CACHE)))
+        _BACKLINK_CACHE[cache_key] = dict(result)
+    return result
+
+
+def _first_content_snippet(text: str) -> str:
+    body = re.sub(r"^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)", "", text)
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "```", "~~~", "---", "***", "___")):
+            continue
+        return _clean_snippet(line)
+    return ""
+
+
+def _build_suggestion_query(title: str, text: str) -> str:
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    body = re.sub(r"^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)", "", text)
+    for raw_line in body.splitlines():
+        m = _HEADING_RE.match(raw_line.strip())
+        if m:
+            heading = m.group(1).strip()
+            if heading and heading not in parts:
+                parts.append(heading)
+            if len(parts) >= 4:
+                break
+    return " ".join(parts)[:300].strip()
+
+
+def _suggested_relations(
+    app: "StudioServerApp",
+    path: str,
+    *,
+    title: str,
+    raw_sources: set[str],
+    excluded: set[str],
+    titles: dict[str, str],
+    inventory: DocumentInventory,
+    limit: int = _SUGGESTED_LIMIT,
+) -> list[dict[str, str]]:
+    if path.startswith(("raw/", "wiki/_meta/")):
+        return []
+    target_is_outlook = is_outlook_path(path)
+    seen = set(excluded) | {path}
+    results: list[dict[str, str]] = []
+
+    def _admit(cand_path: str) -> bool:
+        if not cand_path or cand_path in seen or cand_path not in inventory:
+            return False
+        if cand_path.startswith(("raw/", "wiki/_meta/")):
+            return False
+        if is_outlook_path(cand_path) != target_is_outlook:
+            return False
+        return True
+
+    if app.mode == "wiki" and raw_sources:
+        for cand_path in app.store.ingest_targets_for_sources(
+            sorted(raw_sources), exclude_target=path, limit=limit * 2,
+        ):
+            if not _admit(cand_path):
+                continue
+            seen.add(cand_path)
+            snippet = _first_content_snippet(_read_safe_text(app, cand_path, inventory))
+            results.append({
+                "path": cand_path,
+                "title": titles.get(cand_path) or Path(cand_path).stem,
+                "reason": "같은 원문 공유",
+                "snippet": snippet,
+            })
+            if len(results) >= limit:
+                return results
+
+    source_text = _read_safe_text(app, path, inventory)
+    query = _build_suggestion_query(title, source_text)
+    if not query:
+        return results
+    search_res = app.retrieval.search(
+        query,
+        lexical_only=True,
+        limit=limit + len(seen) + 4,
+        scope="wiki",
+        max_scan_files=_SUGGESTED_SCAN_FILES,
+        inventory=inventory,
+    )
+    for cand in search_res.candidates:
+        if not _admit(cand.path):
+            continue
+        seen.add(cand.path)
+        results.append({
+            "path": cand.path,
+            "title": cand.title or titles.get(cand.path) or Path(cand.path).stem,
+            "reason": "유사 주제",
+            "snippet": _clean_snippet(cand.snippet),
+        })
+        if len(results) >= limit:
+            break
+    return results
+
+
 def _document_relations(
     app: "StudioServerApp", path: str, inventory: DocumentInventory | None = None,
-) -> dict[str, list[dict[str, str]]]:
+) -> dict[str, list[dict[str, Any]]]:
     graph = app.retrieval.build_knowledge_graph(inventory=inventory)
     titles = {node["id"]: node["title"] for node in graph["nodes"]}
     outgoing, incoming, raw = set(), set(), set()
     for edge in graph["edges"]:
         if edge["source"] == path:
             outgoing.add(edge["target"])
+            if edge.get("bidirectional"):
+                incoming.add(edge["target"])
         if edge["target"] == path:
             incoming.add(edge["source"])
+            if edge.get("bidirectional"):
+                outgoing.add(edge["source"])
     raw.update(p for p in outgoing | incoming if p.startswith("raw/"))
-    raw.update(app.store.ingest_sources_for_target(path))
+    if app.mode == "wiki":
+        raw.update(app.store.ingest_sources_for_target(path))
+    inv = app.retrieval._request_inventory(inventory) if (incoming or not path.startswith(("raw/", "wiki/_meta/"))) else None
+    incoming_items = []
+    for p in sorted(incoming)[:24]:
+        ctx = _extract_backlink_context(app, p, path, inv) if inv is not None else {"snippet": "", "offset": 0, "line": 0}
+        incoming_items.append({
+            "path": p,
+            "title": titles.get(p) or Path(p).stem,
+            "snippet": ctx["snippet"],
+            "offset": ctx["offset"],
+            "line": ctx["line"],
+        })
+    suggested_items = (
+        _suggested_relations(
+            app,
+            path,
+            title=titles.get(path) or Path(path).stem,
+            raw_sources=raw,
+            excluded=outgoing | incoming | raw,
+            titles=titles,
+            inventory=inv,
+        )
+        if inv is not None
+        else []
+    )
     return {
-        key: [{"path": p, "title": titles.get(p) or Path(p).stem} for p in sorted(paths)[:24]]
-        for key, paths in (("outgoing", outgoing), ("incoming", incoming), ("rawSources", raw))
+        "outgoing": [{"path": p, "title": titles.get(p) or Path(p).stem} for p in sorted(outgoing)[:24]],
+        "incoming": incoming_items,
+        "rawSources": [{"path": p, "title": titles.get(p) or Path(p).stem} for p in sorted(raw)[:24]],
+        "suggested": suggested_items,
     }
 
 

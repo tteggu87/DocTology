@@ -766,10 +766,10 @@ function createTrackerBoardCard(card, onSelectPath) {
   button.dataset.card = card.id;
   button.dataset.status = card.status;
   const label = card.title || (path ? fileName(path) : card.id);
-  button.title = [label, card.reportCount ? card.reportCount + "건 배치" : "", card.error || ""].filter(Boolean).join("\n");
+  button.title = [label, card.error || ""].filter(Boolean).join("\n");
   const head = html("span", "kanban-card-head");
   head.append(
-    html("span", "file-format", card.reportCount > 1 ? "BATCH" : card.status === "skipped" ? "SKIP" : "MSG"),
+    html("span", "file-format", card.status === "skipped" ? "SKIP" : "MSG"),
     html("strong", "card-filename", label),
   );
   button.append(head);
@@ -944,6 +944,9 @@ export function createTrackerPipelineDeck(hostElement, { onSelectPath } = {}) {
     for (const card of run.cards.values()) {
       if (selected) {
         if (selected.startsWith("worker-") && workerKey(card.workerSlot) !== selected) continue;
+        if (selected === "verify_and_store" && !["verifying", "done", "failed"].includes(card.status)) continue;
+        if (["embed_and_cluster", "tie_break_links", "project_radar"].includes(selected)
+            && !["verifying", "done"].includes(card.status)) continue;
       }
       buckets[trackerColumnOf(card.status)].push(card);
     }
@@ -960,7 +963,7 @@ export function createTrackerPipelineDeck(hostElement, { onSelectPath } = {}) {
       const lane = view.workers.get(key);
       const status = lane ? lane.status : run.nodes[key].status;
       const detail = lane
-        ? (lane.active ? lane.active.title : lane.processed ? lane.processed + "배치 완료" : "대기")
+        ? (lane.active ? lane.active.title : lane.processed ? lane.processed + "건 완료" : "대기")
         : trackerStageDetail(key, run);
       item.g.setAttribute("data-status", status);
       item.g.setAttribute("aria-pressed", String(selected === key));
@@ -988,10 +991,10 @@ export function createTrackerPipelineDeck(hostElement, { onSelectPath } = {}) {
     if (selected) setText(filter, "필터: " + (lane ? "W" + lane.slot : trackerStages[selected]) + " ✕");
     const fields = [];
     if (lane) {
-      fields.push(["처리 배치", lane.processed + "건"]);
+      fields.push(["처리 보고서", lane.processed + "건"]);
       for (const id of lane.units) {
         const c = run.cards.get(id);
-        fields.push([c.title || id, [trackerLabels[c.status], c.reportCount > 1 ? c.reportCount + "건" : "", c.durationMs == null ? "" : seconds(c.durationMs), c.error].filter(Boolean).join(" · ")]);
+        fields.push([c.title || id, [trackerLabels[c.status], c.durationMs == null ? "" : seconds(c.durationMs), c.error].filter(Boolean).join(" · ")]);
       }
     } else {
       const data = run.nodes[key].data;

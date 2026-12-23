@@ -27,6 +27,7 @@ export function createReaderController({
   let pdfLocation = "";
   let citationTarget = null;
   let documentRequest = 0;
+  let relationsController = null;
 
   function openCitation(receipt) {
     return openDocumentProxy(receipt.path, receipt.heading, receipt.sha256, receipt.excerpt, false, receipt);
@@ -128,9 +129,10 @@ export function createReaderController({
     const line = content.split(/\r?\n/).map(s => s.trim()).find(s =>
       s && !/^(?:#{1,6}(?:\s|$)|`{3,}|~{3,}|[-_*]{3,}$)/.test(s));
     if (!line) return anchor;
-    const phrase = normalize(renderMarkdownDom(line, { sourcePath: path }).textContent).slice(0, 80).trim();
+    const cleanedLine = line.replace(/\u2026+$/, "").trim();
+    const phrase = normalize(renderMarkdownDom(cleanedLine, { knownPaths: knownPathSet(), sourcePath: path }).textContent).slice(0, 80).trim();
     if (!phrase) return anchor;
-    const blocks = [...reader.querySelectorAll("p, li, td, blockquote, pre")];
+    const blocks = [...reader.querySelectorAll("p, li, td, th, blockquote, pre, .md-heading")];
     const matches = blocks.filter(el => !el.closest(".md-properties") &&
       normalize(el.textContent).includes(phrase));
     const match = (anchor && matches.find(el => anchor.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) || matches[0];
@@ -141,7 +143,7 @@ export function createReaderController({
   function renderRelations(relations) {
     const container = $("doc-relations");
     container.replaceChildren();
-    for (const [key, label] of [["rawSources", "원문"], ["outgoing", "이 문서가 참조"], ["incoming", "이 문서를 참조"]]) {
+    for (const [key, label] of [["rawSources", "원문"], ["outgoing", "이 문서가 참조"]]) {
       const items = relations?.[key];
       if (!items?.length) continue;
       const row = element("div", null, "relation-row");
@@ -153,15 +155,71 @@ export function createReaderController({
       }
       container.append(row);
     }
+    const incoming = relations?.incoming;
+    if (incoming?.length) {
+      const row = element("div", null, "relation-row relation-row-rich");
+      row.append(element("strong", incoming.length > 5 ? `이 문서를 참조 (${incoming.length})` : "이 문서를 참조"));
+      const list = element("ul", null, "relation-list");
+      for (const item of incoming) {
+        const entry = element("li", null, "relation-entry");
+        const receipt = Number.isInteger(item.line) && item.line > 0
+          ? { offset: Number.isInteger(item.offset) ? item.offset : 0, line: item.line }
+          : null;
+        const button = actionButton(
+          item.title || item.path,
+          () => openDocumentProxy(item.path, "", "", item.snippet || "", false, receipt),
+          "relation-chip",
+        );
+        button.title = [item.path, item.line > 0 ? `${item.line}행` : "", item.snippet].filter(Boolean).join("\n");
+        entry.append(button);
+        if (item.snippet) {
+          entry.append(element("span", item.snippet, "relation-snippet"));
+        }
+        list.append(entry);
+      }
+      row.append(list);
+      container.append(row);
+    }
+    const suggested = relations?.suggested;
+    if (suggested?.length) {
+      const row = element("div", null, "relation-row relation-row-rich");
+      row.append(element("strong", "관련 후보 (미연결)"));
+      const list = element("ul", null, "relation-list");
+      for (const item of suggested) {
+        const entry = element("li", null, "relation-entry");
+        const button = actionButton(
+          item.title || item.path,
+          () => openDocumentProxy(item.path, "", "", item.snippet || ""),
+          "relation-chip relation-chip-suggested",
+        );
+        button.title = [item.path, item.reason, item.snippet].filter(Boolean).join("\n");
+        entry.append(button);
+        if (item.reason) {
+          entry.append(element("span", item.reason, "relation-reason"));
+        }
+        if (item.snippet) {
+          entry.append(element("span", item.snippet, "relation-snippet"));
+        }
+        list.append(entry);
+      }
+      row.append(list);
+      container.append(row);
+    }
   }
 
   async function loadDocumentRelations(relPath, request) {
+    if (relationsController) relationsController.abort();
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    relationsController = controller;
     try {
-      const data = await apiGet(`/api/v2/files/relations?path=${encodeURIComponent(relPath)}`);
-      if (request !== documentRequest) return;
+      const data = await apiGet(
+        `/api/v2/files/relations?path=${encodeURIComponent(relPath)}`,
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (request !== documentRequest || controller?.signal.aborted) return;
       renderRelations(data?.relations);
     } catch {
-      // Keep the already-rendered document intact if relation lookup fails.
+      // Keep the already-rendered document intact if relation lookup fails or is aborted.
     }
   }
 
@@ -187,6 +245,10 @@ export function createReaderController({
     $("doc-meta").textContent = relPath + " 불러오는 중…";
     $("doc-viewer").textContent = "";
     $("doc-rendered").replaceChildren();
+    if (relationsController) {
+      relationsController.abort();
+      relationsController = null;
+    }
     renderRelations(null);
     $("doc-sha").classList.add("hidden");
     const scroller = $("doc-rendered").parentElement;
@@ -215,6 +277,7 @@ export function createReaderController({
       }
       $("doc-rendered").replaceChildren(renderMarkdownDom(doc.content, {
         knownPaths: knownPathSet(), sourcePath: doc.path, onOpenPath: openDocumentProxy,
+        allowFrontmatter: (doc.firstLine || 1) === 1,
       }));
       enhanceCodeBlocks($("doc-rendered"), doc.content, true);
       const page = receipt?.pageNumber;
@@ -222,7 +285,9 @@ export function createReaderController({
         receipt.originalVerified && doc.originalFile?.pageMode === "layout" &&
         Number.isSafeInteger(page) && page > 0 ? page : null;
       configureOriginal(doc.originalFile, pageNumber);
-      const sourceLine = receipt?.line - (doc.firstLine || 1) + 1;
+      const sourceLine = Number.isInteger(receipt?.line) && receipt.line > 0
+        ? receipt.line - (doc.firstLine || 1) + 1
+        : null;
       citationTarget = changed ? null : locateCitation(heading, highlightExcerpt, doc.path, sourceLine);
       setReaderMode(dialog.open && (preferOriginal || pageNumber) ? "original" : "read");
     } catch (err) {
@@ -285,6 +350,7 @@ export function createReaderController({
     getOriginalFile: () => originalFile,
     setReaderMode,
     openDocument,
+    renderRelations,
     renderReceiptsInspector,
   };
 }

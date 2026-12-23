@@ -19,6 +19,7 @@ import uuid
 
 from studio.core.tracker_projection import (
     cluster_tracker_observations,
+    is_generic_folder_name,
     normalize_tracker_department,
     resolve_tracker_pairs,
     tracker_department_hint,
@@ -326,6 +327,8 @@ class StudioStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_graph_runs_graph_status
+                    ON graph_runs(graph_id, status, updated_at DESC);
                 CREATE TABLE IF NOT EXISTS tracker_config (
                     workspace_root TEXT PRIMARY KEY,
                     source_folders_json TEXT NOT NULL DEFAULT '[]',
@@ -881,6 +884,65 @@ class StudioStore:
             ).fetchall()
         return [row["source_path"] for row in rows]
 
+    def ingest_targets_for_sources(
+        self, source_paths: list[str], *, exclude_target: str = "", limit: int = 8,
+    ) -> list[str]:
+        """Find other wiki pages mapped from any of the given raw source paths in certified runs."""
+        sources = sorted({p for p in source_paths if isinstance(p, str) and p.startswith("raw/")})[:24]
+        if not sources:
+            return []
+        placeholders = ",".join("?" for _ in sources)
+        params: list[Any] = [
+            *sources, exclude_target,
+            *sources, exclude_target,
+            *sources, exclude_target,
+            max(1, int(limit)),
+        ]
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT target_path FROM (
+                    SELECT json_extract(unit.value, '$.targetPath') AS target_path
+                    FROM graph_runs AS run, json_each(run.state_json, '$.unit_mappings') AS unit
+                    WHERE run.graph_id = 'wiki_ingest'
+                      AND run.status = 'certified'
+                      AND json_extract(unit.value, '$.sourcePath') IN ({placeholders})
+                      AND target_path GLOB 'wiki/*'
+                      AND target_path NOT GLOB 'wiki/_meta/*'
+                      AND target_path != ?
+                    UNION
+                    SELECT target.value AS target_path
+                    FROM graph_runs AS run, json_each(run.state_json, '$.written_targets') AS target
+                    WHERE run.graph_id = 'wiki_ingest'
+                      AND run.status = 'certified'
+                      AND NOT EXISTS (SELECT 1 FROM json_each(run.state_json, '$.unit_mappings'))
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(run.state_json, '$.source_paths') AS src
+                          WHERE src.value IN ({placeholders})
+                      )
+                      AND target_path GLOB 'wiki/*'
+                      AND target_path NOT GLOB 'wiki/_meta/*'
+                      AND target_path != ?
+                    UNION
+                    SELECT dm.key AS target_path
+                    FROM graph_runs AS run, json_each(run.state_json, '$.draft_manifest') AS dm
+                    WHERE run.graph_id = 'wiki_ingest'
+                      AND run.status = 'certified'
+                      AND NOT EXISTS (SELECT 1 FROM json_each(run.state_json, '$.unit_mappings'))
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(run.state_json, '$.source_paths') AS src
+                          WHERE src.value IN ({placeholders})
+                      )
+                      AND target_path GLOB 'wiki/*'
+                      AND target_path NOT GLOB 'wiki/_meta/*'
+                      AND target_path != ?
+                )
+                ORDER BY target_path LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [row["target_path"] for row in rows if row["target_path"]]
+
     def certified_ingest_runs(self, relative: str) -> Iterator[dict[str, Any]]:
         """Stream matching runs newest first, including history before a failed retry."""
         with self._lock:
@@ -1032,15 +1094,23 @@ class StudioStore:
             )
             if changed:
                 self._bump_tracker_revision(root, sync=reproject)
-            if "department_aliases" in changed:
+            if {"department_aliases", "source_folders"} & changed:
+                effective_aliases = patch.get("department_aliases", existing["department_aliases"])
+                effective_folders = patch.get("source_folders", existing["source_folders"])
                 sources = self._conn.execute(
                     "SELECT * FROM tracker_processed_sources WHERE workspace_root = ?", (root,)
                 ).fetchall()
                 self._conn.executemany(
                     "UPDATE tracker_processed_sources SET department = ? WHERE workspace_root = ? AND source_path = ?",
-                    ((tracker_department_hint(source["source_path"], source["subject"], source["sender"],
-                                              source["raw_department"], patch["department_aliases"]),
-                      root, source["source_path"]) for source in sources),
+                    ((tracker_department_hint(
+                        source["source_path"],
+                        source["subject"],
+                        source["sender"],
+                        "" if (source["raw_department"] == "미분류" or is_generic_folder_name(source["raw_department"]))
+                        else source["raw_department"],
+                        effective_aliases,
+                        source_folders=effective_folders,
+                    ), root, source["source_path"]) for source in sources),
                 )
             if reproject:
                 self._project_tracker(root)

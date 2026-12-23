@@ -50,9 +50,29 @@ export function createOutlookController({
   let bulkRequestAwaitingHeaders = false;
   const BULK_EXPORT_CONFIRM_THRESHOLD = 1000;
 
+  function syncCustomDateVisibility() {
+    const custom = $("email-days-select").value === "custom";
+    $("email-custom-dates").hidden = !custom;
+    return custom;
+  }
+
   function readQueryOptions() {
     const days = $("email-days-select").value;
     const limit = $("email-limit-select").value;
+    if (days === "custom") {
+      const since = $("email-since-input").value.trim();
+      const until = $("email-until-input").value.trim();
+      if (since && until && since > until) {
+        throw new Error("시작일은 종료일보다 늦을 수 없습니다.");
+      }
+      return {
+        days: null,
+        since: since || null,
+        until: until || null,
+        limit: limit === "all" ? null : Number(limit || 100),
+        subfolders: $("email-subfolders-checkbox").checked,
+      };
+    }
     return {
       days: days === "all" ? null : Number(days),
       limit: limit === "all" ? null : Number(limit || 100),
@@ -86,6 +106,9 @@ export function createOutlookController({
     ]) {
       $(id).disabled = busy || !hasFolders;
     }
+    const isCustom = syncCustomDateVisibility();
+    $("email-since-input").disabled = busy || !hasFolders || !isCustom;
+    $("email-until-input").disabled = busy || !hasFolders || !isCustom;
     $("email-folder-list").inert = busy;
     $("email-message-list").inert = busy;
     $("email-folder-select-visible-btn").disabled = busy || !visibleFolders.some(
@@ -106,6 +129,7 @@ export function createOutlookController({
     $("email-clear-selection-btn").disabled = busy || !selectedCount;
     $("email-save-images-checkbox").disabled = busy;
     $("email-ocr-checkbox").disabled = busy;
+    $("email-save-attachments-checkbox").disabled = busy;
     $("email-export-btn").disabled = busy || !available || !selectedCount;
     $("email-export-wiki-btn").disabled = busy || !available || !selectedCount;
     const totalCount = state.emailMessages.length;
@@ -367,6 +391,7 @@ export function createOutlookController({
       ["새로 저장", `${result.exported || 0}통`],
       ["이미 저장됨(스킵)", `${result.skipped || 0}통`],
       ["저장 이미지", `${result.imagesSaved || 0}장`],
+      ...(result.attachmentsSaved > 0 ? [["저장 첨부문서", `${result.attachmentsSaved}건`]] : []),
       ["실패", `${result.failed || 0}건`],
     ];
     for (const [label, value] of stats) {
@@ -621,10 +646,19 @@ export function createOutlookController({
     try {
       const saveImages = $("email-save-images-checkbox").checked;
       const enableOcr = $("email-ocr-checkbox").checked;
+      const saveAttachments = Boolean($("email-save-attachments-checkbox").checked);
       const items = state.emailMessages
         .filter(msg => state.emailSelected.has(msg.dedupKey))
         .map(({ entryId, storeId, folderPath, dedupKey }) => ({ entryId, storeId, folderPath, dedupKey }));
-      const result = await runSelectedEmailExports({ ...loadedQuery, saveImages, enableOcr, dedupKeys, items }, Date.now());
+      const exportPayload = {
+        ...loadedQuery,
+        saveImages,
+        enableOcr,
+        ...(saveAttachments ? { saveAttachments: true } : {}),
+        dedupKeys,
+        items,
+      };
+      const result = await runSelectedEmailExports(exportPayload, Date.now());
       cancelBtn.disabled = true;
       renderEmailExportResult(result);
       const exportedPaths = result.exportedPaths || [];
@@ -710,6 +744,7 @@ export function createOutlookController({
       resetEmailMessageRenderLimit();
       renderEmailFolderOptions();
     });
+    $("email-days-select").addEventListener("change", () => updateEmailControls());
     $("email-query-form").addEventListener("submit", event => void loadOutlookMessages(event));
     $("email-message-filter").addEventListener("input", () => {
       state.emailMessageFilter = $("email-message-filter").value;

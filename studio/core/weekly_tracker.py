@@ -34,7 +34,7 @@ _SIGNATURE = re.compile(r"^[ \t]*--[ \t]*$")
 _QUOTED = re.compile(r"^\s*>\s*")
 _BULLET = re.compile(r"^\s*(?:(?:[-+*•]|\d+[.)])\s+|#{1,6}\s+)")
 _TABLE_RULE_CELL = re.compile(r":?-{2,}:?")
-_ALERTS = {"silent_drop", "copy_paste_stalled", "due_date_slipped", "stalled", "not_analyzed"}
+_ALERTS = {"silent_drop", "overdue", "copy_paste_stalled", "due_date_slipped", "stalled", "not_analyzed"}
 _CONFIG_KEYS = {
     "source_folders": "sourceFolders", "subject_keywords": "subjectKeywords",
     "department_aliases": "departmentAliases", "department_presets": "departmentPresets",
@@ -58,6 +58,7 @@ _EXTRACTION_MAX_TOKENS = 4096
 _EXTRACTION_REASONING_EFFORT = ""
 _BATCH_MAX_REPORTS = 4
 _BATCH_MAX_CHARS = 10_000
+_BATCH_SINGLE_THRESHOLD_CHARS = 4_000
 _EMPTY_GREETING = re.compile(
     r"^(?:안녕하세요[.!?\s]*|수고\s*(?:하십니다|많으십니다|하세요)[.!?\s]*|감사합니다[.!?\s]*|"
     r"이상입니다[.!?\s]*|공유드립니다[.!?\s]*|보고드립니다[.!?\s]*|첨부\s*참고[.!?\s]*)$",
@@ -69,6 +70,20 @@ _EMPTY_REPORT_TEXT = re.compile(
     r"없음|없습니다|n/?a|none|no\s+updates?|nothing\s+to\s+report)[.!?\s-]*$",
     re.IGNORECASE,
 )
+_FORWARD_PREAMBLE = re.compile(
+    r"^(?:안녕하세요[.!?\s]*|수고\s*(?:하십니다|많으십니다|하세요)[.!?\s]*|감사합니다[.!?\s]*|"
+    r"이상입니다[.!?\s]*|공유\s*(?:드립니다|합니다)[.!?\s]*|전달\s*(?:드립니다|합니다)[.!?\s]*|"
+    r"보고\s*(?:드립니다|전달\s*(?:드립니다|합니다))[.!?\s]*|참고\s*(?:바랍니다|부탁\s*(?:드립니다|합니다)|하세요)[.!?\s]*|"
+    r"검토\s*(?:바랍니다|부탁\s*(?:드립니다|합니다))[.!?\s]*|첨부\s*(?:참고|파일\s*참고)[.!?\s]*|"
+    r"(?:금주|이번\s*주)?\s*(?:주간\s*(?:업무\s*)?)?보고(?:서)?\s*(?:공유|전달)\s*(?:드립니다|합니다)[.!?\s]*|"
+    r"fyi[.!?\s]*|please\s+(?:see|find)\s+(?:below|attached)[.!?\s]*|forwarding(?:\s+for\s+your\s+review)?[.!?\s]*)$",
+    re.IGNORECASE,
+)
+_FORWARD_HEADER_LINE = re.compile(
+    r"^\s*(?:from|sent|date|to|cc|subject|보낸\s*사람|보낸\s*(?:시간|날짜|시각)|받는\s*사람|참조|제목)\s*:",
+    re.IGNORECASE,
+)
+_BODY_HEADING = re.compile(r"^\s*##\s*본문\s*$")
 
 _BATCH_EXTRACTION_PROMPT = """
 Extract only actionable commitments or open work from each weekly departmental report in the input `reports` array.
@@ -77,8 +92,12 @@ Return a JSON object {"reports": [{"source_id": "...", "items": [...]}, ...]} co
 Each item has title, owner, analysis_status, summary, next_action, due_date,
 evidence_quote, and optional department. Use analysis_status in_progress,
 blocked, not_analyzed (analysis/check planned), or done (explicit completion).
-Use department only when a section or table explicitly assigns the action to a
-department (for example ■ 품질팀 or [생산기술]). Leave it empty otherwise.
+Use department whenever a section, table, heading, subject, sender header, or
+signature explicitly names the owning or reporting department (for example
+■ 품질팀, [생산기술], 품질팀 주간보고, or 홍길동/품질팀). For multi-department
+reports, assign each action's specific section/table department. Leave
+department empty only when no department evidence appears anywhere in the
+report; never guess.
 Include any relevant change or confirmation in summary. Copy evidence_quote
 verbatim from that same report. Include the action's explicit owner and due date in
 the evidence quote when they are present, including their table cells. Leave
@@ -93,8 +112,12 @@ Return a JSON object {"items": [...]} with one entry per action (or an empty arr
 Each entry has title, owner, analysis_status, summary, next_action, due_date,
 evidence_quote, and optional department. Use analysis_status in_progress,
 blocked, not_analyzed (analysis/check planned), or done (explicit completion).
-Use department only when a section or table explicitly assigns the action to a
-department (for example ■ 품질팀 or [생산기술]). Leave it empty otherwise.
+Use department whenever a section, table, heading, subject, sender header, or
+signature explicitly names the owning or reporting department (for example
+■ 품질팀, [생산기술], 품질팀 주간보고, or 홍길동/품질팀). For multi-department
+reports, assign each action's specific section/table department. Leave
+department empty only when no department evidence appears anywhere in the
+report; never guess.
 Include any relevant change or confirmation in summary. Copy evidence_quote
 verbatim from the report. Include the action's explicit owner and due date in
 the evidence quote when they are present, including their table cells. Leave
@@ -177,10 +200,16 @@ def _walk_reports(root: Path, folders):
                             if entry.is_symlink():
                                 continue
                             if entry.is_dir(follow_symlinks=False):
+                                if name.casefold() in {"assets", "attachments"}:
+                                    continue
                                 sub_path = current / name
                                 if not _is_junction_path(sub_path):
                                     subdirs.append(sub_path)
-                            elif name.lower().endswith(".md") and entry.is_file(follow_symlinks=False):
+                            elif (
+                                name.lower().endswith(".md")
+                                and not name.lower().endswith(".extracted.md")
+                                and entry.is_file(follow_symlinks=False)
+                            ):
                                 md_files.append(name)
                         except OSError:
                             continue
@@ -302,7 +331,12 @@ def _read_report(root: Path, relative: str, config: dict):
         report_date = received.date()
     sender = _text(fields.get("from")) or _text(fields.get("sender"))
     raw_hint = _text(fields.get("department"))
-    raw_department = tracker_department_hint(relative, subject, sender, raw_hint, {})
+    sender_dept = _text(fields.get("sender_department"))
+    source_folders = config.get("source_folders") or ()
+    raw_department = tracker_department_hint(
+        relative, subject, sender, raw_hint, {},
+        sender_department=sender_dept, source_folders=source_folders,
+    )
     received_at = utc.isoformat(timespec="microseconds")
     return ({
         "source_path": relative,
@@ -312,7 +346,11 @@ def _read_report(root: Path, relative: str, config: dict):
         "received_at": received_at,
         "received_at_with_time": received_at if value == explicit_receipt and len(value) > 10 else "",
         "raw_department": raw_department,
-        "department": tracker_department_hint(relative, subject, sender, raw_hint, config["department_aliases"]),
+        "department": tracker_department_hint(
+            relative, subject, sender, raw_hint, config["department_aliases"],
+            sender_department=sender_dept, source_folders=source_folders,
+        ),
+        "sender_department": sender_dept,
         "conversation_id": _text(fields.get("conversation_id")),
         "subject": subject,
         "sender": sender,
@@ -323,6 +361,7 @@ def _config_meta_signature(config: dict) -> tuple:
     return (
         tuple(config.get("subject_keywords") or ()),
         tuple(sorted((config.get("department_aliases") or {}).items())),
+        tuple(config.get("source_folders") or ()),
     )
 
 
@@ -379,35 +418,76 @@ def set_tracker_source_excluded(root, store: StudioStore, path, excluded):
     return store.set_tracker_source_excluded(str(root), path, excluded, source=report[0])
 
 
+def _is_forward_preamble(lines: list[str]) -> bool:
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or set(line) <= set("-=_*|: "):
+            continue
+        cleaned = _BULLET.sub("", unicodedata.normalize("NFKC", line)).strip()
+        if not cleaned or _EMPTY_GREETING.fullmatch(cleaned) or _FORWARD_PREAMBLE.fullmatch(cleaned):
+            continue
+        return False
+    return True
+
+
 def _preprocess_report(report: str) -> tuple[str, int, dict]:
-    """Return the current message, its first source line and embedded metadata."""
+    """Return the current message (unwrapping empty FW wrappers), its 1-based line and frontmatter."""
     frontmatter = _FRONTMATTER.match(report, 0, 24000)
     start = frontmatter.end() if frontmatter else 0
     first_line = report.count("\n", 0, start) + 1
     lines = report[start:].split("\n")
     headers = [re.sub(r"\*\*|__", "", line) for line in lines]
+    preamble_start = next((idx + 1 for idx, line in enumerate(lines) if _BODY_HEADING.match(line)), 0)
+    slice_start = 0
+    unwrapped = False
     end = len(lines)
     seen_body = False
-    for index, line in enumerate(headers):
-        if _ORIGINAL_MESSAGE.fullmatch(line) or _SIGNATURE.fullmatch(line):
+    index = preamble_start
+    while index < len(lines):
+        line = headers[index]
+        if _SIGNATURE.fullmatch(line):
             end = index
             break
-        if seen_body and _REPLY_FROM_KO.match(line):
-            end = index
-            break
-        if seen_body and _REPLY_FROM.match(line) and any(_REPLY_SENT.search(field) for field in headers[index:index + 6]):
+        is_orig = bool(_ORIGINAL_MESSAGE.fullmatch(line))
+        is_ko_from = seen_body and bool(_REPLY_FROM_KO.match(line))
+        is_en_from = (
+            seen_body
+            and bool(_REPLY_FROM.match(line))
+            and any(_REPLY_SENT.search(field) for field in headers[index:index + 6])
+        )
+        if is_orig or is_ko_from or is_en_from:
+            if not unwrapped and _is_forward_preamble(lines[preamble_start:index]):
+                cursor = index + 1 if is_orig else index
+                skipped = 0
+                while cursor < len(lines) and skipped < 12:
+                    candidate = headers[cursor].strip()
+                    if not candidate or _FORWARD_HEADER_LINE.match(headers[cursor]):
+                        cursor += 1
+                        skipped += 1
+                        continue
+                    break
+                while cursor < len(lines) and not lines[cursor].strip():
+                    cursor += 1
+                if cursor < len(lines):
+                    slice_start = cursor
+                    preamble_start = cursor
+                    index = cursor
+                    seen_body = False
+                    unwrapped = True
+                    continue
             end = index
             break
         if line.strip() and not line.strip().startswith("#"):
             seen_body = True
+        index += 1
     # Outlook converters often leave a block of quoted lines at the bottom.
     tail = end
     quoted = False
-    while tail and (not lines[tail - 1].strip() or _QUOTED.match(lines[tail - 1])):
+    while tail > slice_start and (not lines[tail - 1].strip() or _QUOTED.match(lines[tail - 1])):
         quoted |= bool(_QUOTED.match(lines[tail - 1]))
         tail -= 1
     fields = _frontmatter_fields(frontmatter[1]) if frontmatter else {}
-    return "\n".join(lines[:tail if quoted else end]).rstrip(), first_line, fields
+    return "\n".join(lines[slice_start:(tail if quoted else end)]).rstrip(), first_line + slice_start, fields
 
 
 def _normalized_evidence(text: str) -> str:
@@ -546,15 +626,26 @@ def _extract(
 
 
 def _build_extraction_batches(
-    entries: list[dict], *, max_reports: int = _BATCH_MAX_REPORTS, max_chars: int = _BATCH_MAX_CHARS,
+    entries: list[dict],
+    *,
+    max_reports: int = _BATCH_MAX_REPORTS,
+    max_chars: int = _BATCH_MAX_CHARS,
+    single_threshold_chars: int = _BATCH_SINGLE_THRESHOLD_CHARS,
 ) -> list[list[dict]]:
-    """Pack short preprocessed reports into token-budget micro-batches."""
+    """Pack short preprocessed reports into token-budget micro-batches; isolate large ones."""
     max_reports = max(1, int(max_reports))
     batches: list[list[dict]] = []
     current: list[dict] = []
     current_chars = 0
     for entry in entries:
         size = max(1, int(entry.get("char_len", 0)))
+        if size >= single_threshold_chars:
+            if current:
+                batches.append(current)
+                current = []
+                current_chars = 0
+            batches.append([entry])
+            continue
         if current and (len(current) >= max_reports or current_chars + size > max_chars):
             batches.append(current)
             current = []
@@ -609,12 +700,13 @@ def _extract_batch(
 
     by_sid: dict[str, list] | None = None
     try:
+        batch_max_tokens = min(8192, max(_EXTRACTION_MAX_TOKENS, 2048 * len(prepared)))
         request = LLMRequest(
             messages=[
                 LLMMessage("system", _BATCH_EXTRACTION_PROMPT),
                 LLMMessage("user", json.dumps({"reports": payload_reports}, ensure_ascii=False)),
             ],
-            max_tokens=_EXTRACTION_MAX_TOKENS,
+            max_tokens=batch_max_tokens,
             reasoning_effort=reasoning_effort,
             prompt_cache_key=cache_key,
             cancel_check=cancel_check,
@@ -756,12 +848,14 @@ def _item_status(item, observations, latest_week, global_latest, config, today, 
         return "archived"
     if manual == "done" or (analysis == "done" and manual != "active"):
         return "done"
-    due = _day(item["due_date"])
     last_week = last.get("report_week", item["last_seen_week"])
     if latest_week and latest_week == global_latest:
         missing = (_monday(latest_week) - _monday(last_week)).days >= config["drop_weeks"] * 7
-        if missing or (due and today > due):
+        if missing:
             return "silent_drop"
+    due = _day(item["due_date"])
+    if due and today > due:
+        return "overdue"
     if risks["copyPasteDiff"]:
         return "copy_paste_stalled"
     if risks["dueSlipCount"]:
@@ -790,15 +884,7 @@ def _status_matches(selection, status):
     return status in selection.split(",")
 
 
-def get_tracker_state(
-    root, store: StudioStore, *, date_from="", date_to="", preset="8w",
-    departments=None, status="", pinned_only=False, include_deleted=False, today=None,
-    retrieval=None, source_inventory=None, include_alibi=True,
-) -> dict:
-    """Project current tracker state onto a date viewport without model calls."""
-    root = Path(root).resolve(strict=True)
-    today = today or date.today()
-    snapshot = store.tracker_snapshot(str(root))
+def _collect_tracker_coverage(root: Path, snapshot: dict, source_inventory):
     config = snapshot["config"]
     cached = {source["source_path"]: source for source in snapshot["sources"]}
     revision = snapshot["revision"]
@@ -810,10 +896,10 @@ def get_tracker_state(
         dates = coverage[department]
         dates[week] = max(dates.get(week, ""), report_date)
 
-    available = set()
-    for path, source in cached.items():
-        if source["sha256"] and inventory[path]["status"] in {"processed", "changed"}:
-            available.add(path)
+    available = {
+        path for path, source in cached.items()
+        if source["sha256"] and inventory[path]["status"] in {"processed", "changed"}
+    }
     mentions = defaultdict(list)
     for row in snapshot["mentions"]:
         path = row["source_path"]
@@ -827,24 +913,40 @@ def get_tracker_state(
             covered_paths.add(path)
     for path in available:
         source = cached[path]
-        if path not in covered_paths and source.get("skipped_count", 0) > 0:
-            # All extracted items were quarantined; do not advance coverage as a clean empty report.
+        if path in covered_paths or source.get("skipped_count", 0) > 0:
+            # Covered reports track department submission by their extracted items;
+            # quarantined-only reports must not advance coverage as clean empty reports.
             continue
-        if source["department"] and (path not in covered_paths or source["department"] != "미분류"):
+        if source["department"] and source["department"] != "미분류":
             record_coverage(source["department"], source["report_week"], source["report_date"])
     latest = {department: max(weeks) for department, weeks in coverage.items()}
     global_latest = max(latest.values(), default="")
     global_latest_date = max((weeks.get(global_latest, "") for weeks in coverage.values()), default="")
+    return config, cached, revision, inventory, mentions, coverage, covered_paths, latest, global_latest, global_latest_date
+
+
+def get_tracker_state(
+    root, store: StudioStore, *, date_from="", date_to="", preset="8w",
+    departments=None, status="", pinned_only=False, include_deleted=False, today=None,
+    retrieval=None, source_inventory=None, include_alibi=True,
+) -> dict:
+    """Project current tracker state onto a date viewport without model calls."""
+    root = Path(root).resolve(strict=True)
+    today = today or date.today()
+    snapshot = store.tracker_snapshot(str(root))
+    config, _, revision, inventory, mentions, coverage, covered_paths, latest, global_latest, global_latest_date = (
+        _collect_tracker_coverage(root, snapshot, source_inventory)
+    )
     days = [date.fromisoformat(row["report_date"]) for row in inventory.values() if row["report_date"]]
     start, end = _viewport(date_from, date_to, preset, days, today)
     alibis = TrackerAlibiSearch(root, store, revision, config["source_folders"], retrieval) if include_alibi else None
     items = []
-    kpi = Counter(dict.fromkeys(("total", "silent_drop", "copy_paste_stalled", "due_date_slipped",
+    kpi = Counter(dict.fromkeys(("total", "silent_drop", "overdue", "copy_paste_stalled", "due_date_slipped",
                                  "stalled", "not_analyzed", "active", "done", "archived"), 0))
     dept_counts = defaultdict(Counter)
     known_departments = set(coverage) | {
         row["department"] for path, row in inventory.items()
-        if path not in covered_paths and row["department"]
+        if path not in covered_paths and row["department"] and row["department"] != "미분류"
     }
     selected = set(departments) if departments is not None else None
     for item in snapshot["items"]:
@@ -888,6 +990,9 @@ def get_tracker_state(
             tail = date.fromisoformat(report_dates[reported[-1]]) if reported else last
             if due and due < today:
                 tail = max(tail, today)
+        elif item_status == "overdue":
+            due = _day(item["due_date"])
+            tail = max(last, today) if due and due < today else None
         item_view = {
             **_wire(item, _ITEM_KEYS),
             **risks,
@@ -991,37 +1096,9 @@ def get_tracker_alibis(
     root = Path(root).resolve(strict=True)
     today = today or date.today()
     snapshot = store.tracker_snapshot(str(root))
-    config = snapshot["config"]
-    cached = {source["source_path"]: source for source in snapshot["sources"]}
-    revision = snapshot["revision"]
-    inventory = (source_inventory.get(root, revision, config, cached) if source_inventory
-                 else _source_inventory(root, config, cached))
-    available = {
-        path for path, source in cached.items()
-        if source["sha256"] and inventory[path]["status"] in {"processed", "changed"}
-    }
-    mentions = defaultdict(list)
-    for row in snapshot["mentions"]:
-        path = row["source_path"]
-        if path in available and row["source_sha256"] == cached[path]["sha256"]:
-            mentions[row["item_id"]].append(row)
-    coverage = defaultdict(dict)
-    covered_paths = set()
-    for row in snapshot["coverage"]:
-        path = row["source_path"]
-        if path in available:
-            dates = coverage[row["department"]]
-            dates[row["report_week"]] = max(dates.get(row["report_week"], ""), cached[path]["report_date"])
-            covered_paths.add(path)
-    for path in available:
-        source = cached[path]
-        if path not in covered_paths and source.get("skipped_count", 0) > 0:
-            continue
-        if source["department"] and (path not in covered_paths or source["department"] != "미분류"):
-            dates = coverage[source["department"]]
-            dates[source["report_week"]] = max(dates.get(source["report_week"], ""), source["report_date"])
-    latest = {department: max(weeks) for department, weeks in coverage.items()}
-    global_latest = max(latest.values(), default="")
+    config, _, revision, inventory, mentions, _, _, latest, global_latest, _ = (
+        _collect_tracker_coverage(root, snapshot, source_inventory)
+    )
     wanted = set(item_ids) if item_ids is not None else None
 
     targets: list[tuple[str, str, str, str, str]] = []

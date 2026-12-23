@@ -998,7 +998,7 @@ class UnifiedRetrieval:
             inv = self.inventory(scope=scope)
         else:
             inv = self._request_inventory(inventory)
-            if scope != "all":
+            if scope != "all" and any(not self._in_scope(rel, scope) for rel in inv):
                 inv = DocumentInventory(self, {rel: path for rel, path in inv.items() if self._in_scope(rel, scope)})
         if not inv:
             return SearchResult(candidates=[], limited=False, warnings=[],
@@ -1661,7 +1661,7 @@ class UnifiedRetrieval:
         selected = set(rel_paths)
         nodes_map: dict[str, dict] = {}
         edges: list[dict] = []
-        seen_edges: set[tuple[str, str]] = set()
+        seen_edges: dict[tuple[str, str], dict] = {}
         new_cache_entries: dict[
             str, tuple[tuple[int, int, int, int, int], bytes, str, tuple[str, ...], tuple[str, ...]]
         ] = {}
@@ -1724,10 +1724,14 @@ class UnifiedRetrieval:
                 if target not in selected or target == rel:
                     continue
                 pair = (rel, target) if rel < target else (target, rel)
-                if pair in seen_edges:
+                existing = seen_edges.get(pair)
+                if existing is not None:
+                    if existing["source"] == target and existing["target"] == rel:
+                        existing["bidirectional"] = True
                     continue
-                seen_edges.add(pair)
-                edges.append({"source": rel, "target": target})
+                edge = {"source": rel, "target": target}
+                seen_edges[pair] = edge
+                edges.append(edge)
 
         prune_cache = inventory is None or getattr(inventory, "_full_workspace", False)
         with self._graph_cache_lock:

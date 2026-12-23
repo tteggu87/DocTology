@@ -7,6 +7,7 @@ const STATUS = {
   done: "완료",
   archived: "보류",
   silent_drop: "완전 침묵",
+  overdue: "기한 초과",
   copy_paste_stalled: "복붙 헛바퀴",
   due_date_slipped: "기한 연기",
   stalled: "정체",
@@ -21,11 +22,12 @@ const KPI = [
   ["done", "완료"],
 ];
 const RADAR_BUCKETS = [
-  ["silent_drop", "🔴 완전 침묵"],
-  ["copy_paste_stalled", "🟠 복붙 헛바퀴"],
-  ["due_date_slipped", "🟡 기한 연기"],
-  ["not_analyzed", "🔵 미분석"],
-  ["stalled", "🟠 정체"],
+  ["silent_drop", "완전 침묵"],
+  ["overdue", "기한 초과"],
+  ["copy_paste_stalled", "복붙 헛바퀴"],
+  ["due_date_slipped", "기한 연기"],
+  ["not_analyzed", "미분석"],
+  ["stalled", "정체"],
 ];
 const SOURCE_STATUS = {
   unprocessed: "미동기화",
@@ -128,7 +130,7 @@ function timeline(item, axis, latestKey, openMention) {
     if (axis.monthly && tailWeek === lastWeek && weekIndex.has(tailWeek) && item.tailDate > item.lastSeenDate) {
       tail += cellWidth / 4;
     }
-    if (item.status === "silent_drop" && tail > last) {
+    if ((item.status === "silent_drop" || item.status === "overdue") && tail > last) {
       svg.append(svgNode("line", { x1: last, x2: tail, y1: 22, y2: 22, class: "tracker-tail" }));
     }
     if (item.startedBeforeRange) {
@@ -390,7 +392,11 @@ export function createTrackerController({
       if (!name.toLocaleLowerCase("ko").includes(query)) continue;
       const { drops, stalls } = departmentCounts(row);
       const { label, input } = checkRow(name, filters.departments === null || filters.departments.includes(name));
-      const counts = element("span", `🔴 ${drops} · 🟠 ${stalls}`, "tracker-department-counts");
+      const counts = element("span", null, "tracker-department-counts");
+      counts.append(
+        element("span", `침묵 ${drops}`, `tracker-dept-metric tracker-tone-silent_drop${drops ? "" : " is-zero"}`),
+        element("span", `정체 ${stalls}`, `tracker-dept-metric tracker-tone-stalled${stalls ? "" : " is-zero"}`),
+      );
       counts.setAttribute("aria-label", `침묵 ${drops}건, 정체 ${stalls}건`);
       label.append(counts);
       input.addEventListener("change", () => {
@@ -604,7 +610,7 @@ export function createTrackerController({
   function appendRiskDetails(host, item) {
     if (item.alibi?.status === "activity_detected") {
       const alibi = element("details", null, "tracker-alibi");
-      alibi.append(element("summary", `🟣 일반 메일 활동 감지 ${item.alibi.count}건`));
+      alibi.append(element("summary", `일반 메일 활동 감지 ${item.alibi.count}건`));
       const hits = element("ul", null, "tracker-alibi-hits");
       for (const hit of item.alibi.hits) {
         const li = element("li");
@@ -761,10 +767,10 @@ export function createTrackerController({
       heading.setAttribute("aria-expanded", String(!isCollapsed));
       heading.append(element("span", isCollapsed ? "▸" : "▾"), element("strong", department));
       const inProgress = items.length - done - drops - issues - items.filter(item => item.status === "archived").length;
-      if (inProgress) heading.append(element("span", `진행 ${inProgress}`));
-      if (done) heading.append(element("span", `완료 ${done}`));
-      if (drops) heading.append(element("span", `🔴 ${drops}`, "tracker-tone-silent_drop"));
-      if (issues) heading.append(element("span", `이슈 ${issues}`, "tracker-tone-attention"));
+      if (inProgress) heading.append(element("span", `진행 ${inProgress}`, "tracker-group-pill tracker-tone-active"));
+      if (done) heading.append(element("span", `완료 ${done}`, "tracker-group-pill tracker-tone-done"));
+      if (drops) heading.append(element("span", `침묵 ${drops}`, "tracker-group-pill tracker-tone-silent_drop"));
+      if (issues) heading.append(element("span", `이슈 ${issues}`, "tracker-group-pill tracker-tone-attention"));
       if (latestWeek) heading.append(element("small", latestWeek));
       group.append(heading);
       if (!isCollapsed) {
@@ -967,6 +973,16 @@ export function createTrackerController({
     }
   }
 
+  function populateRulesForm() {
+    if (!data?.config) return;
+    $("tracker-subject-keywords").value = (data.config.subjectKeywords || []).join(", ");
+    $("tracker-department-aliases").value = Object.entries(data.config.departmentAliases || {})
+      .map(([alias, target]) => `${alias} = ${target}`)
+      .join("\n");
+    $("tracker-drop-weeks").value = String(data.config.dropWeeks ?? 1);
+    $("tracker-stalled-weeks").value = String(data.config.stalledWeeks ?? 2);
+  }
+
   async function openManagement() {
     const dialog = $("tracker-management-dialog");
     const folders = $("tracker-folder-list");
@@ -979,6 +995,7 @@ export function createTrackerController({
     const foldersPromise = get("/folders");
     if (!data) await refresh();
     if (!data) { foldersPromise.catch(() => {}); return; }
+    populateRulesForm();
     renderSources();
     const result = await foldersPromise;
     if (root !== state.workspaceRoot || !dialog.open) return;
@@ -1036,7 +1053,6 @@ export function createTrackerController({
       let final;
       const stageNames = {
         scan_and_batch: "스캔·분류",
-        plan_batches: "배치 편성",
         verify_and_store: "근거 검증·원장 저장",
         embed_and_cluster: "임베딩·클러스터링",
         tie_break_links: "경계 유사도 판정",
@@ -1199,6 +1215,38 @@ export function createTrackerController({
       if (!data || !foldersLoaded) return;
       const folders = [...$("tracker-folder-list").querySelectorAll("input:checked")].map(input => input.value);
       return saveConfig({ sourceFolders: folders });
+    });
+    bind("tracker-rules-form", "submit", async () => {
+      if (!data) return;
+      const subjectKeywords = [...new Set(
+        $("tracker-subject-keywords").value.split(/[\n,]+/).map(part => part.trim()).filter(Boolean),
+      )];
+      const departmentAliases = {};
+      for (const rawLine of $("tracker-department-aliases").value.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const match = line.match(/^(.+?)\s*(?:=|->|→)\s*(.+)$/);
+        if (!match) {
+          throw new Error(`부서 별칭 형식이 올바르지 않습니다: "${line}" (예: 생산기술 = 공정기술팀)`);
+        }
+        const alias = match[1].trim();
+        const target = match[2].trim();
+        if (!alias || !target) {
+          throw new Error(`부서 별칭과 정규 부서명을 모두 입력하세요: "${line}"`);
+        }
+        departmentAliases[alias] = target;
+      }
+      const dropWeeks = Number($("tracker-drop-weeks").value);
+      const stalledWeeks = Number($("tracker-stalled-weeks").value);
+      if (!Number.isInteger(dropWeeks) || dropWeeks < 1 || dropWeeks > 12) {
+        throw new Error("완전 침묵 기준(주)은 1~12 사이의 정수여야 합니다.");
+      }
+      if (!Number.isInteger(stalledWeeks) || stalledWeeks < 2 || stalledWeeks > 12) {
+        throw new Error("정체·복붙 기준(주)은 2~12 사이의 정수여야 합니다.");
+      }
+      await saveConfig({ subjectKeywords, departmentAliases, dropWeeks, stalledWeeks });
+      populateRulesForm();
+      showToast("추적 규칙을 저장했습니다.");
     });
     bind("tracker-source-search", "input", () => {
       sourceLimit = 100;

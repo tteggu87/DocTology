@@ -380,3 +380,26 @@ for (const file of ["outlook.js", "app.js", "index.html"]) {
   const source = await readFile(new URL(`../studio/web/${file}`, import.meta.url), "utf8");
   assert.doesNotMatch(source, /\b(?:innerHTML|outerHTML)\b|\.style\.|setAttribute\s*\(\s*["']style["']|\sstyle\s*=/);
 }
+
+// Verify custom date range query and optional saveAttachments export flag.
+state.emailSelectedFolders.add(inbox);
+await change("email-days-select", "custom");
+assert.equal($("email-custom-dates").hidden, false);
+$("email-since-input").value = "2026-12-01";
+$("email-until-input").value = "2026-12-15";
+$("email-limit-select").value = "50";
+$("email-subfolders-checkbox").checked = false;
+await $("email-query-form").fire("submit");
+assert.deepEqual(previewCalls.at(-1), {
+  folders: [inbox], days: null, since: "2026-12-01", until: "2026-12-15", limit: 50, subfolders: false,
+});
+availableMessages = messages.slice(0, 1);
+state.emailMessages = availableMessages;
+state.emailSelected = new Set(["old"]);
+$("email-save-attachments-checkbox").checked = true;
+streamEvents = async function* () {
+  yield { eventType: "done", payload: { exported: 1, attachmentsSaved: 2, exportedPaths: ["raw/outlook/Inbox/old.md"] } };
+};
+await click("email-export-btn");
+assert.equal(exportCalls.at(-1).saveAttachments, true);
+assert.match(text($("email-result-meta")), /저장 첨부문서 2건/);

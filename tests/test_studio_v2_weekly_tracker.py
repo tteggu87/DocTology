@@ -598,7 +598,7 @@ class TrackerFixture(unittest.TestCase):
         self.sync()
         state = get_tracker_state(self.root, self.store, today=date(2026, 12, 2), include_alibi=False)
         item, = state["items"]
-        self.assertEqual(item["status"], "silent_drop")
+        self.assertEqual(item["status"], "overdue")
         self.assertEqual(item["tailWeek"], state["globalLatestWeek"])
         self.assertEqual(state["globalLatestDate"], "2026-11-30")
         self.assertEqual(item["tailDate"], "2026-12-02")
@@ -1064,6 +1064,201 @@ class TrackerLangGraphUpgradeTests(TrackerFixture):
         alibi_res = get_tracker_alibis(self.root, self.store, item_ids=[drop["id"]], today=TODAY)
         self.assertIn(drop["id"], alibi_res["alibis"])
         self.assertEqual(alibi_res["alibis"][drop["id"]]["status"], "activity_detected")
+
+    def test_inbox_folder_never_becomes_department_and_real_hints_win(self):
+        from studio.core.tracker_projection import tracker_department_hint
+
+        inbox_folder = "raw/outlook/받은_편지함"
+        self.store.save_tracker_config(self.workspace, {"source_folders": [inbox_folder]})
+
+        # Direct helper priority checks
+        self.assertEqual(
+            tracker_department_hint(
+                f"{inbox_folder}/2026-12-18_abc_mail.md",
+                "[주간보고] 품질팀 12월 3주차",
+                "홍길동 <hong@corp.com>",
+                "",
+                {},
+                source_folders=[inbox_folder],
+            ),
+            "품질팀",
+        )
+        self.assertEqual(
+            tracker_department_hint(
+                f"{inbox_folder}/2026-12-18_abc_gal.md",
+                "12월 3주차 업무 공유",
+                "김영희 <kim@corp.com>",
+                "",
+                {},
+                sender_department="공정기술팀",
+                source_folders=[inbox_folder],
+            ),
+            "공정기술팀",
+        )
+        self.assertEqual(
+            tracker_department_hint(
+                f"{inbox_folder}/2026-12-18_abc_disp.md",
+                "주간업무 공유",
+                "박철수/설비보전팀/과장 <park@corp.com>",
+                "",
+                {},
+                source_folders=[inbox_folder],
+            ),
+            "설비보전팀",
+        )
+        self.assertEqual(
+            tracker_department_hint(
+                f"{inbox_folder}/2026-12-18_abc_unknown.md",
+                "금주 업무 보고",
+                "external@partner.com",
+                "",
+                {},
+                source_folders=[inbox_folder],
+            ),
+            "미분류",
+        )
+        self.assertEqual(
+            tracker_department_hint(
+                f"{inbox_folder}/반도체품질팀/2026-12-18_abc_sub.md",
+                "금주 업무 보고",
+                "external@partner.com",
+                "",
+                {},
+                source_folders=[inbox_folder],
+            ),
+            "반도체품질팀",
+        )
+
+        # End-to-end report without department frontmatter under raw/outlook/받은_편지함
+        self.write(
+            f"{inbox_folder}/2026-12-18_aaaa_report.md",
+            '---\nsource: "outlook"\nsubject: "[주간보고] 품질팀 12월 3주차"\n'
+            'from: "홍길동 <hong@corp.com>"\nreceived_at: "2026-12-18T09:00:00+09:00"\n---\n'
+            "# [주간보고] 품질팀 12월 3주차\n\n## 본문\n\n- 수입검사 기준 개정 진행 중\n",
+        )
+        self.write(
+            f"{inbox_folder}/2026-12-18_bbbb_gal.md",
+            '---\nsource: "outlook"\nsubject: "금주 보고 공유"\n'
+            'from: "김영희 <kim@corp.com>"\nsender_department: "설비기술팀"\n'
+            'received_at: "2026-12-18T10:00:00+09:00"\n---\n'
+            "# 금주 보고 공유\n\n## 본문\n\n- 냉각기 배관 점검 완료\n",
+        )
+        # Attachment companions must never be scanned as weekly reports.
+        self.write(
+            f"{inbox_folder}/attachments/abc_01_doc.pdf.extracted.md",
+            '---\nsubject: "첨부 문서"\nreceived_at: "2026-12-18T11:00:00+09:00"\n---\n# 첨부\n\n- 무시돼야 함\n',
+        )
+
+        def complete(request):
+            raw = request.messages[-1].content
+            if "수입검사 기준 개정" in raw:
+                return json.dumps({"items": [self.action("수입검사 기준 개정", department="", summary="진행 중", evidence="수입검사 기준 개정 진행 중")]}, ensure_ascii=False)
+            return json.dumps({"items": [self.action("냉각기 배관 점검", department="", summary="완료", status="done", evidence="냉각기 배관 점검 완료")]}, ensure_ascii=False)
+
+        res = sync_tracker(self.root, self.store, CallableLLMClient(complete), parallelism=1)
+        self.assertEqual(res["completed"], 2)
+        state = get_tracker_state(self.root, self.store, preset="all", today=TODAY, include_alibi=False)
+        dept_names = {d["department"] for d in state["departments"]}
+        self.assertNotIn("받은_편지함", dept_names)
+        self.assertEqual(dept_names, {"품질팀", "설비기술팀"})
+
+    def test_forwarded_report_unwraps_body_and_preserves_line_start(self):
+        path = f"{WEEKLY}/2026-12-18-fw.md"
+        content = (
+            "---\n"
+            'subject: "FW: [품질팀] 주간보고"\n'
+            'received_at: "2026-12-18T09:00:00+09:00"\n'
+            "---\n"
+            "# FW: [품질팀] 주간보고\n\n"
+            "| 항목 | 내용 |\n"
+            "| --- | --- |\n"
+            "| 보낸 사람 | 팀장 <lead@corp.com> |\n\n"
+            "## 본문\n\n"
+            "공유드립니다.\n\n"
+            "--- 원본 메시지 ---\n"
+            "보낸 사람: 홍길동 <hong@corp.com>\n"
+            "보낸 날짜: 2026-12-18 오전 8:30\n"
+            "제목: [품질팀] 주간보고\n\n"
+            "- 센서 교체 일정 확정 진행 중\n"
+        )
+        self.write(path, content)
+        expected_line = next(i for i, line in enumerate(content.splitlines(), 1) if "센서 교체 일정 확정" in line)
+
+        def complete(request):
+            payload = json.loads(request.messages[-1].content)
+            self.assertIn("센서 교체 일정 확정 진행 중", payload["report"])
+            return json.dumps({
+                "items": [self.action("센서 교체 일정 확정", summary="진행 중", evidence="센서 교체 일정 확정 진행 중")]
+            }, ensure_ascii=False)
+
+        res = sync_tracker(self.root, self.store, CallableLLMClient(complete), parallelism=1)
+        self.assertEqual(res["emptySkipped"], 0)
+        self.assertEqual(res["completed"], 1)
+        item = self.by_title()["센서 교체 일정 확정"]
+        self.assertEqual(item["mentions"][0]["lineStart"], expected_line)
+
+    def test_overdue_separated_from_silent_drop_and_skips_alibi(self):
+        self.source("2026-12-08", "품질", [self.action("기한 지난 과제", due="2026-12-10")])
+        self.source("2026-12-01", "품질", [self.action("사라진 과제")])
+        self.sync()
+        state = get_tracker_state(self.root, self.store, preset="all", today=date(2026, 12, 12), include_alibi=True)
+        by_title = {item["title"]: item for item in state["items"]}
+        self.assertEqual(by_title["기한 지난 과제"]["status"], "overdue")
+        self.assertNotIn("alibi", by_title["기한 지난 과제"])
+        self.assertEqual(by_title["사라진 과제"]["status"], "silent_drop")
+        self.assertIn("alibi", by_title["사라진 과제"])
+        self.assertEqual(state["kpi"]["overdue"], 1)
+        self.assertEqual(state["kpi"]["silent_drop"], 1)
+
+    def test_batch_isolation_dynamic_max_tokens_and_title_vector_model_key(self):
+        from studio.core import weekly_tracker as wt
+        from studio.core import tracker_projection as tp
+
+        entries = [
+            {"source": {"source_path": "a.md"}, "char_len": 500},
+            {"source": {"source_path": "big.md"}, "char_len": 4500},
+            {"source": {"source_path": "b.md"}, "char_len": 500},
+            {"source": {"source_path": "c.md"}, "char_len": 500},
+        ]
+        batches = wt._build_extraction_batches(entries, max_reports=4)
+        self.assertEqual([[e["source"]["source_path"] for e in g] for g in batches], [["a.md"], ["big.md"], ["b.md", "c.md"]])
+
+        for idx in range(1, 5):
+            self.source(f"2026-12-1{idx}", "품질팀", body=f"- 장비 {idx} 점검")
+        seen_tokens = []
+        def capture(request):
+            seen_tokens.append(request.max_tokens)
+            return json.dumps({"reports": [{"source_id": f"R{i}", "items": []} for i in range(1, 5)]})
+        sync_tracker(self.root, self.store, CallableLLMClient(capture), parallelism=1, batch_size=4)
+        self.assertEqual(seen_tokens, [8192])
+
+        model_file = self.write("models/m.onnx", "onnx")
+        tok_file = self.write("models/t.json", "{}")
+        seen_keys = []
+        orig_get = self.store.get_tracker_title_vectors
+        def spy_get(root, model_key, hashes):
+            seen_keys.append(model_key)
+            return orig_get(root, model_key, hashes)
+        class FakeProv:
+            def embed_documents(self, texts): return [[1.0, 0.0] for _ in texts]
+            def close(self): pass
+        def make_mod(prefix):
+            return SimpleNamespace(
+                resolve_onnx_config=lambda r, ns: SimpleNamespace(
+                    model_path=str(model_file), tokenizer_path=str(tok_file),
+                    pooling="mean", passage_prefix=prefix,
+                ),
+                provider_from_config=lambda cfg: FakeProv(),
+            )
+        with unittest.mock.patch.object(self.store, "get_tracker_title_vectors", side_effect=spy_get), \
+             unittest.mock.patch("studio.core.model_preferences.disabled", return_value=False):
+            with unittest.mock.patch("studio.core.retrieval.WikiBootstrapBinding._load_module", return_value=make_mod("passage: ")):
+                tp.tracker_title_vectors(self.root, ["테스트"], store=self.store)
+            with unittest.mock.patch("studio.core.retrieval.WikiBootstrapBinding._load_module", return_value=make_mod("doc: ")):
+                tp.tracker_title_vectors(self.root, ["테스트"], store=self.store)
+        self.assertEqual(len(seen_keys), 2)
+        self.assertNotEqual(seen_keys[0], seen_keys[1])
+
 
 if __name__ == "__main__":
     unittest.main()

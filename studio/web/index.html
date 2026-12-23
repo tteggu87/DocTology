@@ -352,8 +352,17 @@
                   <option value="90">최근 90일</option>
                   <option value="365">최근 1년</option>
                   <option value="all">전체 기간</option>
+                  <option value="custom">직접 지정</option>
                 </select>
               </label>
+              <div id="email-custom-dates" class="email-custom-dates" hidden>
+                <label class="email-field">시작일
+                  <input id="email-since-input" type="date" aria-label="조회 시작일" disabled />
+                </label>
+                <label class="email-field">종료일
+                  <input id="email-until-input" type="date" aria-label="조회 종료일" disabled />
+                </label>
+              </div>
               <label class="email-field">최대 조회 수
                 <select id="email-limit-select" aria-label="최대 조회 수">
                   <option value="50">50통</option>
@@ -397,6 +406,10 @@
               <label class="checkbox-label" title="멀티모달 LLM을 선택하면 저장한 메일 이미지를 해당 엔드포인트로 보냅니다. 미설정 시 로컬 Tesseract를 시도합니다.">
                 <input id="email-ocr-checkbox" type="checkbox" />
                 <span>이미지 텍스트 OCR 추출 <span id="email-ocr-status" role="status">설정 확인 중…</span></span>
+              </label>
+              <label class="checkbox-label" title="PDF, Office, HWP 등 문서 첨부파일(25MB 이하)을 attachments/에 저장하고 텍스트 추출본을 함께 생성합니다.">
+                <input id="email-save-attachments-checkbox" type="checkbox" />
+                문서 첨부파일 저장 및 텍스트 추출 (PDF·Office·HWP)
               </label>
             </div>
             <div id="email-export-progress-wrap" class="email-export-progress" hidden>
@@ -871,6 +884,21 @@
       <p class="doc-meta">선택한 폴더와 그 하위 폴더의 Outlook Markdown을 읽습니다.</p>
       <div id="tracker-folder-list" class="tracker-checklist"></div>
       <button type="submit">폴더 저장</button>
+    </form>
+    <form id="tracker-rules-form" class="tracker-drawer-section">
+      <h3>추적 규칙 설정</h3>
+      <p class="doc-meta">저장 시 모델 호출 없이 기존 기록을 즉시 재분류합니다.</p>
+      <label>제목 키워드 필터 (쉼표 또는 줄바꿈 구분, 비우면 전체)
+        <textarea id="tracker-subject-keywords" rows="2" placeholder="예: 주간보고, 주간업무"></textarea>
+      </label>
+      <label>부서 별칭 매핑 (한 줄에 별칭 = 정규 부서명)
+        <textarea id="tracker-department-aliases" rows="3" placeholder="예: 생산기술 = 공정기술팀"></textarea>
+      </label>
+      <div class="tracker-controls">
+        <label>완전 침묵 기준 (주) <input id="tracker-drop-weeks" type="number" min="1" max="12" value="1"></label>
+        <label>정체·복붙 기준 (주) <input id="tracker-stalled-weeks" type="number" min="2" max="12" value="2"></label>
+      </div>
+      <button id="tracker-rules-save" type="submit">규칙 저장</button>
     </form>
     <section class="tracker-drawer-section" aria-labelledby="tracker-source-heading">
       <h3 id="tracker-source-heading">보고서</h3>

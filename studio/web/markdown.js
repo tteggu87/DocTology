@@ -249,7 +249,7 @@ export function renderMarkdownDom(text, {
   let paragraph = null;
   let list = null;
 
-  if (sourcePath && lines[0] === "---") {
+  if (sourcePath && ctx.allowFrontmatter !== false && lines[0] === "---") {
     const end = lines.indexOf("---", 1);
     if (end > 0) {
       const details = document.createElement("details");
@@ -285,6 +285,7 @@ export function renderMarkdownDom(text, {
     } else if (heading) {
       const el = document.createElement("h" + Math.min(6, heading[1].length + 1));
       el.className = "md-heading";
+      el.dataset.sourceLine = String(i);
       const headingParts = [];
       inline(el, heading[2], ctx, headingParts);
       el.dataset.headingSlug = headingSlug(headingParts.join(""));

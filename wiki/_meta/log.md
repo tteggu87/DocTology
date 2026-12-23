@@ -2,10 +2,14 @@
 title: DocTology maintenance log
 type: meta
 status: active
-updated: 2026-12-17
+updated: 2026-12-23
 ---
 
 # Maintenance log
+
+- 2026-12-23 — Studio v2 이메일·주간 트래커·관제데크·관리/상세 모달 UI를 Gallery-Light 디자인 토큰(`--white`/`--paper`/`--gallery`/`--ink`/`--blue`/`--pine`/`--rust`/`--amber`)에 맞춰 전면 통일·개선했다. OS 이모지(`🔴`/`🟠`/`🟡`/`🔵`/`🟣`/`⏰`)를 시맨틱 CSS 인디케이터로 교체하고, 이메일 카드·배지·체크리스트·비고정 하단 액션 바, 트래커 툴바/팝오버/KPI/액션 레이더/타임라인/칸반, 모달 드로어(`.tracker-drawer`) 다크 헤더와 인셋 이력 카드를 정리했으며, 헤드리스 Chromium(`1440×900`/`390×844`) 스크린샷 실측으로 오버플로 0건 및 이메일 하단 바 겹침·상세 버튼 세로 늘어남·타임라인 줄바꿈을 수정했다.
+
+- 2026-12-23 — Studio v2 Classic Outlook 이메일 가져오기와 주간 트래커의 6개 슬라이스 종합 패치를 완료했다([구현 계획](../../docs/plans/2026-12-23-studio-v2-outlook-and-tracker-hardening-plan.md)). Outlook은 `ExchangeUser.Department`·`PR_DEPARTMENT_NAME` 캐시(`sender_department` frontmatter 기록, 단일 `GetExchangeUser()` 호출), 선택형 문서 첨부 저장(`attachments/`)·`extractors.py` 추출본 생성(25MB 상한·symlink 차단), `.bmp` 지원, 미리보기 X.500 DN 정제, 직접 기간 지정(`since`/`until`)을 추가했다. 주간 트래커는 `받은_편지함` 등 일반 메일함 폴더명 오인식 및 커버리지 유령 부서 중복 등록 제거, 제목/GAL/표시명/서브폴더 우선순위 개편, 전달(`FW:`) 메일 언래핑(`line_start` 보존), 기한 초과(`overdue`)와 완전 침묵(`silent_drop`) 분리(Alibi 오발동 제거), 관제데크 엣지 `data-state` CSS·라벨·스테이지 필터·`tracker_graph.py` 중복 제거, 추적 규칙 설정 UI(제목 키워드·부서 별칭·침묵/정체 주차), 마이크로배치 동적 `max_tokens`·대형 보고서(4,000자+) 단독 배치 분리·ONNX 제목 벡터 캐시 키 강화·클러스터링 상한 확대를 반영했다. [사용 안내](../../studio/README.md) · [기능 검증 지도](../../docs/FEATURES.md).
 
 - 2026-12-17 — 주간 트래커의 레이더에 정체 과제를 포함하고 월간 타임라인의 최신 보고 기준선을 실제 보고 날짜에 맞췄다. 경계 점수의 의미 연결은 명시적 승인을 받아 저장하며 후속 메일은 원시 유사도와 수신 시각을 확인한다. [사용 안내](../../studio/README.md#주간-트래커) · [회귀 테스트](../../tests/test_studio_v2_weekly_tracker.py).
 

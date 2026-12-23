@@ -1014,6 +1014,60 @@ class TestStudioV2OutlookTab(unittest.TestCase):
             self.assertEqual(app._outlook_ex_smtp_cache.get("/O=CORP/CN=SHARED-SENDER"), "shared@company.com")
             self.assertEqual(smtp_calls, 1)
 
+    def test_custom_date_range_validation_and_attachment_extraction_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "wiki").mkdir()
+            now = datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc)
+            in_range = _FakeMailItem(
+                entry_id="r1", store_id="S-1", subject="In Range", received=now,
+                text_body="본문",
+            )
+            in_range.Attachments = [_FakeAttachment("note.csv", b"col1,col2\nval1,val2\n")]
+            out_of_range = _FakeMailItem(
+                entry_id="r2", store_id="S-1", subject="Too Old",
+                received=datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc),
+            )
+            inbox = _FakeFolder("Inbox", store_id="S-1", items=[in_range, out_of_range])
+            fake_root = _FakeFolder("me@co.com", store_id="S-1", subfolders=[inbox])
+            app, base, _ = self._start_server(root, mode="wiki", outlook_app=_FakeOutlookApp([fake_root]))
+            try:
+                # Reject days + since combined and since > until.
+                code_both, _ = self._post(f"{base}/api/v2/outlook/messages", app.token, {
+                    "folders": ["me@co.com/Inbox"], "days": 7, "since": "2026-12-01",
+                })
+                code_inv, _ = self._post(f"{base}/api/v2/outlook/messages", app.token, {
+                    "folders": ["me@co.com/Inbox"], "days": None, "since": "2026-12-20", "until": "2026-12-10",
+                })
+                self.assertEqual((code_both, code_inv), (400, 400))
+
+                code_ok, preview = self._post(f"{base}/api/v2/outlook/messages", app.token, {
+                    "folders": ["me@co.com/Inbox"], "days": None,
+                    "since": "2026-12-01", "until": "2026-12-31",
+                })
+                self.assertEqual(code_ok, 200)
+                self.assertEqual([m["entryId"] for m in preview["messages"]], ["r1"])
+
+                code_exp, exported = self._post(f"{base}/api/v2/outlook/export", app.token, {
+                    "items": [{"entryId": "r1", "storeId": "S-1", "folderPath": "me@co.com/Inbox"}],
+                    "saveImages": False,
+                    "saveAttachments": True,
+                    "extractAttachments": True,
+                    "expectedRoot": str(app.workspace_root),
+                })
+                self.assertEqual(code_exp, 200)
+                self.assertEqual(exported["attachmentsSaved"], 1)
+                att_dir = app.workspace_root / "raw" / "outlook" / "Inbox" / "attachments"
+                self.assertTrue(att_dir.is_dir())
+                csv_files = list(att_dir.glob("*.csv"))
+                extracted_files = list(att_dir.glob("*.extracted.md"))
+                self.assertEqual(len(csv_files), 1)
+                self.assertEqual(len(extracted_files), 1)
+                self.assertIn("val1", extracted_files[0].read_text(encoding="utf-8"))
+                self.assertIn("raw/outlook/Inbox/attachments/", extracted_files[0].read_text(encoding="utf-8"))
+            finally:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

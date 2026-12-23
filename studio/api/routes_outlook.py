@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import date, datetime, time as dt_time, timezone
 from itertools import chain
 from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from studio.api.intake import _bool_option, _intake_segment, _refresh_after_intake
+from studio.core.extractors import CONVERTIBLE_SOURCE_EXTS, extract_to_markdown
 from studio.core.outlook_mail import (
     EmailMessage,
     ExportResult,
@@ -114,17 +116,45 @@ def _target_override(body: dict, folders: list[str]) -> str:
     return override.strip()
 
 
+def _parse_iso_day(value: Any, field: str) -> date | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a YYYY-MM-DD string or null")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{field} must use YYYY-MM-DD format") from exc
+    if parsed.isoformat() != value:
+        raise ValueError(f"{field} must use YYYY-MM-DD format")
+    return parsed
+
+
 def _query_options(body: dict, *, export: bool = False) -> dict[str, Any]:
     days = body.get("days")
     if days is not None and (type(days) is not int or not 0 <= days <= 36500):
         raise ValueError("days must be a non-negative integer or null")
+    since_day = _parse_iso_day(body.get("since"), "since")
+    until_day = _parse_iso_day(body.get("until"), "until")
+    if days is not None and (since_day is not None or until_day is not None):
+        raise ValueError("Specify either days or since/until, not both")
+    if since_day is not None and until_day is not None and since_day > until_day:
+        raise ValueError("since must be on or before until")
     limit = body.get("limit", None if export else 100)
     if limit is not None:
         if export and (type(limit) is not int or not 1 <= limit <= 2000):
             raise ValueError("limit must be between 1 and 2000")
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer or null")
-    return {"since_days": days, "limit": limit, "include_subfolders": _bool_option(body, "subfolders", default=False)}
+    since_dt = datetime.combine(since_day, dt_time.min, tzinfo=timezone.utc) if since_day else None
+    until_dt = datetime.combine(until_day, dt_time.max, tzinfo=timezone.utc) if until_day else None
+    return {
+        "since_days": days,
+        "since": since_dt,
+        "until": until_dt,
+        "limit": limit,
+        "include_subfolders": _bool_option(body, "subfolders", default=False),
+    }
 
 
 def _preview_messages(body: dict, app: "StudioServerApp") -> dict[str, Any]:
@@ -210,6 +240,8 @@ def _export_batches(
     if type(min_img) is not int or not 0 <= min_img <= 5_000_000:
         raise ValueError("minImageBytes must be between 0 and 5000000")
     save_images = _bool_option(body, "saveImages", default=True)
+    save_attachments = _bool_option(body, "saveAttachments", default=False)
+    extract_attachments = _bool_option(body, "extractAttachments", default=save_attachments)
     enable_ocr = _bool_option(body, "enableOcr", default=False)
     skip_refresh = _bool_option(body, "skipRefresh", default=False)
     batch_id = _outlook_batch_id(body)
@@ -225,10 +257,18 @@ def _export_batches(
     if not refs and dedup_keys is None and (per_folder and query["include_subfolders"] or len(folders) > 1):
         expected_total = None
 
-    provider = app.active_ocr_provider() if enable_ocr else None
-    ocr_fn = (lambda path: provider.ocr_image(path)[0]) if provider and provider.identity != "off" else None
+    provider = app.active_ocr_provider() if (enable_ocr or (save_attachments and extract_attachments)) else None
+    active_ocr_provider = provider if (provider and provider.identity != "off" and enable_ocr) else None
+    ocr_fn = (lambda path: active_ocr_provider.ocr_image(path)[0]) if active_ocr_provider else None
+
+    def _extract_attachment(file_path: Path, original_rel_path: str) -> str:
+        ext = Path(original_rel_path).suffix.lower()
+        if ext not in CONVERTIBLE_SOURCE_EXTS:
+            return ""
+        return extract_to_markdown(file_path, original_rel_path, ocr_provider=active_ocr_provider)["markdown"]
+
     totals = ExportResult(output_dir=(root / rel_dir).resolve().as_posix()).to_dict()
-    count_fields = ("exported", "skipped", "failed", "imagesSaved")
+    count_fields = ("exported", "skipped", "failed", "imagesSaved", "attachmentsSaved")
     index_errors = []
     cancel_event = app.begin_outlook_export(batch_id)
 
@@ -325,6 +365,7 @@ def _export_batches(
                 options: dict[str, Any] = {
                     "save_images": save_images,
                     "min_image_bytes": min_img,
+                    "save_attachments": save_attachments,
                     "skip_dedup_keys": skip_keys,
                     "cancel_check": cancel_event.is_set,
                 }
@@ -333,6 +374,11 @@ def _export_batches(
                     assets_dir = dest_dir / "assets"
                     _check_output_path(assets_dir, directory=True)
                     options["asset_staging_dir"] = assets_dir
+                if save_attachments and isinstance(svc, OutlookMailService):
+                    _check_output_dir(dest_dir)
+                    attachments_dir = dest_dir / "attachments"
+                    _check_output_path(attachments_dir, directory=True)
+                    options["attachment_staging_dir"] = attachments_dir
                 pre_skipped = 0
                 current = dict.fromkeys((*count_fields, "processed"), 0)
                 fetch_errors: list[dict] = []
@@ -435,8 +481,14 @@ def _export_batches(
                                         "entryId": ref["entryId"], "folder": path, "error": "Outlook item not found",
                                     })
 
+                resolved_root = root.resolve()
+                dest_rel = resolved_dest.relative_to(resolved_root).as_posix() if resolved_dest.is_relative_to(resolved_root) else ""
                 result = export_messages_to_raw(
                     messages(), dest_dir, save_images=save_images, min_image_bytes=min_img,
+                    save_attachments=save_attachments,
+                    extract_attachments=extract_attachments,
+                    attachment_extractor=_extract_attachment if (save_attachments and extract_attachments) else None,
+                    dest_rel_dir=dest_rel,
                     enable_ocr=enable_ocr, ocr_fn=ocr_fn,
                     on_progress=progress, existing_index=index, existing_stamps=dest_stamps,
                     extra_skip_keys=workspace_skip_keys,

@@ -234,6 +234,51 @@ card.dispatchEvent(new Event("click"));
 assert.deepEqual(calls, [[receipt.path, receipt.heading, receipt.sha256, receipt.excerpt, false, receipt]]);
 """
 
+RELATIONS_CHECK = r"""
+const state = {isStreaming: false};
+const calls = [];
+const reader = createReaderController({$: get, state, markdown: {}, element: app.element,
+  actionButton: app.actionButton, renderGraphPanel() {}, openDocumentProxy: (...args) => calls.push(args)});
+const container = get("doc-relations");
+reader.renderRelations({
+  outgoing: [{path: "wiki/out.md", title: "Outgoing"}],
+  incoming: Array.from({length: 6}, (_, idx) => ({
+    path: `wiki/in-${idx}.md`,
+    title: `In ${idx}`,
+    snippet: idx === 0 ? "See [[target]] for limits" : "",
+    offset: idx === 0 ? 18 : 0,
+    line: idx === 0 ? 3 : 0,
+  })),
+  suggested: [
+    {path: "wiki/sib.md", title: "Sibling", reason: "같은 원문 공유", snippet: "Shared spec notes"},
+  ],
+});
+assert.equal(container.classList.contains("hidden"), false);
+assert.equal(container.children.length, 3);
+const incomingRow = container.children[1];
+assert.equal(incomingRow.children[0].textContent, "이 문서를 참조 (6)");
+const incomingList = incomingRow.children[1];
+assert.equal(incomingList.tagName, "ul");
+assert.equal(incomingList.children.length, 6);
+assert.equal(incomingList.children[0].tagName, "li");
+assert.equal(incomingList.children[0].children[1].className, "relation-snippet");
+assert.equal(incomingList.children[0].children[1].textContent, "See [[target]] for limits");
+incomingList.children[0].children[0].dispatchEvent(new Event("click"));
+incomingList.children[1].children[0].dispatchEvent(new Event("click"));
+const suggestedRow = container.children[2];
+assert.equal(suggestedRow.children[0].textContent, "관련 후보 (미연결)");
+const suggestedEntry = suggestedRow.children[1].children[0];
+assert.equal(suggestedEntry.children[1].className, "relation-reason");
+assert.equal(suggestedEntry.children[1].textContent, "같은 원문 공유");
+assert.equal(suggestedEntry.children[2].className, "relation-snippet");
+suggestedEntry.children[0].dispatchEvent(new Event("click"));
+assert.deepEqual(calls, [
+  ["wiki/in-0.md", "", "", "See [[target]] for limits", false, {offset: 18, line: 3}],
+  ["wiki/in-1.md", "", "", "", false, null],
+  ["wiki/sib.md", "", "", "Shared spec notes"],
+]);
+"""
+
 
 class StudioV2UILayoutAndTreeTests(unittest.TestCase):
     def run_node(self, check, *args):
@@ -271,6 +316,9 @@ class StudioV2UILayoutAndTreeTests(unittest.TestCase):
 
     def test_receipt_card_has_separate_number_and_evidence_items(self):
         self.run_node(RECEIPTS_CHECK)
+
+    def test_reader_relations_renders_backlink_snippets_count_and_suggested_candidates(self):
+        self.run_node(RELATIONS_CHECK)
 
     def test_styles_pin_receipt_columns_and_set_responsive_chat_widths(self):
         css = (WEB / "styles.css").read_text(encoding="utf-8")

@@ -75,7 +75,13 @@ class StudioReadPerformanceTests(unittest.TestCase):
         self.assertEqual(rel_payload["path"], "wiki/doc-00.md")
         self.assertEqual(rel_payload["relations"], full_doc["relations"])
         self.assertEqual(rel_payload["relations"]["outgoing"], [{"path": "wiki/doc-01.md", "title": "Doc 1"}])
-        self.assertEqual(rel_payload["relations"]["incoming"], [{"path": "wiki/doc-59.md", "title": "Doc 59"}])
+        self.assertEqual(rel_payload["relations"]["incoming"], [{
+            "path": "wiki/doc-59.md",
+            "title": "Doc 59",
+            "snippet": "See [[doc-00]].",
+            "offset": len("# Doc 59\n\n"),
+            "line": 3,
+        }])
 
         bad_status, _ = self.get_json(port, "files/relations", {"path": "../etc/passwd"})
         self.assertEqual(bad_status, 400)
@@ -270,8 +276,15 @@ class StudioReadPerformanceTests(unittest.TestCase):
         self.assertEqual(rel_payload["relations"], full_doc["relations"])
         self.assertEqual(
             rel_payload["relations"]["incoming"],
-            [{"path": "wiki/summary.md", "title": "Summary"}],
+            [{
+                "path": "wiki/summary.md",
+                "title": "Summary",
+                "snippet": f"[csv](../{uploaded['path']})",
+                "offset": len("# Summary\n\n"),
+                "line": 3,
+            }],
         )
+        self.assertEqual(rel_payload["relations"]["suggested"], [])
 
     def test_ingest_fanout_prewarm_error_falls_back_gracefully(self):
         source = self.write("raw/solo.md", "# Solo\nBody\n")

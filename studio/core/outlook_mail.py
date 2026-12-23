@@ -57,6 +57,7 @@ PR_SENDER_NAME = "http://schemas.microsoft.com/mapi/proptag/0x0C1A001F"
 PR_DISPLAY_TO = "http://schemas.microsoft.com/mapi/proptag/0x0E04001F"
 PR_DISPLAY_CC = "http://schemas.microsoft.com/mapi/proptag/0x0E03001F"
 PR_CONVERSATION_TOPIC = "http://schemas.microsoft.com/mapi/proptag/0x0070001F"
+PR_DEPARTMENT_NAME = "http://schemas.microsoft.com/mapi/proptag/0x3A18001F"
 
 _MAIL_META_PROPS = (
     PR_SUBJECT,
@@ -77,6 +78,7 @@ _ATTACH_META_PROPS = (
 )
 _EX_SMTP_CACHE_MAX = 10_000
 _EX_SMTP_CACHE_LOCK = threading.Lock()
+_EX_DEPT_CACHE_LOCK = threading.Lock()
 _HTML2TEXT_TLS = threading.local()
 _OUTLOOK_HTML_BLOAT_RE = re.compile(
     r"<(head|script|style|noscript|title|xml)\b[^>]*>.*?</\1\s*>"
@@ -89,7 +91,12 @@ _PREVIEW_COLUMNS = (
     PR_SENDER_SMTP_ADDRESS, PR_SENDER_EMAIL_ADDRESS, PR_SENDER_ADDRTYPE, PR_INTERNET_MESSAGE_ID,
 )
 
-IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+DOCUMENT_ATTACHMENT_EXTS = frozenset({
+    ".pdf", ".docx", ".doc", ".pptx", ".xlsx", ".xls", ".hwp", ".hwpx", ".hml", ".hwpml",
+    ".rtf", ".csv", ".txt", ".md", ".html", ".htm",
+})
+MAX_ATTACHMENT_BYTES = 25_000_000
 MAX_MARKDOWN_BYTES = 2_000_000  # Studio v2 retrieval's UTF-8 document limit.
 _WINDOWS_RESERVED = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -160,6 +167,7 @@ class AttachmentData:
     attach_type: int = OL_ATTACH_BY_VALUE
     content_bytes: bytes | None = None
     staged_path: Path | None = None
+    oversized: bool = False
 
     @property
     def suffix(self) -> str:
@@ -168,6 +176,10 @@ class AttachmentData:
     @property
     def is_image(self) -> bool:
         return self.suffix in IMAGE_EXTS
+
+    @property
+    def is_document(self) -> bool:
+        return self.suffix in DOCUMENT_ATTACHMENT_EXTS
 
     def read_bytes(self) -> bytes:
         if self.content_bytes is not None:
@@ -187,6 +199,7 @@ class EmailMessage:
     subject: str
     sender_name: str = ""
     sender_email: str = ""
+    sender_department: str = ""
     to: str = ""
     cc: str = ""
     received_at: datetime | None = None
@@ -230,6 +243,7 @@ class ExportResult:
     skipped: int = 0
     failed: int = 0
     images_saved: int = 0
+    attachments_saved: int = 0
     exported_files: tuple[str, ...] = ()
     exported_by_key: tuple[tuple[str, str], ...] = ()
     errors: tuple[dict[str, str], ...] = ()
@@ -244,6 +258,7 @@ class ExportResult:
             "skipped": self.skipped,
             "failed": self.failed,
             "imagesSaved": self.images_saved,
+            "attachmentsSaved": self.attachments_saved,
             "exportedFiles": list(self.exported_files),
             "exportedByKey": dict(self.exported_by_key),
             "errors": list(self.errors),
@@ -612,6 +627,7 @@ def _resolve_sender_email(
     sender_type: str | None = None,
     raw_addr: str | None = None,
     preloaded_smtp: str | None = None,
+    ex_dept_cache: dict[str, str] | None = None,
 ) -> str:
     resolved_type = (
         sender_type.strip().upper()
@@ -654,9 +670,15 @@ def _resolve_sender_email(
         return cached
 
     sender = None
+    department = ""
+    dept_checked = False
     try:
         sender = item.Sender
-        smtp = _text_property(sender.GetExchangeUser().PrimarySmtpAddress)
+        ex_user = sender.GetExchangeUser()
+        smtp = _text_property(ex_user.PrimarySmtpAddress)
+        if ex_dept_cache is not None:
+            department = _text_property(getattr(ex_user, "Department", ""))
+            dept_checked = True
     except Exception:
         pass
     if sender is not None and not smtp:
@@ -664,9 +686,83 @@ def _resolve_sender_email(
             smtp = _text_property(_safe_com_prop(sender.PropertyAccessor, PR_SMTP_ADDRESS))
         except Exception:
             pass
+    if ex_dept_cache is not None and sender is not None and (dept_checked or resolved_raw not in ex_dept_cache):
+        if not department:
+            try:
+                department = _text_property(
+                    _safe_com_prop(getattr(sender, "PropertyAccessor", None), PR_DEPARTMENT_NAME)
+                )
+            except Exception:
+                pass
+        _store_ex_dept_cache(ex_dept_cache, resolved_raw, department)
     resolved = smtp or resolved_raw
     _store_ex_cache(ex_cache, resolved_raw, resolved)
     return resolved
+
+
+def _store_ex_dept_cache(ex_dept_cache: dict[str, str] | None, key: str, department: str) -> None:
+    if ex_dept_cache is None or not key:
+        return
+    with _EX_DEPT_CACHE_LOCK:
+        if len(ex_dept_cache) >= _EX_SMTP_CACHE_MAX and key not in ex_dept_cache:
+            try:
+                del ex_dept_cache[next(iter(ex_dept_cache))]
+            except (StopIteration, KeyError):
+                pass
+        ex_dept_cache[key] = department
+
+
+def _resolve_sender_department(
+    item: Any,
+    ex_dept_cache: dict[str, str] | None = None,
+    *,
+    sender_type: str | None = None,
+    raw_addr: str | None = None,
+    sender_email: str = "",
+) -> str:
+    """Look up Exchange GAL/OAB department once per sender (caching empty results too)."""
+    resolved_raw = (
+        raw_addr.strip()
+        if isinstance(raw_addr, str) and raw_addr.strip()
+        else _text_property(getattr(item, "SenderEmailAddress", ""))
+    )
+    cache_key = resolved_raw or (sender_email or "").strip().casefold()
+    if ex_dept_cache is not None and cache_key:
+        with _EX_DEPT_CACHE_LOCK:
+            if cache_key in ex_dept_cache:
+                return ex_dept_cache[cache_key]
+
+    resolved_type = (
+        sender_type.strip().upper()
+        if isinstance(sender_type, str) and sender_type.strip()
+        else _text_property(getattr(item, "SenderEmailType", "")).upper()
+    )
+    if resolved_type != "EX":
+        _store_ex_dept_cache(ex_dept_cache, cache_key, "")
+        return ""
+
+    department = ""
+    sender = None
+    try:
+        sender = item.Sender
+    except Exception:
+        sender = None
+    if sender is not None:
+        try:
+            ex_user = sender.GetExchangeUser()
+            if ex_user is not None:
+                department = _text_property(getattr(ex_user, "Department", ""))
+        except Exception:
+            pass
+        if not department:
+            try:
+                department = _text_property(
+                    _safe_com_prop(getattr(sender, "PropertyAccessor", None), PR_DEPARTMENT_NAME)
+                )
+            except Exception:
+                pass
+    _store_ex_dept_cache(ex_dept_cache, cache_key, department)
+    return department
 
 
 def _folder_counts(folder: Any) -> tuple[int, int]:
@@ -1039,6 +1135,7 @@ class OutlookMailService:
         app_factory: Callable[[], Any] | None = None,
         pythoncom_module: Any | None = None,
         ex_smtp_cache: dict[str, str] | None = None,
+        ex_dept_cache: dict[str, str] | None = None,
     ) -> None:
         self._coinitialize_pref = coinitialize
         self._app_factory = app_factory
@@ -1051,6 +1148,7 @@ class OutlookMailService:
         self.fetch_errors: list[dict[str, str]] = []
         self.last_preview_meta: dict[str, Any] = {}
         self._ex_smtp_cache: dict[str, str] = ex_smtp_cache if ex_smtp_cache is not None else {}
+        self._ex_dept_cache: dict[str, str] = ex_dept_cache if ex_dept_cache is not None else {}
 
     def _check_thread(self) -> None:
         if threading.current_thread() is not self._owner_thread:
@@ -1346,10 +1444,15 @@ class OutlookMailService:
             if not _within_cutoffs(received, since, until) or not _text_property(entry):
                 continue
             has_attachments = (has_attach is True) or (type(has_attach) is int and has_attach in (1, -1))
+            raw_email = _text_property(smtp) or _text_property(addr)
+            if raw_email.upper().startswith(("/O=", "/CN=")):
+                with _EX_SMTP_CACHE_LOCK:
+                    cached_smtp = self._ex_smtp_cache.get(raw_email)
+                raw_email = cached_smtp if (cached_smtp and "@" in cached_smtp) else ""
             previews.append({
                 "entryId": entry, "storeId": store_id, "subject": _text_property(subject) or "(제목 없음)",
                 "senderName": _text_property(name),
-                "senderEmail": _text_property(smtp) or _text_property(addr),
+                "senderEmail": raw_email,
                 "receivedAt": received.isoformat() if received else "",
                 "internetMessageId": _text_property(internet_msg_id),
                 "imageCount": 0, "attachmentCount": 0, "attachmentDetailsAvailable": False,
@@ -1388,7 +1491,9 @@ class OutlookMailService:
                     "entryId": entry_id, "storeId": store_id,
                     "subject": _text_property(getattr(item, "Subject", "")) or "(제목 없음)",
                     "senderName": _text_property(getattr(item, "SenderName", "")),
-                    "senderEmail": _resolve_sender_email(item, self._ex_smtp_cache),
+                    "senderEmail": _resolve_sender_email(
+                        item, self._ex_smtp_cache, ex_dept_cache=self._ex_dept_cache
+                    ),
                     "receivedAt": received.isoformat() if received else "",
                     "internetMessageId": _item_internet_message_id(item),
                     "imageCount": image_count, "attachmentCount": attachment_count,
@@ -1419,6 +1524,7 @@ class OutlookMailService:
         processed: int,
         save_images: bool,
         min_image_bytes: int,
+        save_attachments: bool = False,
         dedup_keys: set[str] | None,
         skip_dedup_keys: set[str] | None,
         match_extended: bool,
@@ -1427,6 +1533,7 @@ class OutlookMailService:
         cancel_check: Callable[[], bool] | None,
         temp_dir: Path | None,
         asset_staging_dir: Path | None,
+        attachment_staging_dir: Path | None = None,
     ) -> Iterator[EmailMessage]:
         ns = self._ensure_connected()
         get_item = getattr(ns, "GetItemFromID", None)
@@ -1506,7 +1613,9 @@ class OutlookMailService:
                 message = self._extract_mail_item(
                     item, path, item_received,
                     save_images=save_images, min_image_bytes=min_image_bytes,
-                    temp_dir=temp_dir, asset_staging_dir=asset_staging_dir, identity=identity,
+                    save_attachments=save_attachments,
+                    temp_dir=temp_dir, asset_staging_dir=asset_staging_dir,
+                    attachment_staging_dir=attachment_staging_dir, identity=identity,
                 )
             except NotImplementedError:
                 if not yielded_any:
@@ -1538,11 +1647,13 @@ class OutlookMailService:
         include_subfolders: bool = False,
         save_images: bool = True,
         min_image_bytes: int = 1024,
+        save_attachments: bool = False,
         dedup_keys: set[str] | None = None,
         skip_dedup_keys: set[str] | None = None,
         on_skip: Callable[[str, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         asset_staging_dir: Path | None = None,
+        attachment_staging_dir: Path | None = None,
     ) -> Iterator[EmailMessage]:
         """Yield detached mail on this thread, excluding undated items only for bounded periods."""
         self._check_thread()
@@ -1574,10 +1685,12 @@ class OutlookMailService:
                             cutoff_since=cutoff_since, cutoff_until=cutoff_until,
                             limit=limit, processed=processed,
                             save_images=save_images, min_image_bytes=min_image_bytes,
+                            save_attachments=save_attachments,
                             dedup_keys=dedup_keys, skip_dedup_keys=skip_dedup_keys,
                             match_extended=match_extended, match_metadata=match_metadata,
                             on_skip=_table_skip, cancel_check=cancel_check,
                             temp_dir=temp_path, asset_staging_dir=asset_staging_dir,
+                            attachment_staging_dir=attachment_staging_dir,
                         ):
                             table_yielded += 1
                             yield message
@@ -1624,7 +1737,9 @@ class OutlookMailService:
                             continue
                         message = self._extract_mail_item(
                             item, path, received, save_images=save_images, min_image_bytes=min_image_bytes,
-                            temp_dir=temp_path, asset_staging_dir=asset_staging_dir, identity=identity,
+                            save_attachments=save_attachments,
+                            temp_dir=temp_path, asset_staging_dir=asset_staging_dir,
+                            attachment_staging_dir=attachment_staging_dir, identity=identity,
                         )
                     except Exception as exc:
                         self._record_item_error(item, path, exc)
@@ -1644,10 +1759,12 @@ class OutlookMailService:
         *,
         save_images: bool = True,
         min_image_bytes: int = 1024,
+        save_attachments: bool = False,
         skip_dedup_keys: set[str] | None = None,
         on_skip: Callable[[str, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         asset_staging_dir: Path | None = None,
+        attachment_staging_dir: Path | None = None,
     ) -> Iterator[EmailMessage]:
         """Look up selected mail directly by EntryID and optional StoreID."""
         ns = self._ensure_connected()
@@ -1690,7 +1807,9 @@ class OutlookMailService:
                     message = self._extract_mail_item(
                         item, path, received,
                         save_images=save_images, min_image_bytes=min_image_bytes,
-                        temp_dir=temp_path, asset_staging_dir=asset_staging_dir, identity=identity,
+                        save_attachments=save_attachments,
+                        temp_dir=temp_path, asset_staging_dir=asset_staging_dir,
+                        attachment_staging_dir=attachment_staging_dir, identity=identity,
                     )
                 except NotImplementedError:
                     raise
@@ -1711,19 +1830,24 @@ class OutlookMailService:
         *,
         save_images: bool = True,
         min_image_bytes: int = 1024,
+        save_attachments: bool = False,
         temp_dir: Path | None = None,
         asset_staging_dir: Path | None = None,
+        attachment_staging_dir: Path | None = None,
         identity: tuple[str, str] | None = None,
     ) -> EmailMessage:
-        if temp_dir is None and asset_staging_dir is None and save_images:
+        if temp_dir is None and asset_staging_dir is None and attachment_staging_dir is None and (save_images or save_attachments):
             with tempfile.TemporaryDirectory(prefix="outlook_att_") as tmp:
                 return self._extract_mail_item(
                     item, folder_path, received_at, save_images=save_images, min_image_bytes=min_image_bytes,
-                    temp_dir=Path(tmp), asset_staging_dir=asset_staging_dir, identity=identity,
+                    save_attachments=save_attachments,
+                    temp_dir=Path(tmp), asset_staging_dir=asset_staging_dir,
+                    attachment_staging_dir=attachment_staging_dir, identity=identity,
                 )
         entry_id, store_id = identity or _item_identity(item)
         attachments: list[AttachmentData] = []
         staging_dir_ready = False
+        att_staging_dir_ready = False
         try:
             # Batch scalar metadata (including PR_HASATTACH) in 1 COM RPC before touching Attachments.
             try:
@@ -1752,11 +1876,26 @@ class OutlookMailService:
                     sender_type=sender_type_val,
                     raw_addr=sender_addr_val,
                     preloaded_smtp=sender_smtp_val,
+                    ex_dept_cache=self._ex_dept_cache,
+                )
+                sender_dept_val = _resolve_sender_department(
+                    item,
+                    self._ex_dept_cache,
+                    sender_type=sender_type_val,
+                    raw_addr=sender_addr_val,
+                    sender_email=sender_email_val,
                 )
             else:
                 subject_val = str(getattr(item, "Subject", "") or "").strip()
                 sender_name_val = str(getattr(item, "SenderName", "") or "").strip()
-                sender_email_val = _resolve_sender_email(item, self._ex_smtp_cache)
+                sender_email_val = _resolve_sender_email(
+                    item, self._ex_smtp_cache, ex_dept_cache=self._ex_dept_cache
+                )
+                sender_dept_val = _resolve_sender_department(
+                    item,
+                    self._ex_dept_cache,
+                    sender_email=sender_email_val,
+                )
                 to_val = str(getattr(item, "To", "") or "").strip()
                 cc_val = str(getattr(item, "CC", "") or "").strip()
                 conv_topic_val = str(getattr(item, "ConversationTopic", "") or "").strip()
@@ -1775,6 +1914,7 @@ class OutlookMailService:
                     size = int(getattr(att, "Size", 0) or 0)
                     raw_bytes = None
                     staged_path: Path | None = None
+                    oversized = False
                     ext = Path(fname).suffix.lower()
                     if save_images and ext in IMAGE_EXTS:
                         if 0 < size < min_image_bytes:
@@ -1803,6 +1943,38 @@ class OutlookMailService:
                                 raw_bytes = destination.read_bytes()
                             finally:
                                 destination.unlink(missing_ok=True)
+                    elif save_attachments and ext in DOCUMENT_ATTACHMENT_EXTS:
+                        if size > MAX_ATTACHMENT_BYTES:
+                            oversized = True
+                        elif attachment_staging_dir is not None:
+                            if not att_staging_dir_ready:
+                                attachment_staging_dir.mkdir(parents=True, exist_ok=True)
+                                att_staging_dir_ready = True
+                            destination = attachment_staging_dir / f".outlook-doc-{uuid4().hex[:12]}_{idx}{ext}"
+                            try:
+                                att.SaveAsFile(str(destination))
+                                actual_size = destination.stat().st_size
+                            except BaseException:
+                                destination.unlink(missing_ok=True)
+                                raise
+                            if actual_size > MAX_ATTACHMENT_BYTES:
+                                destination.unlink(missing_ok=True)
+                                oversized = True
+                            else:
+                                staged_path = destination
+                                size = actual_size
+                        elif temp_dir is not None:
+                            destination = temp_dir / f"doc_{idx}{ext}"
+                            try:
+                                att.SaveAsFile(str(destination))
+                                actual_size = destination.stat().st_size
+                                if actual_size > MAX_ATTACHMENT_BYTES:
+                                    oversized = True
+                                else:
+                                    raw_bytes = destination.read_bytes()
+                                    size = actual_size
+                            finally:
+                                destination.unlink(missing_ok=True)
                     accessor = getattr(att, "PropertyAccessor", None)
                     batch_att = _safe_com_props(accessor, _ATTACH_META_PROPS)
                     if batch_att is not None:
@@ -1825,6 +1997,7 @@ class OutlookMailService:
                             attach_type=att_type,
                             content_bytes=raw_bytes,
                             staged_path=staged_path,
+                            oversized=oversized,
                         )
                     )
 
@@ -1843,6 +2016,7 @@ class OutlookMailService:
                 subject=subject_val or "(제목 없음)",
                 sender_name=sender_name_val,
                 sender_email=sender_email_val,
+                sender_department=sender_dept_val,
                 to=to_val,
                 cc=cc_val,
                 received_at=received_at,
@@ -1933,7 +2107,7 @@ def _load_export_index_with_stamps(
 
     # Recover committed or externally replaced documents whose stamp is missing or changed.
     for md_file in target_dir.glob("*.md"):
-        if md_file.name in indexed_names:
+        if md_file.name in indexed_names or md_file.name.lower().endswith(".extracted.md"):
             continue
         try:
             stamp = _file_stamp(md_file)
@@ -2009,7 +2183,7 @@ def load_workspace_outlook_indexes(
     except OSError:
         return by_dir, merged
     for child in children:
-        if child.name.startswith(".") or child.name == "assets":
+        if child.name.startswith(".") or child.name in {"assets", "attachments"}:
             continue
         try:
             if not child.is_dir() or not _check_output_path(child, directory=True):
@@ -2071,6 +2245,7 @@ def _render_email_markdown(
     extra_images: list[tuple[str, str]],
     non_image_attachments: list[AttachmentData],
     ocr_by_asset: dict[str, str],
+    saved_attachments: dict[int, tuple[str, str, str]] | None = None,
 ) -> str:
     received_iso = msg.received_at.isoformat() if msg.received_at else ""
     sender = f"{msg.sender_name} <{msg.sender_email}>" if (msg.sender_name and msg.sender_email) else (
@@ -2087,6 +2262,8 @@ def _render_email_markdown(
         f"from: {_yaml_quote(sender)}",
         f"to: {_yaml_quote(msg.to)}",
     ]
+    if msg.sender_department:
+        frontmatter.append(f"sender_department: {_yaml_quote(msg.sender_department)}")
     if msg.cc:
         frontmatter.append(f"cc: {_yaml_quote(msg.cc)}")
     if received_iso:
@@ -2133,10 +2310,22 @@ def _render_email_markdown(
         sections.append("## 첨부 이미지\n\n" + "\n\n".join(img_lines))
 
     if non_image_attachments:
-        att_lines = [
-            f"- {att.filename} ({att.size:,} bytes)" if att.size else f"- {att.filename}"
-            for att in non_image_attachments
-        ]
+        att_info = saved_attachments or {}
+        att_lines: list[str] = []
+        for idx, att in enumerate(non_image_attachments):
+            size_label = f" ({att.size:,} bytes)" if att.size else ""
+            if idx in att_info:
+                att_rel, extracted_rel, extract_warn = att_info[idx]
+                line = f"- [{_image_label(att.filename)}]({att_rel}){size_label}"
+                if extracted_rel:
+                    line += f" · [텍스트 추출본]({extracted_rel})"
+                elif extract_warn:
+                    line += f" (텍스트 추출 실패: {extract_warn})"
+                att_lines.append(line)
+            elif att.oversized:
+                att_lines.append(f"- {att.filename}{size_label} (25MB 초과 미저장)")
+            else:
+                att_lines.append(f"- {att.filename}{size_label}")
         sections.append("## 첨부 파일\n\n" + "\n".join(att_lines))
 
     return "\n\n".join(sections).rstrip() + "\n"
@@ -2166,6 +2355,10 @@ def export_messages_to_raw(
     *,
     save_images: bool = True,
     min_image_bytes: int = 1024,
+    save_attachments: bool = False,
+    extract_attachments: bool = False,
+    attachment_extractor: Callable[[Path, str], str] | None = None,
+    dest_rel_dir: str = "",
     enable_ocr: bool = False,
     ocr_fn: Callable[[Path], str] | None = None,
     dry_run: bool = False,
@@ -2181,6 +2374,9 @@ def export_messages_to_raw(
     _check_output_dir(target_dir)
     assets_dir = target_dir / "assets"
     _check_output_path(assets_dir, directory=True)
+    attachments_dir = target_dir / "attachments"
+    if save_attachments:
+        _check_output_path(attachments_dir, directory=True)
     index_path = target_dir / _INDEX_FILENAME
     if existing_index is None:
         existing, stamps_map = _load_export_index_with_stamps(index_path, target_dir)
@@ -2193,6 +2389,7 @@ def export_messages_to_raw(
     skipped = 0
     failed = 0
     images_saved = 0
+    attachments_saved = 0
     exported_files_seq: list[tuple[int, str]] = []
     exported_by_key_seq: list[tuple[int, tuple[str, str]]] = []
     errors: list[dict[str, str]] = []
@@ -2221,12 +2418,13 @@ def export_messages_to_raw(
                 "skipped": skipped,
                 "failed": failed,
                 "imagesSaved": images_saved,
+                "attachmentsSaved": attachments_saved,
                 "status": status,
                 "subject": subject,
             })
 
     def _process_one(seq: int, msg: EmailMessage, claimed_keys: tuple[str, ...]) -> None:
-        nonlocal scanned, exported, failed, images_saved, dir_ready
+        nonlocal scanned, exported, failed, images_saved, attachments_saved, dir_ready
         staged_to_cleanup: set[Path] = {
             att.staged_path for att in msg.attachments if att.staged_path is not None
         }
@@ -2318,6 +2516,64 @@ def export_messages_to_raw(
                 (_image_label(fname), rel)
                 for fname, rel, _, _ in saved_image_entries if rel not in used_inline_assets
             ]
+            saved_doc_entries: list[tuple[int, str, bytes | None, Path | None]] = []
+            saved_attachments_meta: dict[int, tuple[str, str, str]] = {}
+            doc_index = 0
+            if save_attachments and not dry_run:
+                for idx, att in enumerate(non_image_attachments):
+                    if att.oversized or not att.is_document:
+                        continue
+                    if att.staged_path is None and att.content_bytes is None:
+                        continue
+                    if att.staged_path is not None:
+                        if att.staged_path.stat().st_size > MAX_ATTACHMENT_BYTES:
+                            att.oversized = True
+                            continue
+                    elif att.content_bytes is not None and len(att.content_bytes) > MAX_ATTACHMENT_BYTES:
+                        att.oversized = True
+                        continue
+                    doc_index += 1
+                    safe_doc = sanitize_filename(att.filename, fallback="document", max_len=64)
+                    doc_name = f"{short_hash}_{doc_index:02d}_{safe_doc}"
+                    doc_rel = f"attachments/{doc_name}"
+                    _check_output_path(attachments_dir / doc_name)
+                    saved_doc_entries.append((idx, doc_rel, att.content_bytes, att.staged_path))
+
+            if cancel_check is not None and cancel_check():
+                with state_lock:
+                    for key in claimed_keys:
+                        in_flight_keys.discard(key)
+                return
+
+            if not dry_run and saved_doc_entries:
+                if not dir_ready:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    dir_ready = True
+                attachments_dir.mkdir(parents=True, exist_ok=True)
+                for idx, doc_rel, data, staged_path in saved_doc_entries:
+                    dest_doc = target_dir / doc_rel
+                    if staged_path is not None:
+                        _check_output_path(dest_doc)
+                        os.replace(str(staged_path), str(dest_doc))
+                        staged_to_cleanup.discard(staged_path)
+                    else:
+                        assert data is not None
+                        atomic_write_bytes(dest_doc, data, fsync=False, validate_dir=False)
+                    extracted_rel = ""
+                    extract_warn = ""
+                    if extract_attachments and attachment_extractor is not None:
+                        rel_source = f"{dest_rel_dir}/{doc_rel}" if dest_rel_dir else doc_rel
+                        try:
+                            extracted_text = attachment_extractor(dest_doc, rel_source)
+                            if extracted_text:
+                                comp_path = dest_doc.with_name(dest_doc.name + ".extracted.md")
+                                _check_output_path(comp_path)
+                                atomic_write_text(comp_path, extracted_text, fsync=False, validate_dir=False)
+                                extracted_rel = f"{doc_rel}.extracted.md"
+                        except Exception as exc:
+                            extract_warn = str(exc)[:120]
+                    saved_attachments_meta[idx] = (doc_rel, extracted_rel, extract_warn)
+
             markdown_doc = _render_email_markdown(
                 msg,
                 body_md,
@@ -2325,6 +2581,7 @@ def export_messages_to_raw(
                 extra_images=extra_images,
                 non_image_attachments=non_image_attachments,
                 ocr_by_asset=ocr_by_asset,
+                saved_attachments=saved_attachments_meta,
             )
 
             encoded = markdown_doc.encode("utf-8")
@@ -2372,6 +2629,7 @@ def export_messages_to_raw(
                 for key in claimed_keys:
                     in_flight_keys.discard(key)
                 images_saved += len(saved_image_entries)
+                attachments_saved += len(saved_doc_entries)
                 exported += 1
                 scanned += 1
                 exported_files_seq.append((seq, md_path.as_posix()))
@@ -2529,6 +2787,7 @@ def export_messages_to_raw(
         skipped=skipped,
         failed=failed,
         images_saved=images_saved,
+        attachments_saved=attachments_saved,
         exported_files=tuple(path for _, path in exported_files_seq),
         exported_by_key=tuple(pair for _, pair in exported_by_key_seq),
         errors=tuple(errors),
@@ -2553,6 +2812,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_cmd.add_argument("--limit", type=int, default=None, help="Maximum number of emails to fetch.")
     export_cmd.add_argument("--subfolders", action="store_true", help="Include child folders recursively.")
     export_cmd.add_argument("--no-images", action="store_true", help="Do not save image attachments into assets/.")
+    export_cmd.add_argument("--save-attachments", action="store_true", help="Save document attachments (PDF/Office/HWP/etc.) into attachments/.")
     export_cmd.add_argument(
         "--min-image-bytes",
         type=int,
@@ -2585,6 +2845,9 @@ def main(argv: list[str] | None = None) -> int:
         staging_dir = None if (args.dry_run or args.no_images) else (target_dir / "assets")
         if staging_dir is not None:
             _check_output_path(staging_dir, directory=True)
+        att_staging_dir = None if (args.dry_run or not args.save_attachments) else (target_dir / "attachments")
+        if att_staging_dir is not None:
+            _check_output_path(att_staging_dir, directory=True)
         messages = service.iter_messages(
             args.folder,
             since_days=since_days,
@@ -2592,14 +2855,17 @@ def main(argv: list[str] | None = None) -> int:
             include_subfolders=args.subfolders,
             save_images=not args.no_images,
             min_image_bytes=max(0, args.min_image_bytes),
+            save_attachments=args.save_attachments,
             skip_dedup_keys=set(existing_index),
             asset_staging_dir=staging_dir,
+            attachment_staging_dir=att_staging_dir,
         )
         result = export_messages_to_raw(
             messages,
             args.out,
             save_images=not args.no_images,
             min_image_bytes=max(0, args.min_image_bytes),
+            save_attachments=args.save_attachments,
             enable_ocr=args.ocr,
             dry_run=args.dry_run,
             existing_index=existing_index,

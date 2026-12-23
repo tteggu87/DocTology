@@ -305,10 +305,11 @@ assert.equal(allKpi().textContent, "전체 5");
 assert.equal(board.querySelectorAll(".tracker-radar").length, 1);
 assert.equal(board.querySelectorAll(".tracker-table").length, 0);
 const buckets = board.querySelectorAll(".tracker-risk-bucket");
-assert.deepEqual(buckets.map(node => node.dataset.status), ["silent_drop", "copy_paste_stalled", "due_date_slipped", "not_analyzed", "stalled"]);
+assert.deepEqual(buckets.map(node => node.dataset.status), ["silent_drop", "overdue", "copy_paste_stalled", "due_date_slipped", "not_analyzed", "stalled"]);
 assert.equal(allKpi().textContent, `전체 ${board.querySelectorAll(".tracker-radar-row").length}`);
-for (const [node, label] of buckets.map((node, index) => [node, ["완전 침묵", "복붙 헛바퀴", "기한 연기", "미분석", "정체"][index]])) {
+for (const [node, label] of buckets.map((node, index) => [node, ["완전 침묵", "기한 초과", "복붙 헛바퀴", "기한 연기", "미분석", "정체"][index]])) {
   assert.ok(contents(node).includes(label));
+  if (node.dataset.status === "overdue") continue;
   const sparkline = node.querySelector(".tracker-sparkline");
   assert.equal(sparkline.namespaceURI, "http://www.w3.org/2000/svg");
   assert.ok(sparkline.querySelectorAll("circle").length);
@@ -332,8 +333,8 @@ await findButton(drop, /안건 담기/).click();
 await findButton($("tracker-agenda"), /복사/).click();
 assert.deepEqual(posts.at(-1), { path: "/api/v2/tracker/followup-draft", body: { itemIds: ["s"] } });
 assert.match(copied.at(-1), /팔로업 안건/);
-assert.match(contents(buckets[1].querySelector(".tracker-copy-diff")), /W49.*부품 준비 중.*W50.*부품 준비 중/);
-assert.match(contents(buckets[2].querySelector(".tracker-slip")), /연기 2회 \(\+14(?:일|d)\)/);
+assert.match(contents(buckets[2].querySelector(".tracker-copy-diff")), /W49.*부품 준비 중.*W50.*부품 준비 중/);
+assert.match(contents(buckets[3].querySelector(".tracker-slip")), /연기 2회 \(\+14(?:일|d)\)/);
 await kpis.querySelector('[data-kpi="stalled"]').click();
 assert.deepEqual(board.querySelectorAll(".tracker-risk-bucket").map(node => node.dataset.status), ["stalled"]);
 assert.match(contents(board), /정체 사례/);
@@ -376,7 +377,7 @@ const depList = $("tracker-department-list");
 const selected = () => depList.children.filter(node => node.children[0].checked)
   .map(node => node.children[1].textContent);
 assert.deepEqual(selected(), ["품질", "설비", "연구", "법무"]);
-assert.match(contents(depList.children[0]), /품질.*🔴 1.*🟠 1/);
+assert.match(contents(depList.children[0]), /품질.*침묵 1.*정체 1/);
 await change("tracker-department-search", "품질", "input");
 assert.equal(depList.children.length, 1);
 depList.children[0].children[0].checked = false;
@@ -515,5 +516,31 @@ assert.equal(snap.buckets.queued, 1);
 assert.equal(snap.buckets.done, 2);
 assert.equal(snap.workers[0].processed, 1);
 assert.equal(snap.workers[1].processed, 1);
+assert.match(deckHost.querySelector('[data-node="worker-1"]')?.textContent || "", /1건 완료|/);
+// Verify stage click filtering updates kanban buckets and CSS contains data-state edge rules.
+const verifyNode = deckHost.querySelector('[data-node="verify_and_store"]');
+await verifyNode.fire("click");
+snap = deck.getSnapshot();
+assert.equal(snap.buckets.queued, 0);
+assert.equal(snap.buckets.done, 2);
+const css = await readFile(new URL("styles.css", web), "utf8");
+assert.match(css, /\.dag-edge\[data-state="active"\]/);
+assert.match(css, /\.dag-edge\[data-state="done"\]/);
+assert.match(css, /\.tracker-tone-overdue/);
+
+// Verify tracker rules form populates and submits parsed config.
+await $("tracker-manage").click();
+assert.equal($("tracker-drop-weeks").value, "1");
+assert.equal($("tracker-stalled-weeks").value, "2");
+$("tracker-subject-keywords").value = "주간보고, 주간업무\n업무보고";
+$("tracker-department-aliases").value = "생산기술 = 공정기술팀\n품질보증 -> 품질팀";
+$("tracker-drop-weeks").value = "2";
+$("tracker-stalled-weeks").value = "3";
+await $("tracker-rules-form").fire("submit");
+const configCall = posts.findLast(call => call.path === "/api/v2/tracker/config");
+assert.deepEqual(configCall.body.subjectKeywords, ["주간보고", "주간업무", "업무보고"]);
+assert.deepEqual(configCall.body.departmentAliases, { 생산기술: "공정기술팀", 품질보증: "품질팀" });
+assert.equal(configCall.body.dropWeeks, 2);
+assert.equal(configCall.body.stalledWeeks, 3);
 
 console.log("Studio weekly tracker frontend and CSP checks passed");

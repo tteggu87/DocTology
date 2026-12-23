@@ -66,7 +66,7 @@ from studio.core.skills import SkillLoader
 from studio.core.source_status import source_outcomes
 from studio.core.store import StudioStore
 from studio.core.tracker_risks import invalidate_tracker_alibis
-from studio.core.weekly_tracker import TrackerSourceInventory
+from studio.core.weekly_tracker import TrackerSourceInventory, invalidate_tracker_folder_cache
 from studio.graphs.chat_graph import WikiChatGraph
 from studio.graphs.ingest_graph import IngestControls, WikiIngestGraph
 from studio.graphs.lint_graph import WikiLintGraph
@@ -162,6 +162,7 @@ class StudioServerApp:
         self._outlook_cancelled_batches: dict[str, None] = {}
         self._outlook_deferred_exports: dict[str | None, int] = {}
         self._outlook_ex_smtp_cache: dict[str, str] = {}
+        self._outlook_ex_dept_cache: dict[str, str] = {}
         self._outlook_batch_indexes: dict[str, tuple[dict[Path, tuple[dict[str, str], dict[str, list[int]]]], set[str]]] = {}
         self._raw_board_cache_lock = threading.Lock()
         self._raw_board_cache: dict[str, tuple[Any, ...]] = {}
@@ -255,16 +256,25 @@ class StudioServerApp:
     def invalidate_raw_board_cache(self) -> None:
         with self._raw_board_cache_lock:
             self._raw_board_cache.clear()
+        self.tracker_source_inventory.invalidate()
+        invalidate_tracker_folder_cache()
         if self._tracker_store is not None:
             invalidate_tracker_alibis(self._tracker_store)
 
     def create_outlook_service(self) -> OutlookMailService:
         if self._outlook_factory is not None:
             svc = self._outlook_factory()
-            if isinstance(svc, OutlookMailService) and not svc._ex_smtp_cache:
-                svc._ex_smtp_cache = self._outlook_ex_smtp_cache
+            if isinstance(svc, OutlookMailService):
+                if not svc._ex_smtp_cache:
+                    svc._ex_smtp_cache = self._outlook_ex_smtp_cache
+                if not svc._ex_dept_cache:
+                    svc._ex_dept_cache = self._outlook_ex_dept_cache
             return svc
-        return OutlookMailService(coinitialize=True, ex_smtp_cache=self._outlook_ex_smtp_cache)
+        return OutlookMailService(
+            coinitialize=True,
+            ex_smtp_cache=self._outlook_ex_smtp_cache,
+            ex_dept_cache=self._outlook_ex_dept_cache,
+        )
 
     def outlook_status(self) -> dict[str, Any]:
         info = outlook_availability()

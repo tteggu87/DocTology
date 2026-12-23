@@ -51,8 +51,8 @@ class TestStudioPowerups(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
-    def run_record(self, rid, state, graph="wiki_ingest"):
-        self.app.store.save_graph_run(run_id=rid, graph_id=graph, status="interrupted", state_record=state)
+    def run_record(self, rid, state, graph="wiki_ingest", status="interrupted"):
+        self.app.store.save_graph_run(run_id=rid, graph_id=graph, status=status, state_record=state)
 
     def test_delete_checks_token_root_and_removes_messages_atomically(self):
         self.serve()
@@ -263,7 +263,106 @@ class TestStudioPowerups(unittest.TestCase):
         self.assertEqual(rel["rawSources"], [
             {"path": "raw/mapped.md", "title": "Mapped"}, {"path": "raw/older.md", "title": "older"}, origin
         ])
-        self.assertEqual(rel["incoming"], [{"path": f"wiki/from{i:02}.md", "title": f"From {i}"} for i in range(24)])
+        self.assertEqual(rel["incoming"], [
+            {
+                "path": f"wiki/from{i:02}.md",
+                "title": f"From {i}",
+                "snippet": "[page](page.md)",
+                "offset": len(f"# From {i}\n\n"),
+                "line": 3,
+            }
+            for i in range(24)
+        ])
+        self.assertEqual(rel["suggested"], [])
+
+    def test_document_relations_backlink_snippets_and_zero_llm_suggested_candidates(self):
+        self.serve()
+        self.write("raw/spec.md", "# Spec\n\nHBM4 thermal budget details.\n")
+        self.write("wiki/sources/target.md", "# HBM4 Thermal Budget\n\nCore thermal notes.\n")
+        self.write(
+            "wiki/sources/linker.md",
+            "# Linker\n\nSee [[target]] for thermal limits.\n",
+        )
+        self.write("wiki/sources/sibling.md", "# Shared Source Sibling\n\nDerived from same spec.\n")
+        self.write("wiki/sources/lexical.md", "# HBM4 Thermal Guide\n\nHBM4 thermal budget checklist.\n")
+        self.write("wiki/outlook/mail-note.md", "# HBM4 Thermal Budget Mail\n\nHBM4 thermal budget in email.\n")
+        self.write("wiki/_meta/index.md", "# HBM4 Thermal Budget Index\n\nMeta index.\n")
+        self.write("wiki/sources/failed-sibling.md", "# Failed Sibling\n\nUnrelated failed ingest.\n")
+        self.run_record("run-shared", {"unit_mappings": [
+            {"sourcePath": "raw/spec.md", "targetPath": "wiki/sources/target.md"},
+            {"sourcePath": "raw/spec.md", "targetPath": "wiki/sources/sibling.md"},
+        ]}, status="certified")
+        self.run_record("run-failed", {"unit_mappings": [
+            {"sourcePath": "raw/spec.md", "targetPath": "wiki/sources/target.md"},
+            {"sourcePath": "raw/spec.md", "targetPath": "wiki/sources/failed-sibling.md"},
+        ]}, status="failed")
+
+        status, doc = self.request("files/read?path=wiki/sources/target.md")
+        self.assertEqual(status, 200)
+        rel = doc["relations"]
+        self.assertEqual(rel["incoming"], [{
+            "path": "wiki/sources/linker.md",
+            "title": "Linker",
+            "snippet": "See [[target]] for thermal limits.",
+            "offset": len("# Linker\n\n"),
+            "line": 3,
+        }])
+        suggested_paths = [item["path"] for item in rel["suggested"]]
+        self.assertEqual(suggested_paths[0], "wiki/sources/sibling.md")
+        self.assertEqual(rel["suggested"][0]["reason"], "같은 원문 공유")
+        self.assertIn("wiki/sources/lexical.md", suggested_paths)
+        self.assertNotIn("wiki/sources/failed-sibling.md", suggested_paths)
+        self.assertNotIn("wiki/sources/linker.md", suggested_paths)
+        self.assertNotIn("wiki/outlook/mail-note.md", suggested_paths)
+        self.assertNotIn("wiki/_meta/index.md", suggested_paths)
+        self.assertLessEqual(len(rel["suggested"]), 3)
+
+        raw_status, raw_doc = self.request("files/read?path=raw/spec.md")
+        self.assertEqual(raw_status, 200)
+        self.assertEqual(raw_doc["relations"]["suggested"], [])
+
+    def test_document_relations_bidirectional_links_fenced_code_and_raw_starvation(self):
+        self.serve()
+        self.write("wiki/sources/alpha.md", "# Alpha Core\n\nMutual link to [[beta]].\n")
+        self.write(
+            "wiki/sources/beta.md",
+            "# Beta Core\r\n```md\r\nSee [[alpha]] in fenced code.\r\n```\r\nReal link to [[alpha]] here.\r\n",
+        )
+        for i in range(55):
+            self.write(f"raw/noise-{i:02}.md", f"# Quantum Lattice Spec {i}\n\nquantum lattice calibration details.\n")
+        self.write("wiki/sources/quantum-target.md", "# Quantum Lattice Calibration\n\nPrimary calibration notes.\n")
+        self.write("wiki/sources/quantum-peer.md", "# Quantum Lattice Reference\n\nQuantum lattice calibration checklist.\n")
+
+        status_a, doc_a = self.request("files/relations?path=wiki/sources/alpha.md")
+        status_b, doc_b = self.request("files/relations?path=wiki/sources/beta.md")
+        self.assertEqual((status_a, status_b), (200, 200))
+        rel_a, rel_b = doc_a["relations"], doc_b["relations"]
+        self.assertEqual([item["path"] for item in rel_a["outgoing"]], ["wiki/sources/beta.md"])
+        self.assertEqual([item["path"] for item in rel_b["outgoing"]], ["wiki/sources/alpha.md"])
+        self.assertEqual(rel_a["incoming"][0]["path"], "wiki/sources/beta.md")
+        self.assertEqual(rel_a["incoming"][0]["line"], 5)
+        self.assertIn("Real link to [[alpha]] here.", rel_a["incoming"][0]["snippet"])
+        self.assertNotIn("fenced code", rel_a["incoming"][0]["snippet"])
+        self.assertEqual(rel_b["incoming"][0]["path"], "wiki/sources/alpha.md")
+        self.assertEqual(rel_b["incoming"][0]["line"], 3)
+
+        status_q, doc_q = self.request("files/relations?path=wiki/sources/quantum-target.md")
+        self.assertEqual(status_q, 200)
+        suggested_paths = [item["path"] for item in doc_q["relations"]["suggested"]]
+        self.assertIn("wiki/sources/quantum-peer.md", suggested_paths)
+
+    def test_document_relations_project_mode_skips_wiki_ingest_queries(self):
+        self.serve(mode="project")
+        self.write("docs/target.md", "# Target\n\nProject guide.\n")
+        self.write("docs/caller.md", "# Caller\n\nSee [target](target.md).\n")
+        with (patch.object(self.app.store, "ingest_sources_for_target") as src_mock,
+              patch.object(self.app.store, "ingest_targets_for_sources") as tgt_mock):
+            status, body = self.request("files/relations?path=docs/target.md")
+        self.assertEqual(status, 200)
+        src_mock.assert_not_called()
+        tgt_mock.assert_not_called()
+        self.assertEqual(body["relations"]["incoming"][0]["path"], "docs/caller.md")
+        self.assertEqual(body["relations"]["suggested"], [])
 
     def test_startup_session_does_not_probe_engines_or_expose_provider_details(self):
         self.serve(llm=OpenAICompatibleClient("https://example.org/company", api_key="test-secret"))

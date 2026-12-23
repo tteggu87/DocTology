@@ -16,3 +16,4 @@ Use this directory for real multi-stage work. Do not create placeholder plans.
 - [Studio v2 문서 대화 적응형 재검색 및 심층 탐색(Bounded ReAct) 설계 계획](2026-12-17-studio-v2-adaptive-react-chat.md) (completed)
 - [Studio v2 LangGraph 1.x 통합 에이전틱 리서치 엔진 마스터 플랜](2026-12-17-studio-v2-langgraph-agentic-engine-master-plan.md) (completed)
 - [Studio v2 LangGraph 1.x 통합 에이전틱 리서치 엔진 상세 구현 설계](2026-12-17-studio-v2-langgraph-agentic-engine-design.md) (completed)
+- [Studio v2 Outlook 이메일 · 주간 트래커 종합 버그 수정 및 실무 고도화 구현 계획](2026-12-23-studio-v2-outlook-and-tracker-hardening-plan.md) (completed)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from collections.abc import Iterable
 from contextlib import closing
 from functools import lru_cache
 import hashlib
@@ -20,14 +21,135 @@ _AUTO_LINK = 0.86
 _BORDERLINE = 0.65
 _LOCAL_LINK = 0.80
 _TIE_BREAK_BATCH_SIZE = 10
-_MAX_TIE_BREAK_PAIRS = 60
+_MAX_TIE_BREAK_PAIRS = 120
+_INDEX_BUCKET_LIMIT = 240
+_INDEX_BUCKET_TRIM = 480
 _SEMANTIC_CANDIDATE_FLOOR = 0.60
 _LOG = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"(?<![a-z0-9])([a-z][a-z0-9]{0,31}?)[ _-]*(\d+)([a-z]?)(?![a-z0-9]|\s*%)")
 
 
+_GENERIC_FOLDER_KEYS = frozenset({
+    "inbox", "sent", "sentitems", "drafts", "deleteditems", "junkemail", "archive",
+    "outlook", "weekly", "reports", "report", "mail", "general",
+    "받은편지함", "보낸편지함", "임시보관함", "지운편지함", "정크메일", "보관함",
+    "주간보고", "주간보고서", "주간업무보고", "업무보고", "assets", "attachments",
+})
+_NON_DEPT_TAG_KEYS = frozenset({
+    "주간보고", "주간업무보고", "주간보고서", "업무보고", "주간", "보고",
+    "공유", "공지", "안내", "요청", "회신", "전달", "긴급", "참고", "필독", "정기",
+    "weekly", "report", "update", "fyi", "re", "fw", "fwd",
+})
+_RANK_KEYS = frozenset({
+    "사원", "대리", "과장", "차장", "부장", "책임", "선임", "주임", "수석", "전임",
+    "팀장", "실장", "센터장", "본부장", "파트장", "그룹장", "이사", "상무", "전무", "부사장", "대표", "대표이사",
+    "매니저", "프로", "연구원", "엔지니어", "manager", "lead", "director", "engineer",
+})
+_BRACKET_TOKEN = re.compile(r"\[([^\[\]]+)\]|【([^【】]+)】|\(([^()]+)\)")
+_REPLY_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
+_ORG_UNIT = re.compile(
+    r"(?<![가-힣A-Za-z0-9])([가-힣A-Za-z0-9]{1,16}(?:사업부|연구소|본부|센터|그룹|담당|파트|팀|실|부|TF))(?![가-힣A-Za-z0-9])"
+)
+_GENERIC_ORG_WORDS = frozenset({"주간업무", "업무부", "일부", "전부", "첨부", "내부", "외부", "본부", "사실", "현실", "진실", "성실", "개실", "실험실"})
+_DATE_OR_WEEK_TAG = re.compile(
+    r"^(?:\d{2,4}[-./년\s]*\d{1,2}(?:[-./월\s]*\d{1,2}일?)?|"
+    r"\d{1,2}\s*월(?:\s*\d{1,2}\s*(?:일|주\s*차?))?|"
+    r"(?:20\d{2}[-\s]*)?w\d{1,2}|"
+    r"\d{1,2}\s*주\s*차|\d+|q[1-4](?:\s*\d{2,4})?|\d{2,4}\s*q[1-4])$",
+    re.IGNORECASE,
+)
+
+
 def _department_key(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _folder_key(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(r"[\s_\-]+", "", normalized)
+
+
+def is_generic_folder_name(name: str) -> bool:
+    return _folder_key(name) in _GENERIC_FOLDER_KEYS
+
+
+def _is_non_dept_token(token: str) -> bool:
+    cleaned = token.strip()
+    if not cleaned:
+        return True
+    key = _department_key(cleaned)
+    if key in _NON_DEPT_TAG_KEYS or _folder_key(cleaned) in _GENERIC_FOLDER_KEYS:
+        return True
+    if _DATE_OR_WEEK_TAG.fullmatch(cleaned):
+        return True
+    return False
+
+
+def _extract_subject_department(subject: str) -> str:
+    text = _REPLY_PREFIX.sub("", subject.strip())
+    if not text:
+        return ""
+    for match in _BRACKET_TOKEN.finditer(text):
+        token = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not token or _is_non_dept_token(token):
+            continue
+        if len(token) <= 24 and "@" not in token:
+            return token
+    for match in _ORG_UNIT.finditer(text):
+        candidate = match.group(1).strip()
+        if _department_key(candidate) in _NON_DEPT_TAG_KEYS or candidate in _GENERIC_ORG_WORDS:
+            continue
+        return candidate
+    return ""
+
+
+def _extract_sender_department_from_display(sender: str) -> str:
+    if not sender:
+        return ""
+    display = re.sub(r"<[^>]+>", "", sender).strip().strip('"').strip("'").strip()
+    if not display or "@" in display:
+        return ""
+    for match in _BRACKET_TOKEN.finditer(display):
+        token = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if token and not _is_non_dept_token(token) and _department_key(token) not in _RANK_KEYS:
+            return token
+    if "/" in display:
+        parts = [part.strip() for part in display.split("/") if part.strip() and "@" not in part]
+        for part in parts:
+            if _ORG_UNIT.fullmatch(part) and part not in _GENERIC_ORG_WORDS and not _is_non_dept_token(part):
+                return part
+        if len(parts) >= 2:
+            second = parts[1]
+            if not _is_non_dept_token(second) and _department_key(second) not in _RANK_KEYS:
+                return second
+    for match in _ORG_UNIT.finditer(display):
+        candidate = match.group(1).strip()
+        if _department_key(candidate) not in _NON_DEPT_TAG_KEYS and candidate not in _GENERIC_ORG_WORDS:
+            return candidate
+    return ""
+
+
+def _subfolder_hints(path: str, source_folders: Iterable[str]) -> tuple[str, ...]:
+    normalized_path = path.replace("\\", "/")
+    parts = Path(normalized_path).parts[2:-1]
+    if not parts:
+        return ()
+    roots = [
+        folder.replace("\\", "/").strip("/")
+        for folder in (source_folders or ())
+        if isinstance(folder, str) and folder.strip("/")
+    ]
+    if roots:
+        matching_depth = 0
+        for root in roots:
+            prefix = root + "/"
+            if normalized_path.startswith(prefix):
+                root_parts = Path(root).parts
+                depth = max(0, len(root_parts) - 2)
+                if depth > matching_depth:
+                    matching_depth = depth
+        parts = parts[matching_depth:]
+    return tuple(seg for seg in reversed(parts) if not is_generic_folder_name(seg))
 
 
 def normalize_tracker_department(raw_department: str, aliases: dict[str, str]) -> str:
@@ -37,19 +159,46 @@ def normalize_tracker_department(raw_department: str, aliases: dict[str, str]) -
 
 
 def tracker_department_hint(
-    path: str, subject: str, sender: str, raw_department: str, aliases: dict[str, str],
+    path: str,
+    subject: str,
+    sender: str,
+    raw_department: str,
+    aliases: dict[str, str],
+    *,
+    sender_department: str = "",
+    source_folders: Iterable[str] = (),
 ) -> str:
-    prefix = re.match(r"^(?:(?:re|fw|fwd):\s*)*\[([^\]]+)\]", subject, re.IGNORECASE)
-    sender_email = re.search(r"<([^>]+)>", sender)
-    hints = (
-        raw_department, prefix[1].strip() if prefix else "", *reversed(Path(path).parts[2:-1]),
-        sender, sender.split("<", 1)[0].strip(), sender_email[1] if sender_email else "",
-    )
-    normalized = {_department_key(key): target for key, target in aliases.items()}
-    return next(
-        (normalized[_department_key(hint)] for hint in hints if _department_key(hint) in normalized),
-        next((hint for hint in hints if hint), "미분류"),
-    )
+    explicit = raw_department.strip()
+    if explicit:
+        return normalize_tracker_department(explicit, aliases)
+
+    subject_dept = _extract_subject_department(subject)
+    gal_dept = sender_department.strip()
+    display_dept = _extract_sender_department_from_display(sender)
+    subfolders = _subfolder_hints(path, source_folders)
+    priority_hints = [hint for hint in (subject_dept, gal_dept, display_dept, *subfolders) if hint]
+
+    if aliases:
+        normalized = {_department_key(key): target for key, target in aliases.items()}
+        sender_email = re.search(r"<([^>]+)>", sender)
+        raw_bracket = _BRACKET_TOKEN.search(_REPLY_PREFIX.sub("", subject.strip()))
+        alias_only = (
+            (raw_bracket.group(1) or raw_bracket.group(2) or raw_bracket.group(3) or "").strip() if raw_bracket else "",
+            sender.strip(),
+            sender.split("<", 1)[0].strip(),
+            sender_email[1].strip() if sender_email else "",
+            *subfolders,
+        )
+        for hint in (*priority_hints, *(item for item in alias_only if item)):
+            target = normalized.get(_department_key(hint))
+            if target:
+                return target
+        # Allow explicit alias mapping on a generic folder name only if the user configured it.
+        for folder_seg in reversed(Path(path.replace("\\", "/")).parts[2:-1]):
+            if _department_key(folder_seg) in normalized:
+                return normalized[_department_key(folder_seg)]
+
+    return next(iter(priority_hints), "미분류")
 
 
 @lru_cache(maxsize=4096)
@@ -153,7 +302,7 @@ def cluster_tracker_observations(
         # An exact title is the maximum score only when it is not rejected and
         # shares department, thread, owner, or an explicit prior approval.
         exact = next((
-            index for index, prev in reversed(indices[("exact", compact)][-80:])
+            index for index, prev in reversed(indices[("exact", compact)][-_INDEX_BUCKET_LIMIT:])
             if path not in sources[index]
             and (not anchor or protected[index] in {"", anchor})
             and decisions.get(tuple(sorted((prev["observation_id"], current_id)))) is not False
@@ -169,7 +318,11 @@ def cluster_tracker_observations(
         undecided = None
         best_semantic_link = None
         if exact is None:
-            comparands = {row["observation_id"]: (index, row) for key in keys for index, row in indices[key][-80:]}
+            comparands = {
+                row["observation_id"]: (index, row)
+                for key in keys
+                for index, row in indices[key][-_INDEX_BUCKET_LIMIT:]
+            }
             if current_vec:
                 vec_len = len(current_vec)
                 for index, (prev_vec, prev_row) in semantic_groups.items():
@@ -205,12 +358,14 @@ def cluster_tracker_observations(
                 )
                 if score == 1.0:
                     break
-        if collect_pairs and best_score < _AUTO_LINK and undecided and len(pairs) < _MAX_TIE_BREAK_PAIRS:
-            _, pair_id, previous = undecided
+        if collect_pairs and best_score < _AUTO_LINK and undecided:
+            undecided_score, pair_id, previous = undecided
             keys_to_extract = ("title", "department", "owner", "summary", "next_action")
             pairs.append({
                 "pair_id": pair_id,
                 "edge": tuple(sorted((previous["observation_id"], current_id))),
+                "_order": current["order"],
+                "_score": undecided_score,
                 "previous": {key: previous[key][:300] for key in keys_to_extract},
                 "current": {key: current[key][:300] for key in keys_to_extract},
             })
@@ -230,8 +385,14 @@ def cluster_tracker_observations(
         for key in keys:
             entries = indices[key]
             entries.append((best_group, current))
-            if len(entries) > 160:
-                del entries[:-80]
+            if len(entries) > _INDEX_BUCKET_TRIM:
+                del entries[:-_INDEX_BUCKET_LIMIT]
+    if len(pairs) > _MAX_TIE_BREAK_PAIRS:
+        pairs.sort(key=lambda p: (p["_order"], p["_score"]), reverse=True)
+        del pairs[_MAX_TIE_BREAK_PAIRS:]
+    for pair in pairs:
+        pair.pop("_order", None)
+        pair.pop("_score", None)
     return groups, pairs, semantic_links
 
 
@@ -310,10 +471,23 @@ def tracker_title_vectors(
                 stats_out.update({"totalTitles": len(titles), "cachedVectors": 0, "embeddedVectors": 0})
             return {}
         model_path = Path(model)
+        tok_path = Path(tokenizer)
         try:
-            model_key = f"{model_path.name}:{model_path.stat().st_size}"
+            model_sig = f"{model_path.name}:{model_path.stat().st_size}"
         except OSError:
-            model_key = str(model_path.name)
+            model_sig = str(model_path.name)
+        try:
+            tok_sig = f"{tok_path.name}:{tok_path.stat().st_size}"
+        except OSError:
+            tok_sig = str(tok_path.name)
+        preprocess_fields = {
+            attr: getattr(config, attr, None)
+            for attr in ("pooling", "query_prefix", "document_prefix", "passage_prefix", "max_length", "normalize")
+        }
+        prep_digest = hashlib.sha256(
+            json.dumps(preprocess_fields, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()[:12]
+        model_key = f"{model_sig}|{tok_sig}|{prep_digest}"
         hashes = {title: _title_hash(title) for title in titles}
         result: dict[str, tuple] = {}
         cached_count = 0

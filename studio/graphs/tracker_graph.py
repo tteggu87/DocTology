@@ -130,8 +130,6 @@ class TrackerSyncGraph:
         stopping = threading.Event()
         state_lock = threading.Lock()
         commit_lock = threading.Lock()
-        shared_cache: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
-        shared_events: dict[str, threading.Event] = {}
         progress_counters = {"completed": 0, "failed": 0, "quarantined": 0, "total": 0}
         usage_acc: dict[str, Any] = {}
         stage_timings: dict[str, int] = {}
@@ -145,6 +143,7 @@ class TrackerSyncGraph:
             "config": {},
             "aliases": {},
             "revision": 0,
+            "prefetched": {},
             "vectors": {},
             "pairs": [],
             "picked": {},
@@ -276,6 +275,8 @@ class TrackerSyncGraph:
             empty_entries: list[dict[str, Any]] = []
             unit_cards: list[dict[str, Any]] = []
 
+            prefetched_bytes = 0
+            max_prefetched_bytes = 16 * 1024 * 1024
             for source in pending:
                 path = source["source_path"]
                 unit_cards.append({
@@ -300,6 +301,10 @@ class TrackerSyncGraph:
                         empty_entries.append(source)
                         continue
                     char_len = len(body)
+                    raw_size = len(current[1].encode("utf-8"))
+                    if prefetched_bytes + raw_size <= max_prefetched_bytes:
+                        runtime["prefetched"][path] = current
+                        prefetched_bytes += raw_size
                 else:
                     char_len = 0
                 llm_entries.append({
@@ -381,15 +386,6 @@ class TrackerSyncGraph:
                 "units": unit_cards,
                 "durationMs": dt,
             })
-            emit("node_start", {"node": "plan_batches", "parallelism": eff_parallelism})
-            emit("node_end", {
-                "node": "plan_batches",
-                "unitCount": total,
-                "batchCount": len(batches),
-                "emptySkipped": empty_completed,
-                "parallelism": eff_parallelism,
-                "durationMs": 0,
-            })
 
             return {
                 "revision": revision,
@@ -462,7 +458,9 @@ class TrackerSyncGraph:
                         "batchId": batch["batch_id"],
                     })
                     try:
-                        current = _read_report(self.root, path, config)
+                        current = runtime["prefetched"].pop(path, None)
+                        if current is None:
+                            current = _read_report(self.root, path, config)
                         if not current or current[0] != source:
                             raise ValueError(f"Tracker source changed during discovery: {path}")
                         # Check SQLite extraction cache / shared sha256 observations
@@ -484,50 +482,53 @@ class TrackerSyncGraph:
                                         cached_result = (remapped, meta_row)
                         if cached_result is not None:
                             obs, meta = cached_result
-                            persist_source(source, obs, meta)
-                            completed_here += 1
-                            quarantined_here += int(meta.get("skipped_count", 0))
-                            with state_lock:
-                                progress_counters["completed"] += 1
-                                done_now = progress_counters["completed"]
-                                fail_now = progress_counters["failed"]
-                            emit("unit_done", {
-                                "unitId": path,
-                                "sourcePath": path,
-                                "title": source.get("subject") or Path(path).stem,
-                                "headingPath": source.get("department") or "",
-                                "workerSlot": slot,
-                                "durationMs": _elapsed_ms(t0),
-                                "skippedCount": int(meta.get("skipped_count", 0)),
-                                "cached": True,
-                            })
-                            emit_progress({
-                                "total": total,
-                                "sourcePath": path,
-                                "completed": done_now,
-                                "failed": fail_now,
-                                "skippedCount": int(meta.get("skipped_count", 0)),
-                            })
-                            for dup in duplicates:
+                            with commit_lock:
                                 if is_cancelled():
                                     break
-                                dup_obs = (
-                                    [{**row, "department": normalize_tracker_department(row["raw_department"], aliases)
-                                      if row["raw_department"] else dup["department"]} for row in obs]
-                                    if obs is not None else None
-                                )
-                                persist_source(dup, dup_obs, meta)
+                                persist_source(source, obs, meta)
                                 completed_here += 1
+                                quarantined_here += int(meta.get("skipped_count", 0))
                                 with state_lock:
                                     progress_counters["completed"] += 1
                                     done_now = progress_counters["completed"]
+                                    fail_now = progress_counters["failed"]
+                                emit("unit_done", {
+                                    "unitId": path,
+                                    "sourcePath": path,
+                                    "title": source.get("subject") or Path(path).stem,
+                                    "headingPath": source.get("department") or "",
+                                    "workerSlot": slot,
+                                    "durationMs": _elapsed_ms(t0),
+                                    "skippedCount": int(meta.get("skipped_count", 0)),
+                                    "cached": True,
+                                })
                                 emit_progress({
                                     "total": total,
-                                    "sourcePath": dup["source_path"],
+                                    "sourcePath": path,
                                     "completed": done_now,
                                     "failed": fail_now,
                                     "skippedCount": int(meta.get("skipped_count", 0)),
                                 })
+                                for dup in duplicates:
+                                    if is_cancelled():
+                                        break
+                                    dup_obs = (
+                                        [{**row, "department": normalize_tracker_department(row["raw_department"], aliases)
+                                          if row["raw_department"] else dup["department"]} for row in obs]
+                                        if obs is not None else None
+                                    )
+                                    persist_source(dup, dup_obs, meta)
+                                    completed_here += 1
+                                    with state_lock:
+                                        progress_counters["completed"] += 1
+                                        done_now = progress_counters["completed"]
+                                    emit_progress({
+                                        "total": total,
+                                        "sourcePath": dup["source_path"],
+                                        "completed": done_now,
+                                        "failed": fail_now,
+                                        "skippedCount": int(meta.get("skipped_count", 0)),
+                                    })
                         else:
                             need_llm.append((source, current[1], duplicates))
                     except LLMCancelledError:
@@ -659,36 +660,36 @@ class TrackerSyncGraph:
                                         "failed": fail_now,
                                         "skippedCount": len(warnings),
                                     })
-                                for dup in duplicates:
-                                    if is_cancelled():
-                                        break
-                                    dup_obs = [
-                                        {**row, "department": normalize_tracker_department(row["raw_department"], aliases)
-                                         if row["raw_department"] else dup["department"]}
-                                        for row in observations
-                                    ]
-                                    persist_source(dup, dup_obs, meta)
-                                    completed_here += 1
-                                    with state_lock:
-                                        progress_counters["completed"] += 1
-                                        done_now = progress_counters["completed"]
-                                    emit("unit_done", {
-                                        "unitId": dup["source_path"],
-                                        "sourcePath": dup["source_path"],
-                                        "title": dup.get("subject") or Path(dup["source_path"]).stem,
-                                        "headingPath": dup.get("department") or "",
-                                        "workerSlot": slot,
-                                        "durationMs": 0,
-                                        "itemCount": len(dup_obs),
-                                        "skippedCount": len(warnings),
-                                    })
-                                    emit_progress({
-                                        "total": total,
-                                        "sourcePath": dup["source_path"],
-                                        "completed": done_now,
-                                        "failed": fail_now,
-                                        "skippedCount": len(warnings),
-                                    })
+                                    for dup in duplicates:
+                                        if is_cancelled():
+                                            break
+                                        dup_obs = [
+                                            {**row, "department": normalize_tracker_department(row["raw_department"], aliases)
+                                             if row["raw_department"] else dup["department"]}
+                                            for row in observations
+                                        ]
+                                        persist_source(dup, dup_obs, meta)
+                                        completed_here += 1
+                                        with state_lock:
+                                            progress_counters["completed"] += 1
+                                            done_now = progress_counters["completed"]
+                                        emit("unit_done", {
+                                            "unitId": dup["source_path"],
+                                            "sourcePath": dup["source_path"],
+                                            "title": dup.get("subject") or Path(dup["source_path"]).stem,
+                                            "headingPath": dup.get("department") or "",
+                                            "workerSlot": slot,
+                                            "durationMs": 0,
+                                            "itemCount": len(dup_obs),
+                                            "skippedCount": len(warnings),
+                                        })
+                                        emit_progress({
+                                            "total": total,
+                                            "sourcePath": dup["source_path"],
+                                            "completed": done_now,
+                                            "failed": fail_now,
+                                            "skippedCount": len(warnings),
+                                        })
                             except Exception as exc:
                                 if runtime["conflict_error"] is not None:
                                     raise
