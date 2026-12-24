@@ -147,27 +147,36 @@ def _extract_document_date(rel: str, text: str) -> str:
     return _extract_path_date(rel)
 
 
-def _order_paths_newest_first(inv: Mapping[str, Path], paths: Iterable[str]) -> list[str]:
+def _in_date_window(day: str, after: str, before: str) -> bool:
+    if after and (not day or day < after):
+        return False
+    if before and (not day or day > before):
+        return False
+    return True
+
+
+def _order_paths_newest_first(
+    inv: Mapping[str, Path], paths: Iterable[str], *, after: str = "", before: str = "",
+) -> list[str]:
+    in_window: list[tuple[str, str]] = []
     dated: list[tuple[str, str]] = []
-    undated: list[tuple[int, str]] = []
+    undated: list[str] = []
+    has_window = bool(after or before)
     for rel in paths:
         day = _extract_path_date(rel)
         if day:
-            dated.append((day, rel))
+            if has_window and _in_date_window(day, after, before):
+                in_window.append((day, rel))
+            else:
+                dated.append((day, rel))
         else:
-            mtime = 0
-            candidate = inv.get(rel)
-            if candidate is not None:
-                try:
-                    mtime = candidate.lstat().st_mtime_ns
-                except OSError:
-                    mtime = 0
-            undated.append((mtime, rel))
+            undated.append(rel)
+    in_window.sort(key=lambda item: item[1])
+    in_window.sort(key=lambda item: item[0], reverse=True)
     dated.sort(key=lambda item: item[1])
     dated.sort(key=lambda item: item[0], reverse=True)
-    undated.sort(key=lambda item: item[1])
-    undated.sort(key=lambda item: item[0], reverse=True)
-    return [rel for _, rel in dated] + [rel for _, rel in undated]
+    undated.sort()
+    return [rel for _, rel in in_window] + [rel for _, rel in dated] + undated
 
 
 def _read_regular_snapshot(candidate: Path, before: os.stat_result) -> bytes:
@@ -1193,13 +1202,24 @@ class UnifiedRetrieval:
             anchors = [rel for _, _, rel in scored_anchors[: max(8, max_scan_files // 3)]]
         else:
             anchors = []
+        after_day = _valid_iso_day(after) if after else ""
+        before_day = _valid_iso_day(before) if before else ""
+        has_date_window = bool(after_day or before_day)
         priority = list(dict.fromkeys([*named, *semantic_hits, *sqlite_hits, *anchors]))
         priority_set = set(priority)
         remaining_paths = [rel for rel in inv if rel not in priority_set]
-        temporal_query = bool(prefer_recent or after or before)
+        temporal_query = bool(prefer_recent or has_date_window)
         if temporal_query:
-            remaining_paths = _order_paths_newest_first(inv, remaining_paths)
-        ordered_paths = priority + remaining_paths
+            remaining_paths = _order_paths_newest_first(inv, remaining_paths, after=after_day, before=before_day)
+        if has_date_window:
+            # Ensure in-window dated paths are not crowded out of the 400-file scan cap by out-of-window priority hits.
+            in_win_priority = [p for p in priority if _in_date_window(_extract_path_date(p), after_day, before_day)]
+            out_win_priority = [p for p in priority if p not in set(in_win_priority)]
+            in_win_remaining = [p for p in remaining_paths if _in_date_window(_extract_path_date(p), after_day, before_day)]
+            out_win_remaining = [p for p in remaining_paths if p not in set(in_win_remaining)]
+            ordered_paths = in_win_priority + in_win_remaining + out_win_priority + out_win_remaining
+        else:
+            ordered_paths = priority + remaining_paths
         scan_limited = limited = len(ordered_paths) > max_scan_files
         scan_paths = ordered_paths[:max_scan_files]
         missing_raw_vectors = raw_paths - covered_raw_paths
@@ -1376,11 +1396,47 @@ class UnifiedRetrieval:
                     )
         exact_code = bool(local and local.code_hits)
         term_matches = local.tf if local else lexical_term_matches
+        rank_lexical = lexical_candidates
+        rank_semantic = semantic_hits
+        date_filter_fallback = False
+        if has_date_window:
+            for path in semantic_hits:
+                if path not in doc_dates:
+                    doc_dates[path] = _extract_path_date(path)
+            in_win_lex = {
+                path: cand for path, cand in lexical_candidates.items()
+                if _in_date_window(doc_dates.get(path, ""), after_day, before_day)
+            }
+            in_win_sem = {
+                path: cand for path, cand in semantic_hits.items()
+                if _in_date_window(doc_dates.get(path, ""), after_day, before_day)
+            }
+            if in_win_lex or in_win_sem:
+                rank_lexical, rank_semantic = in_win_lex, in_win_sem
+            else:
+                scanned_in_win = [
+                    path for path in doc_titles
+                    if _in_date_window(doc_dates.get(path, ""), after_day, before_day)
+                ]
+                if scanned_in_win:
+                    scanned_in_win.sort(key=lambda p: p)
+                    scanned_in_win.sort(key=lambda p: doc_dates.get(p, ""), reverse=True)
+                    rank_lexical = {
+                        path: RankedCandidate(
+                            path=path, title=doc_titles[path], score=1.0, lexical_score=1.0,
+                            source="date_window", snippet=doc_snippets.get(path, ""),
+                            date=doc_dates.get(path, ""),
+                        )
+                        for path in scanned_in_win[: max(limit * 2, 16)]
+                    }
+                    rank_semantic = {}
+                else:
+                    date_filter_fallback = True
         outcome = rank_sleek_v3(
             query=query,
             terms=terms,
-            lexical_candidates=lexical_candidates,
-            semantic_candidates=semantic_hits,
+            lexical_candidates=rank_lexical,
+            semantic_candidates=rank_semantic,
             doc_freq=local.df if local else doc_freq,
             corpus_size=max(1, scanned_count),
             adjacency=adjacency,
@@ -1434,6 +1490,7 @@ class UnifiedRetrieval:
         meta = {
             "scanLimited": scan_limited,
             "passageHits": sum(c.passage is not None for c in candidates),
+            **({"dateFilterFallback": True} if date_filter_fallback else {}),
             **trace,
             # Keep all contributing paths through retrieval, even when fusion
             # assigns one winning lane to a document. No document body is retained.

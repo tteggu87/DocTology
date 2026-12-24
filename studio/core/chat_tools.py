@@ -61,7 +61,7 @@ _IDENTIFIER = re.compile(
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DATE_IN_QUERY = re.compile(r"(?<![0-9])([0-9]{4})[-./]([0-9]{1,2})(?:[-./]([0-9]{1,2}))?(?![0-9-])")
 _KO_DATE_IN_QUERY = re.compile(
-    r"(?:(?<![0-9])([0-9]{4})\s*년\s*)?([0-9]{1,2})\s*월(?:\s*([0-9]{1,2})\s*일)?"
+    r"(?:(?<![0-9])'?([0-9]{2}|[0-9]{4})\s*년\s*)?(?<![0-9개])([0-9]{1,2})\s*월(?:\s*([0-9]{1,2})\s*일)?"
 )
 _HEADING = re.compile(r"^ {0,3}(#{1,4})(?:[ \t]+(.*)|$)")
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
@@ -411,7 +411,7 @@ def tool_filter_meta(
     sender = _normalize(sender).strip()
     folder = _normalize(folder).strip().replace("\\", "/")
     _check_scan_cancel(cancel_check)
-    ordered = _order_paths_newest_first(inv, inv) if newest_first else sorted(inv)
+    ordered = _order_paths_newest_first(inv, inv, after=after, before=before) if newest_first else sorted(inv)
     paths = dict.fromkeys([*(path for path in priority_paths if path in inv), *ordered])
     facts, truncated = _scan_facts_with_status(
         retrieval, inv, paths, legacy_email_targets=legacy_email_targets, cancel_check=cancel_check,
@@ -437,7 +437,7 @@ def tool_filter_meta(
 def tool_grep_literal(
     retrieval: UnifiedRetrieval, inv: DocumentInventory, pattern: str, *, case_sensitive: bool = False,
     limit: int = 25, max_files: int = _MAX_SCAN_FILES, max_total_bytes: int = _MAX_SCAN_BYTES,
-    cancel_check: Callable[[], bool] | None = None,
+    cancel_check: Callable[[], bool] | None = None, newest_first: bool = True,
 ) -> dict:
     pattern = pattern.strip()
     if not 1 <= len(pattern) <= 120:
@@ -446,7 +446,8 @@ def tool_grep_literal(
     matches: list[dict] = []
     scanned = 0
     budget = _ScanBudget(min(max_files, _MAX_SCAN_FILES), min(max_total_bytes, _MAX_SCAN_BYTES), cancel_check)
-    for path, candidate, before in budget.files_in(retrieval, inv, sorted(inv)):
+    ordered = _order_paths_newest_first(inv, inv) if newest_first else sorted(inv)
+    for path, candidate, before in budget.files_in(retrieval, inv, ordered):
         snapshot = _snapshot(retrieval, inv, path, candidate=candidate, before=before)
         if snapshot is None:
             continue
@@ -585,6 +586,24 @@ _RELATIVE_DATE = re.compile(
     r"|\b(?:(this|last)\s+(week|month|year)|(?:past|last|recent)\s+([0-9]{1,6})\s+(days?|weeks?|months?))\b",
     re.I,
 )
+_KO_WORD_RELATIVE = re.compile(
+    r"(?:최근|지난)\s*(?:"
+    r"(하루|이틀|사흘|나흘|닷새|엿새|이레|보름)"
+    r"|(일주일|한\s*주일?|이주일?|두\s*주일?|삼주일?|세\s*주일?|사주일?|네\s*주일?)"
+    r"|(한\s*달|일\s*개월|두\s*달|이\s*개월|세\s*달|석\s*달|삼\s*개월|네\s*달|넉\s*달|사\s*개월|반\s*년|육\s*개월|일\s*년|한\s*해)"
+    r")|\b(?:past|last|recent)\s+(a|an|one|two|three|four|six)\s+(days?|weeks?|months?|years?)\b",
+    re.I,
+)
+_KO_DAY_WORDS = {"하루": 1, "이틀": 2, "사흘": 3, "나흘": 4, "닷새": 5, "엿새": 6, "이레": 7, "보름": 15}
+_KO_WEEK_WORDS = {
+    "일주일": 1, "한주": 1, "한주일": 1, "이주": 2, "이주일": 2, "두주": 2, "두주일": 2,
+    "삼주": 3, "삼주일": 3, "세주": 3, "세주일": 3, "사주": 4, "사주일": 4, "네주": 4, "네주일": 4,
+}
+_KO_MONTH_WORDS = {
+    "한달": 1, "일개월": 1, "두달": 2, "이개월": 2, "세달": 3, "석달": 3, "삼개월": 3,
+    "네달": 4, "넉달": 4, "사개월": 4, "반년": 6, "육개월": 6, "일년": 12, "한해": 12,
+}
+_EN_WORD_NUMS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "six": 6}
 _RECENCY_INTENT = re.compile(
     r"최근|최신|요즘|방금|얼마\s*전|\b(?:recent|latest|newest)\b", re.I,
 )
@@ -614,10 +633,37 @@ def _subtract_months(day: date, months: int) -> date:
     return date(first.year, first.month, min(day.day, last.day))
 
 
+def _word_relative_bounds(query: str, today: date) -> tuple[str, str]:
+    match = _KO_WORD_RELATIVE.search(query)
+    if not match:
+        return "", ""
+    ko_day, ko_week, ko_month, en_num, en_unit = match.groups()
+    if ko_day:
+        span = min(_KO_DAY_WORDS[ko_day] - 1, today.toordinal() - 1)
+        return (today - timedelta(days=span)).isoformat(), today.isoformat()
+    if ko_week:
+        weeks = _KO_WEEK_WORDS[re.sub(r"\s+", "", ko_week)]
+        span = min(weeks * 7 - 1, today.toordinal() - 1)
+        return (today - timedelta(days=span)).isoformat(), today.isoformat()
+    if ko_month:
+        months = _KO_MONTH_WORDS[re.sub(r"\s+", "", ko_month)]
+        return _subtract_months(today, months).isoformat(), today.isoformat()
+    count = _EN_WORD_NUMS[(en_num or "").lower()]
+    unit = (en_unit or "").lower()
+    if unit.startswith("day"):
+        span = min(count - 1, today.toordinal() - 1)
+        return (today - timedelta(days=span)).isoformat(), today.isoformat()
+    if unit.startswith("week"):
+        span = min(count * 7 - 1, today.toordinal() - 1)
+        return (today - timedelta(days=span)).isoformat(), today.isoformat()
+    months = count * 12 if unit.startswith("year") else count
+    return _subtract_months(today, months).isoformat(), today.isoformat()
+
+
 def _relative_bounds(query: str, today: date) -> tuple[str, str]:
     match = _RELATIVE_DATE.search(query)
     if not match:
-        return "", ""
+        return _word_relative_bounds(query, today)
     phrase = match[0].replace(" ", "").lower()
     ko_count, ko_unit = match[1], match[2]
     en_day = (match[3] or "").lower()
@@ -674,11 +720,15 @@ def _calendar_bounds(query: str, today: date | None = None) -> tuple[str, str, b
             if iso:
                 spans.append((match.start(), match.end(), iso, _month_bounds(date.fromisoformat(iso))[1].isoformat()))
     for match in _KO_DATE_IN_QUERY.finditer(query):
-        year = int(match[1]) if match[1] else ref_day.year
+        raw_year = match[1]
         month = int(match[2])
         day_num = int(match[3]) if match[3] else None
-        if not match[1] and day_num is None:
-            continue
+        if raw_year:
+            year = int(raw_year)
+            if len(raw_year) == 2:
+                year += 2000
+        else:
+            year = ref_day.year if month <= ref_day.month else max(1, ref_day.year - 1)
         if day_num is not None:
             iso = _valid_day(f"{year:04d}-{month:02d}-{day_num:02d}")
             if iso:

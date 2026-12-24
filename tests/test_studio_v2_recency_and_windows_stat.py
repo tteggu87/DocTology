@@ -111,7 +111,8 @@ class ScanCapAndDateDirectiveTests(unittest.TestCase):
             for idx in range(420):
                 day = (start + timedelta(days=idx)).isoformat()
                 f = mail_dir / f"{day}-msg-{idx:03d}.md"
-                body = f"---\ndate: {day}\nsubject: 메일 {idx}\n---\n# 메일 {idx}\n공통 안내 메일입니다.\n"
+                marker = "NEEDLE-LATEST-419" if idx == 419 else "공통 안내"
+                body = f"---\ndate: {day}\nsubject: 메일 {idx}\n---\n# 메일 {idx}\n{marker} 메일입니다.\n"
                 f.write_text(body, encoding="utf-8")
             ret = UnifiedRetrieval(root, mode="wiki")
             inv = ret.inventory()
@@ -120,6 +121,10 @@ class ScanCapAndDateDirectiveTests(unittest.TestCase):
             self.assertTrue(res["truncated"])
             self.assertGreater(res["hits"], 0)
             self.assertEqual(res["items"][0]["date"], (start + timedelta(days=419)).isoformat())
+
+            grep_res = tool_grep_literal(ret, inv, "NEEDLE-LATEST-419")
+            self.assertEqual(grep_res["hits"], 1)
+            self.assertTrue(grep_res["matches"][0]["path"].endswith("msg-419.md"))
 
             search_res = ret.search("최근 메일 안내", lexical_only=True, limit=5, prefer_recent=True,
                                     today=date(2026, 2, 25))
@@ -142,6 +147,17 @@ class ScanCapAndDateDirectiveTests(unittest.TestCase):
             ("2026/12/21 메일", ("2026-12-21", "2026-12-21", False)),
             ("2026년 12월 22일 공지", ("2026-12-22", "2026-12-22", False)),
             ("12월 15일 일정", ("2026-12-15", "2026-12-15", False)),
+            ("26년 12월 이메일 없나?", ("2026-12-01", "2026-12-31", False)),
+            ("'26년 12월 보고서", ("2026-12-01", "2026-12-31", False)),
+            ("12월 이메일", ("2026-12-01", "2026-12-31", False)),
+            ("최근 한달 메일", ("2026-11-24", "2026-12-24", True)),
+            ("최근 한 달 메일", ("2026-11-24", "2026-12-24", True)),
+            ("최근 일주일 메일", ("2026-12-18", "2026-12-24", True)),
+            ("지난 두 달 이슈", ("2026-10-24", "2026-12-24", True)),
+            ("최근 석 달 보고", ("2026-09-24", "2026-12-24", True)),
+            ("최근 사흘 공지", ("2026-12-22", "2026-12-24", True)),
+            ("최근 반년 점검", ("2026-06-24", "2026-12-24", True)),
+            ("last two weeks updates", ("2026-12-11", "2026-12-24", True)),
             ("최근 메일 뭐 왔어?", ("", "", True)),
             ("latest news", ("", "", True)),
             ("최근 7일 2025-01 스펙 메일", ("2026-12-18", "2026-12-24", True)),
@@ -150,6 +166,39 @@ class ScanCapAndDateDirectiveTests(unittest.TestCase):
             with self.subTest(query=query):
                 d = parse_query_directives(query, today=today)
                 self.assertEqual((d["after"], d["before"], d["prefer_recent"]), (exp_after, exp_before, exp_recent))
+        # Standalone month in January resolves to previous year's December
+        jan_d = parse_query_directives("12월 이메일", today=date(2027, 1, 10))
+        self.assertEqual((jan_d["after"], jan_d["before"]), ("2026-12-01", "2026-12-31"))
+
+    def test_search_after_before_hard_filters_and_handles_date_only_queries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mail_dir = root / "raw" / "outlook" / "inbox"
+            mail_dir.mkdir(parents=True)
+            (mail_dir / "2026-12-20-dec.md").write_text(
+                "---\ndate: 2026-12-20\nsubject: 안전보건 점검\n---\n# 안전보건 점검\n점검 결과 공유드립니다.\n",
+                encoding="utf-8",
+            )
+            (mail_dir / "2025-11-10-old.md").write_text(
+                "---\ndate: 2025-11-10\nsubject: 26년 12월 이메일 계획\n---\n# 계획\n26년 12월 이메일 초안입니다.\n",
+                encoding="utf-8",
+            )
+            ret = UnifiedRetrieval(root, mode="wiki")
+            d = parse_query_directives("26년 12월 이메일 없나?", today=date(2026, 12, 24))
+            res = ret.search(
+                "26년 12월 이메일 없나?", lexical_only=True, limit=8,
+                after=d["after"], before=d["before"], today=date(2026, 12, 24),
+            )
+            self.assertEqual([c.path for c in res.candidates], ["raw/outlook/inbox/2026-12-20-dec.md"])
+            self.assertFalse(res.metadata.get("dateFilterFallback"))
+
+            # 0 docs in requested window -> soft fallback with dateFilterFallback=True
+            empty_res = ret.search(
+                "이메일", lexical_only=True, limit=8,
+                after="2026-06-01", before="2026-06-30", today=date(2026, 12, 24),
+            )
+            self.assertTrue(empty_res.candidates)
+            self.assertTrue(empty_res.metadata.get("dateFilterFallback"))
 
     def test_augment_investigation_date_window_hard_filter_and_zero_hit_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
