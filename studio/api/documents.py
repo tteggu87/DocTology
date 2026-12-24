@@ -39,6 +39,7 @@ from studio.core.retrieval import (
     _WIKI_LINK_RE,
     _file_stamp,
     _read_regular_snapshot,
+    _trust_stat_only_cache,
     is_outlook_path,
 )
 from studio.core.source_status import source_outcomes
@@ -49,11 +50,6 @@ if TYPE_CHECKING:
 _PREVIEW_CHARS = 24_000
 _RAW_BOARD_CACHE_MAX = 4096
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
-
-
-def _trust_stat_only_cache() -> bool:
-    """Python 3.12+ Windows st_ctime_ns is creation time, so stat tuples alone cannot detect restored-mtime edits."""
-    return os.name != "nt"
 _RAW_MIME = {
     ".hwp": "application/x-hwp",
     ".hwpx": "application/hwp+zip",

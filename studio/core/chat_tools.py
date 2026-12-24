@@ -28,6 +28,7 @@ from studio.core.retrieval import (
     _extract_raw_link_targets,
     _extract_title,
     _file_stamp,
+    _order_paths_newest_first,
     _read_regular_snapshot,
     _normalize,
     _trust_stat_only_cache,
@@ -58,7 +59,10 @@ _IDENTIFIER = re.compile(
     r")(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
 )
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
-_DATE_IN_QUERY = re.compile(r"(?<![0-9])([0-9]{4}-[0-9]{2}(?:-[0-9]{2})?)(?![0-9-])")
+_DATE_IN_QUERY = re.compile(r"(?<![0-9])([0-9]{4})[-./]([0-9]{1,2})(?:[-./]([0-9]{1,2}))?(?![0-9-])")
+_KO_DATE_IN_QUERY = re.compile(
+    r"(?:(?<![0-9])([0-9]{4})\s*년\s*)?([0-9]{1,2})\s*월(?:\s*([0-9]{1,2})\s*일)?"
+)
 _HEADING = re.compile(r"^ {0,3}(#{1,4})(?:[ \t]+(.*)|$)")
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 _TABLE_RULE = re.compile(r":?-+:?")
@@ -142,7 +146,6 @@ class _ScanBudget:
             if self.files <= 0 or self.bytes <= 0:
                 self.truncated = True
                 break
-            self.files -= 1
             candidate = _scoped_file(retrieval, inv, path)
             if candidate is None:
                 continue
@@ -156,6 +159,7 @@ class _ScanBudget:
             if cost > self.bytes:
                 self.truncated = True
                 continue
+            self.files -= 1
             self.bytes -= cost
             yield path, candidate, before
         _check_scan_cancel(self.cancel_check)
@@ -336,17 +340,29 @@ def _document_facts(path: str, candidate: Path, before: os.stat_result) -> _Docu
     return facts
 
 
-def _scan_facts(
+def _scan_facts_with_status(
     retrieval: UnifiedRetrieval, inv: DocumentInventory, paths: Iterable[str], *,
     legacy_email_targets: Collection[str], cancel_check: Callable[[], bool] | None,
     max_files: int, max_total_bytes: int,
-) -> dict[str, _DocumentFacts]:
+) -> tuple[dict[str, _DocumentFacts], bool]:
     budget = _ScanBudget(min(max_files, _MAX_SCAN_FILES), min(max_total_bytes, _MAX_SCAN_BYTES), cancel_check)
     facts = {}
     for path, candidate, before in budget.files_in(retrieval, inv, paths):
         info = _document_facts(path, candidate, before)
         if info is not None:
             facts[path] = replace(info, meta=info.email_meta) if path in legacy_email_targets else info
+    return facts, budget.truncated
+
+
+def _scan_facts(
+    retrieval: UnifiedRetrieval, inv: DocumentInventory, paths: Iterable[str], *,
+    legacy_email_targets: Collection[str], cancel_check: Callable[[], bool] | None,
+    max_files: int, max_total_bytes: int,
+) -> dict[str, _DocumentFacts]:
+    facts, _ = _scan_facts_with_status(
+        retrieval, inv, paths, legacy_email_targets=legacy_email_targets, cancel_check=cancel_check,
+        max_files=max_files, max_total_bytes=max_total_bytes,
+    )
     return facts
 
 
@@ -368,10 +384,11 @@ def collect_inventory_meta(
     retrieval: UnifiedRetrieval, inv: DocumentInventory, *,
     legacy_email_targets: Collection[str] = (), cancel_check: Callable[[], bool] | None = None,
     max_files: int = _MAX_SCAN_FILES, max_total_bytes: int = _MAX_SCAN_BYTES,
-    priority_paths: Iterable[str] = (),
+    priority_paths: Iterable[str] = (), newest_first: bool = False,
 ) -> dict[str, DocumentMeta]:
     _check_scan_cancel(cancel_check)
-    paths = dict.fromkeys([*(path for path in priority_paths if path in inv), *sorted(inv)])
+    ordered = _order_paths_newest_first(inv, inv) if newest_first else sorted(inv)
+    paths = dict.fromkeys([*(path for path in priority_paths if path in inv), *ordered])
     facts = _scan_facts(
         retrieval, inv, paths, legacy_email_targets=legacy_email_targets, cancel_check=cancel_check,
         max_files=max_files, max_total_bytes=max_total_bytes,
@@ -388,15 +405,19 @@ def tool_filter_meta(
     sender: str = "", folder: str = "", domain: str = "", layer: str = "", limit: int = 20,
     legacy_email_targets: Collection[str] = (), cancel_check: Callable[[], bool] | None = None,
     max_files: int = _MAX_SCAN_FILES, max_total_bytes: int = _MAX_SCAN_BYTES,
-    priority_paths: Iterable[str] = (),
+    priority_paths: Iterable[str] = (), newest_first: bool = True,
 ) -> dict:
     after, before = _valid_day(after), _valid_day(before)
     sender = _normalize(sender).strip()
     folder = _normalize(folder).strip().replace("\\", "/")
-    metas = collect_inventory_meta(
-        retrieval, inv, legacy_email_targets=legacy_email_targets, cancel_check=cancel_check,
-        max_files=max_files, max_total_bytes=max_total_bytes, priority_paths=priority_paths,
+    _check_scan_cancel(cancel_check)
+    ordered = _order_paths_newest_first(inv, inv) if newest_first else sorted(inv)
+    paths = dict.fromkeys([*(path for path in priority_paths if path in inv), *ordered])
+    facts, truncated = _scan_facts_with_status(
+        retrieval, inv, paths, legacy_email_targets=legacy_email_targets, cancel_check=cancel_check,
+        max_files=max_files, max_total_bytes=max_total_bytes,
     )
+    metas = {path: info.meta for path, info in facts.items()}
     matched = _newest_first([
         meta for meta in metas.values()
         if (not after or meta.date >= after)
@@ -408,7 +429,7 @@ def tool_filter_meta(
     ])
     keys = ("path", "title", "date", "sender", "folder")
     return {
-        "tool": "filter_meta", "hits": len(matched), "totalScanned": len(metas),
+        "tool": "filter_meta", "hits": len(matched), "totalScanned": len(metas), "truncated": truncated,
         "items": [{key: getattr(meta, key) for key in keys} for meta in matched[:max(0, limit)]],
     }
 
@@ -558,8 +579,14 @@ _BRIEFING = re.compile(
     r"(?:multi[- ]perspective|executive) (?:briefing|summary|report))\b", re.I,
 )
 _RELATIVE_DATE = re.compile(
-    r"이번\s*주|지난\s*주|이번\s*달|지난\s*달|최근\s*([0-9]{1,6})\s*일"
-    r"|\b(?:(this|last)\s+(week|month)|(?:past|last|recent)\s+([0-9]{1,6})\s+days?)\b", re.I,
+    r"오늘|어제|그저께|그제|이번\s*주|지난\s*주|이번\s*달|지난\s*달|올해|작년"
+    r"|(?:최근|지난)\s*([0-9]{1,6})\s*(일|주|개월|달)"
+    r"|\b(today|yesterday)\b"
+    r"|\b(?:(this|last)\s+(week|month|year)|(?:past|last|recent)\s+([0-9]{1,6})\s+(days?|weeks?|months?))\b",
+    re.I,
+)
+_RECENCY_INTENT = re.compile(
+    r"최근|최신|요즘|방금|얼마\s*전|\b(?:recent|latest|newest)\b", re.I,
 )
 _EXPLICIT_VALUE = r'''\s*(?:"([^"\r\n]{1,120})"|'([^'\r\n]{1,120})'|([^\s,;!?]{1,120}))'''
 _SENDER = re.compile(r"(?<![\w@])(?:from|sender)\s*:" + _EXPLICIT_VALUE, re.I)
@@ -576,17 +603,51 @@ def _month_bounds(day: date) -> tuple[date, date]:
     return first, following - timedelta(days=1)
 
 
+def _subtract_months(day: date, months: int) -> date:
+    total = day.year * 12 + (day.month - 1) - max(1, months)
+    if total < 0:
+        return date.min
+    year, month = divmod(total, 12)
+    month += 1
+    first = date(max(1, year), month, 1)
+    _, last = _month_bounds(first)
+    return date(first.year, first.month, min(day.day, last.day))
+
+
 def _relative_bounds(query: str, today: date) -> tuple[str, str]:
     match = _RELATIVE_DATE.search(query)
     if not match:
         return "", ""
-    days = match[1] or match[4]
-    phrase = match[0].replace(" ", "")
-    previous = phrase.startswith("지난") or (match[2] or "").lower() == "last"
-    if days:
-        span = min(max(1, int(days)) - 1, today.toordinal() - 1)
-        start, end = today - timedelta(days=span), today
-    elif phrase.endswith("주") or (match[3] or "").lower() == "week":
+    phrase = match[0].replace(" ", "").lower()
+    ko_count, ko_unit = match[1], match[2]
+    en_day = (match[3] or "").lower()
+    en_rel, en_period = (match[4] or "").lower(), (match[5] or "").lower()
+    en_count, en_unit = match[6], (match[7] or "").lower()
+    if phrase == "오늘" or en_day == "today":
+        return today.isoformat(), today.isoformat()
+    if phrase == "어제" or en_day == "yesterday":
+        target = today - timedelta(days=min(1, today.toordinal() - 1))
+        return target.isoformat(), target.isoformat()
+    if phrase in ("그제", "그저께"):
+        target = today - timedelta(days=min(2, today.toordinal() - 1))
+        return target.isoformat(), target.isoformat()
+    if ko_count or en_count:
+        count = max(1, int(ko_count or en_count))
+        unit = ko_unit or en_unit
+        if unit in ("일", "day", "days"):
+            span = min(count - 1, today.toordinal() - 1)
+            start, end = today - timedelta(days=span), today
+        elif unit in ("주", "week", "weeks"):
+            span = min(count * 7 - 1, today.toordinal() - 1)
+            start, end = today - timedelta(days=span), today
+        else:
+            start, end = _subtract_months(today, count), today
+        return start.isoformat(), end.isoformat()
+    previous = phrase.startswith("지난") or phrase == "작년" or en_rel == "last"
+    if phrase in ("올해", "작년") or en_period == "year":
+        year = max(1, today.year - (1 if previous else 0))
+        return date(year, 1, 1).isoformat(), date(year, 12, 31).isoformat()
+    if phrase.endswith("주") or en_period == "week":
         start = today - timedelta(days=min(today.toordinal() - 1, today.weekday() + 7 * previous))
         end = start + timedelta(days=min(6, date.max.toordinal() - start.toordinal()))
     else:
@@ -596,28 +657,51 @@ def _relative_bounds(query: str, today: date) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 
-def _calendar_bounds(query: str) -> tuple[str, str]:
+def _calendar_bounds(query: str, today: date | None = None) -> tuple[str, str, bool]:
+    ref_day = today or date.today()
     after = before = ""
-    ranges = []
+    explicit = False
+    ranges: list[tuple[str, str]] = []
+    spans: list[tuple[int, int, str, str]] = []
     for match in _DATE_IN_QUERY.finditer(query):
-        token = match[1]
-        day = _valid_day(token if len(token) == 10 else token + "-01")
-        if not day:
+        year, month, day_num = int(match[1]), int(match[2]), int(match[3]) if match[3] else None
+        if day_num is not None:
+            iso = _valid_day(f"{year:04d}-{month:02d}-{day_num:02d}")
+            if iso:
+                spans.append((match.start(), match.end(), iso, iso))
+        else:
+            iso = _valid_day(f"{year:04d}-{month:02d}-01")
+            if iso:
+                spans.append((match.start(), match.end(), iso, _month_bounds(date.fromisoformat(iso))[1].isoformat()))
+    for match in _KO_DATE_IN_QUERY.finditer(query):
+        year = int(match[1]) if match[1] else ref_day.year
+        month = int(match[2])
+        day_num = int(match[3]) if match[3] else None
+        if not match[1] and day_num is None:
             continue
-        start, end = (day, day) if len(token) == 10 else (
-            day, _month_bounds(date.fromisoformat(day))[1].isoformat(),
-        )
-        prefix = query[max(0, match.start() - 20):match.start()]
-        suffix = query[match.end():match.end() + 10]
+        if day_num is not None:
+            iso = _valid_day(f"{year:04d}-{month:02d}-{day_num:02d}")
+            if iso:
+                spans.append((match.start(), match.end(), iso, iso))
+        else:
+            iso = _valid_day(f"{year:04d}-{month:02d}-01")
+            if iso:
+                spans.append((match.start(), match.end(), iso, _month_bounds(date.fromisoformat(iso))[1].isoformat()))
+    spans.sort(key=lambda item: item[0])
+    for start_idx, end_idx, start, end in spans:
+        prefix = query[max(0, start_idx - 20):start_idx]
+        suffix = query[end_idx:end_idx + 10]
         if re.search(r"\b(?:after|since|from)\s*:?\s*$", prefix) or re.match(r"\s*(?:이후|부터)", suffix):
             after = start
+            explicit = True
         elif re.search(r"\b(?:before|until|through|to)\s*:?\s*$", prefix) or re.match(r"\s*(?:이전|까지)", suffix):
             before = end
+            explicit = True
         else:
             ranges.append((start, end))
     if ranges:
-        return after or ranges[0][0], before or ranges[-1][1]
-    return after, before
+        return after or ranges[0][0], before or ranges[-1][1], explicit
+    return after, before, explicit
 
 
 def _comparison_targets(query: str) -> tuple[str, ...]:
@@ -640,9 +724,15 @@ def _comparison_targets(query: str) -> tuple[str, ...]:
 def parse_query_directives(query: str, *, today: date | None = None) -> dict:
     """Extract inclusive ISO day bounds and local investigation intent."""
     query = _normalize(query)
-    after, before = _calendar_bounds(query)
-    if not (after or before):
-        after, before = _relative_bounds(query, today or date.today())
+    ref_day = today or date.today()
+    cal_after, cal_before, cal_explicit = _calendar_bounds(query, ref_day)
+    rel_after, rel_before = _relative_bounds(query, ref_day)
+    if (rel_after or rel_before) and not cal_explicit:
+        after, before = rel_after, rel_before
+    elif cal_after or cal_before:
+        after, before = cal_after, cal_before
+    else:
+        after, before = rel_after, rel_before
     sender = _SENDER.search(query)
     sender_value = next(filter(None, sender.groups()), "") if sender else ""
     if not sender_value and (sender := _EMAIL_SENDER.search(query) or _KO_SENDER.search(query)):
@@ -654,6 +744,7 @@ def parse_query_directives(query: str, *, today: date | None = None) -> dict:
     return {
         "after": after, "before": before, "sender": sender_value,
         "folder": next(filter(None, folder.groups()), "") if folder else "",
+        "prefer_recent": bool(_RECENCY_INTENT.search(query) or rel_after or rel_before),
         "is_aggregate": bool(_AGGREGATE.search(query)), "is_briefing": bool(_BRIEFING.search(query)),
         "slot_labels": slots[:4] or ["근거"],
     }

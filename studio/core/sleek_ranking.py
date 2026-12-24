@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import date
 import math
 import re
 import time
@@ -26,6 +27,7 @@ DEFAULT_PPR_ITERATIONS = 10
 DEFAULT_PPR_TOP_K_SEEDS = 8
 DEFAULT_PPR_MIN_CONFIDENCE_RATIO = 0.15
 DEFAULT_SCR_FLOOR_RATIO = 0.75
+_RECENCY_HALF_LIFE_DAYS = 45.0
 
 _IDENTIFIER_RE = re.compile(
     r"(?:[a-z]+_[a-z0-9_]+|[a-z]+[A-Z][a-zA-Z0-9]*|[A-Z]{2,}[0-9_-]*[A-Z0-9]+|[a-zA-Z0-9_-]+\.[a-zA-Z0-9_.-]+|v?\d+\.\d+(?:\.\d+)?)"
@@ -96,6 +98,15 @@ def _norm(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold().strip()
 
 
+def _parse_iso_day(value: str) -> date | None:
+    if not value or len(value) < 10:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class RankedCandidate:
     path: str
@@ -107,6 +118,7 @@ class RankedCandidate:
     ppr_score: float = 0.0
     semantic_score: float = 0.0
     lexical_score: float = 0.0
+    date: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,6 +545,9 @@ def rank_sleek_v3(
     calibrate_semantic: bool = False,
     raw_vector_coverage_incomplete: bool = False,
     lexical_term_matches: Mapping[str, Collection[str]] | None = None,
+    doc_dates: Mapping[str, str] | None = None,
+    today: date | None = None,
+    recency_weight: float = 0.0,
 ) -> SleekOutcome:
     """Run Sleek v3 (Mean-IDF Gate + Vector-Backbone + Local PPR + SCR-Lite)."""
     has_semantic = bool(semantic_candidates)
@@ -573,6 +588,8 @@ def rank_sleek_v3(
     if calibrate_semantic and len(semantic_candidates) >= 4:
         sem_floor = min(max_sem * .95, min(c.score for c in semantic_candidates.values()))
 
+    ref_day = today or date.today()
+    use_recency = recency_weight > 0.0 and bool(doc_dates)
     pool: list[RankedCandidate] = []
     for path in all_paths:
         lex = lexical_candidates.get(path)
@@ -609,6 +626,17 @@ def rank_sleek_v3(
         if score <= 0.0:
             continue
 
+        doc_date = (doc_dates.get(path, "") if doc_dates else "") or ""
+        if use_recency:
+            parsed_day = _parse_iso_day(doc_date)
+            if parsed_day is not None:
+                age_days = max(0, (ref_day - parsed_day).days)
+                decay = 2.0 ** (-age_days / _RECENCY_HALF_LIFE_DAYS)
+                score *= 1.0 + recency_weight * decay
+            else:
+                # Keep undated wiki/note pages neutral rather than penalizing them against dated mail.
+                score *= 1.0 + recency_weight * 0.5
+
         title = (sem.title if sem else "") or (lex.title if lex else "") or doc_titles.get(path, path)
         snippet = (lex.snippet if lex and lex.snippet else "") or (sem.snippet if sem and sem.snippet else "") or doc_snippets.get(path, "")
         pool.append(
@@ -621,6 +649,7 @@ def rank_sleek_v3(
                 origin="primary",
                 semantic_score=sem_raw,
                 lexical_score=lex_raw,
+                date=doc_date,
             )
         )
 

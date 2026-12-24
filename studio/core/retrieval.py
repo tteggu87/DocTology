@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
+from email.utils import parsedate_to_datetime
 from functools import cached_property
 import hashlib
 import importlib.util
@@ -83,7 +85,89 @@ def _extract_raw_link_targets(text: str) -> tuple[tuple[str, ...], tuple[str, ..
 
 
 def _file_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+    # On Windows Python 3.12+, path stat reports creation time in st_ctime_ns
+    # while fstat reports ChangeTime. Use st_birthtime_ns consistently on Windows
+    # (falling back to 0 on older interpreters) and st_ctime_ns on POSIX.
+    timestamp = getattr(info, "st_birthtime_ns", 0) if _WINDOWS else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_mtime_ns, timestamp, info.st_size
+
+
+_PATH_DATE_RE = re.compile(r"(?:^|/)([0-9]{4}-[0-9]{2}-[0-9]{2})(?:[^0-9]|$)")
+_DOC_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|\Z)", re.M)
+_DOC_DATE_FIELD_RE = re.compile(
+    r"^(date|received|received_at|created|updated):[ \t]*(.+?)[ \t]*$", re.M | re.I,
+)
+_DOC_MAIL_DATE_RE = re.compile(r"^(?:-\s+)?(?:\*\*)?date:(?:\*\*)?\s*(.+)$", re.M | re.I)
+
+
+def _valid_iso_day(value: str) -> str:
+    value = value.strip().strip("\"'")
+    if len(value) >= 10 and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value[:10]):
+        try:
+            return date.fromisoformat(value[:10]).isoformat()
+        except ValueError:
+            return ""
+    try:
+        return datetime.fromisoformat(value).date().isoformat()
+    except ValueError:
+        try:
+            return parsedate_to_datetime(value).date().isoformat()
+        except (ValueError, TypeError, OverflowError):
+            return ""
+
+
+def _extract_path_date(rel: str) -> str:
+    match = _PATH_DATE_RE.search(rel.replace("\\", "/"))
+    if not match:
+        return ""
+    try:
+        return date.fromisoformat(match.group(1)).isoformat()
+    except ValueError:
+        return ""
+
+
+def _extract_document_date(rel: str, text: str) -> str:
+    head = text[:8192]
+    fm = _DOC_FRONTMATTER_RE.match(head)
+    if fm:
+        by_key: dict[str, str] = {}
+        for match in _DOC_DATE_FIELD_RE.finditer(fm.group(1)):
+            by_key.setdefault(match.group(1).lower(), match.group(2).strip())
+        for key in ("date", "received", "received_at", "created", "updated"):
+            if key in by_key:
+                if day := _valid_iso_day(by_key[key]):
+                    return day
+        body_head = head[fm.end(): fm.end() + 4096]
+    else:
+        body_head = head[:4096]
+    mail_match = _DOC_MAIL_DATE_RE.search(body_head)
+    if mail_match:
+        if day := _valid_iso_day(mail_match.group(1)):
+            return day
+    return _extract_path_date(rel)
+
+
+def _order_paths_newest_first(inv: Mapping[str, Path], paths: Iterable[str]) -> list[str]:
+    dated: list[tuple[str, str]] = []
+    undated: list[tuple[int, str]] = []
+    for rel in paths:
+        day = _extract_path_date(rel)
+        if day:
+            dated.append((day, rel))
+        else:
+            mtime = 0
+            candidate = inv.get(rel)
+            if candidate is not None:
+                try:
+                    mtime = candidate.lstat().st_mtime_ns
+                except OSError:
+                    mtime = 0
+            undated.append((mtime, rel))
+    dated.sort(key=lambda item: item[1])
+    dated.sort(key=lambda item: item[0], reverse=True)
+    undated.sort(key=lambda item: item[1])
+    undated.sort(key=lambda item: item[0], reverse=True)
+    return [rel for _, rel in dated] + [rel for _, rel in undated]
 
 
 def _read_regular_snapshot(candidate: Path, before: os.stat_result) -> bytes:
@@ -142,6 +226,7 @@ class SearchCandidate:
     passage: PassageRef | None = None
     lexical_focus: tuple[str, ...] = ()
     semantic_score: float | None = None
+    date: str = ""
 
     @property
     def read_hint(self) -> ReadHint:
@@ -169,9 +254,10 @@ class ReadReceipt:
     excerpt_sha256: str
     links: list[str] = field(default_factory=list)
     truncated: bool = False
+    date: str = ""
 
     def to_pointer_dict(self) -> dict:
-        return {
+        data = {
             "path": self.path,
             "title": self.title,
             "sha256": self.sha256,
@@ -181,6 +267,9 @@ class ReadReceipt:
             "excerptSha256": self.excerpt_sha256,
             "truncated": self.truncated,
         }
+        if self.date:
+            data["date"] = self.date
+        return data
 
 
 def _normalize(value: str) -> str:
@@ -989,6 +1078,10 @@ class UnifiedRetrieval:
         scope: str = "all",
         max_scan_files: int = 400,
         inventory: DocumentInventory | None = None,
+        prefer_recent: bool = False,
+        after: str = "",
+        before: str = "",
+        today: date | None = None,
     ) -> SearchResult:
         terms = _extract_terms(query)
         profile = self.search_profile()
@@ -1102,7 +1195,11 @@ class UnifiedRetrieval:
             anchors = []
         priority = list(dict.fromkeys([*named, *semantic_hits, *sqlite_hits, *anchors]))
         priority_set = set(priority)
-        ordered_paths = priority + [rel for rel in inv if rel not in priority_set]
+        remaining_paths = [rel for rel in inv if rel not in priority_set]
+        temporal_query = bool(prefer_recent or after or before)
+        if temporal_query:
+            remaining_paths = _order_paths_newest_first(inv, remaining_paths)
+        ordered_paths = priority + remaining_paths
         scan_limited = limited = len(ordered_paths) > max_scan_files
         scan_paths = ordered_paths[:max_scan_files]
         missing_raw_vectors = raw_paths - covered_raw_paths
@@ -1116,6 +1213,7 @@ class UnifiedRetrieval:
         doc_freq: dict[str, int] = {t: 0 for t in terms}
         doc_titles: dict[str, str] = {}
         doc_snippets: dict[str, str] = {}
+        doc_dates: dict[str, str] = {}
         doc_chars: dict[str, int] = {}
         adjacency: dict[str, set[str]] = {}
         live_sqlite_hits: set[str] = set()
@@ -1143,6 +1241,7 @@ class UnifiedRetrieval:
             norm_body = _normalize(text)
 
             doc_titles[rel] = title
+            doc_dates[rel] = _extract_document_date(rel, text)
             if not precise:
                 doc_snippets[rel] = _snippet(text, lookup)
             doc_chars[rel] = len(text)
@@ -1296,6 +1395,9 @@ class UnifiedRetrieval:
             scr_floor_ratio=policy.anchor_floor,
             raw_vector_coverage_incomplete=bool(missing_raw_vectors),
             lexical_term_matches=term_matches,
+            doc_dates=doc_dates,
+            today=today,
+            recency_weight=0.20 if temporal_query else 0.0,
         )
         rank_ms = max(0, int(round((time.perf_counter() - t_rank) * 1000)))
         channel_timings["fusion"] = {
@@ -1325,6 +1427,7 @@ class UnifiedRetrieval:
                 lexical_focus=tuple(t for t in outcome.rare_terms if t in term_matches.get(c.path, ()))
                 if c.path.startswith("raw/") else (),
                 semantic_score=semantic_hits[c.path].score if c.path in semantic_hits else None,
+                date=c.date or doc_dates.get(c.path, ""),
             )
             for c in outcome.candidates
         ]
@@ -1468,6 +1571,7 @@ class UnifiedRetrieval:
             excerpt_sha256=excerpt_sha256,
             links=links,
             truncated=len(excerpt) < len(text),
+            date=_extract_document_date(norm, text),
         )
 
     def verified_receipt_text(self, receipt: ReadReceipt | dict) -> tuple[str | None, str]:
