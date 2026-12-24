@@ -1116,6 +1116,54 @@ class StudioStore:
                 self._project_tracker(root)
         return {**existing, **patch}
 
+    def refresh_tracker_source_departments(
+        self,
+        root: str,
+        updates: dict[str, tuple[str, str]],
+        *,
+        reproject: bool = True,
+    ) -> dict[str, Any]:
+        """Update stored source departments without LLM re-extraction and reproject affected items."""
+        root = str(root)
+        if not updates:
+            return {"updatedSources": 0, "updatedPaths": []}
+        with self._tracker_write():
+            existing_rows = {
+                row["source_path"]: (row["department"], row["raw_department"])
+                for row in self._conn.execute(
+                    "SELECT source_path, department, raw_department FROM tracker_processed_sources WHERE workspace_root = ?",
+                    (root,),
+                ).fetchall()
+            }
+            source_params: list[tuple[str, str, str, str]] = []
+            obs_params: list[tuple[str, str, str]] = []
+            updated_paths: list[str] = []
+            for path, (department, raw_department) in updates.items():
+                current = existing_rows.get(path)
+                if current is None or current == (department, raw_department):
+                    continue
+                source_params.append((department, raw_department, root, path))
+                obs_params.append((department, root, path))
+                updated_paths.append(path)
+            if not source_params:
+                return {"updatedSources": 0, "updatedPaths": []}
+            self._conn.executemany(
+                """UPDATE tracker_processed_sources
+                   SET department = ?, raw_department = ?
+                   WHERE workspace_root = ? AND source_path = ?""",
+                source_params,
+            )
+            self._conn.executemany(
+                """UPDATE tracker_observations
+                   SET department = ?
+                   WHERE workspace_root = ? AND source_path = ? AND raw_department = ''""",
+                obs_params,
+            )
+            self._bump_tracker_revision(root, sync=True, dirty=not reproject)
+            if reproject:
+                self._project_tracker(root)
+        return {"updatedSources": len(updated_paths), "updatedPaths": sorted(updated_paths)}
+
     def _tracker_source_row(self, root: str, source_path: str) -> sqlite3.Row | None:
         return self._conn.execute(
             "SELECT * FROM tracker_processed_sources WHERE workspace_root = ? AND source_path = ?",

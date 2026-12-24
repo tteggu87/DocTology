@@ -1141,6 +1141,25 @@ export function createTrackerController({
     showToast("추출 기록을 초기화했습니다.");
   }
 
+  async function refreshDepartments() {
+    const button = $("tracker-departments-refresh");
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const result = await post("/departments/refresh", {});
+      await refresh();
+      const updated = Number(result?.updatedSources) || 0;
+      const checked = Number(result?.checkedSources) || 0;
+      showToast(
+        updated > 0
+          ? `부서 재판별 완료 · ${updated}/${checked}건 갱신`
+          : `부서 재판별 완료 · 변경 없음 (${checked}건 확인)`,
+      );
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function bindEvents() {
     const bind = (id, event, handler) => $(id).addEventListener(event, listener => {
       if (event === "submit") listener.preventDefault();
@@ -1248,6 +1267,7 @@ export function createTrackerController({
       populateRulesForm();
       showToast("추적 규칙을 저장했습니다.");
     });
+    bind("tracker-departments-refresh", "click", refreshDepartments);
     bind("tracker-source-search", "input", () => {
       sourceLimit = 100;
       if (data) renderSources();

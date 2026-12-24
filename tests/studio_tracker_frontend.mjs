@@ -243,6 +243,9 @@ const controller = createTrackerController({
     if (path.endsWith("/followup-draft")) {
       return { ok: true, body: { markdown: "# 주간 팔로업 안건\n- [ ] 패키지 수율" } };
     }
+    if (path.endsWith("/departments/refresh")) {
+      return { ok: true, body: { ok: true, checkedSources: 3, updatedSources: 1, updatedPaths: [source.sourcePath] } };
+    }
     if (path.endsWith("/sources/exclude")) {
       source.excluded = body.excluded;
       source.status = body.excluded ? "excluded" : "processed";
@@ -542,5 +545,14 @@ assert.deepEqual(configCall.body.subjectKeywords, ["주간보고", "주간업무
 assert.deepEqual(configCall.body.departmentAliases, { 생산기술: "공정기술팀", 품질보증: "품질팀" });
 assert.equal(configCall.body.dropWeeks, 2);
 assert.equal(configCall.body.stalledWeeks, 3);
+
+// Verify zero-LLM department refresh button calls API and reloads tracker state.
+const reqCountBeforeDeptRefresh = requests.length;
+await $("tracker-departments-refresh").click();
+const deptRefreshCall = posts.findLast(call => call.path === "/api/v2/tracker/departments/refresh");
+assert.ok(deptRefreshCall);
+assert.deepEqual(deptRefreshCall.body, {});
+assert.equal($("tracker-departments-refresh").disabled, false);
+assert.ok(requests.length > reqCountBeforeDeptRefresh);
 
 console.log("Studio weekly tracker frontend and CSP checks passed");

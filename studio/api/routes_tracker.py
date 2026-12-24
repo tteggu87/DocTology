@@ -10,6 +10,7 @@ import uuid
 
 from studio.api.intake import _bool_option
 from studio.api.routes_graphs import _DisconnectCancelEvent
+from studio.core.tracker_projection import refresh_tracker_departments
 from studio.core.tracker_risks import invalidate_tracker_alibis
 from studio.core.weekly_tracker import (
     _CONFIG_KEYS,
@@ -30,7 +31,10 @@ if TYPE_CHECKING:
 
 _PREFIX = "/api/v2/tracker/"
 _ITEM_ROUTE = re.compile(r"items/([^/]+)(/delete)?")
-_POST_ROUTES = {"config", "sync/stream", "sync/cancel", "items/merge", "sources/exclude", "purge", "followup-draft"}
+_POST_ROUTES = {
+    "config", "sync/stream", "sync/cancel", "items/merge",
+    "sources/exclude", "purge", "followup-draft", "departments/refresh",
+}
 _ITEM_FIELDS = {
     "title": "title",
     "department": "department",
@@ -281,6 +285,11 @@ def _write_tracker(
             reset_all=_bool_option(body, "resetAll", default=False),
         )
         app.tracker_source_inventory.invalidate()
+        return {"ok": True, **result}
+    if action == "departments/refresh":
+        result = refresh_tracker_departments(
+            app.workspace_root, store, source_inventory=app.tracker_source_inventory,
+        )
         return {"ok": True, **result}
     item_ids = _strings(body["itemIds"], "itemIds") if "itemIds" in body else None
     departments = _strings(body["departments"], "departments") if "departments" in body else None

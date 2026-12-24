@@ -45,6 +45,18 @@ _RANK_KEYS = frozenset({
     "팀장", "실장", "센터장", "본부장", "파트장", "그룹장", "이사", "상무", "전무", "부사장", "대표", "대표이사",
     "매니저", "프로", "연구원", "엔지니어", "manager", "lead", "director", "engineer",
 })
+_EN_DEPT_WORDS = frozenset({
+    "team", "dept", "department", "division", "group", "center", "centre", "lab", "office",
+    "unit", "part", "hq", "tf", "safety", "quality", "engineering", "operations", "ops",
+    "sales", "marketing", "finance", "legal", "hr", "it", "qa", "qc", "ehs", "rd", "rnd",
+    "pmo", "scm", "esg", "admin", "support", "infra", "security", "design", "product",
+    "platform", "data", "dev", "tech", "planning", "strategy", "business", "audit",
+    "compliance", "procurement", "manufacturing", "production", "cs", "dx", "ai", "ux",
+    "ui", "sw", "hw", "mes", "erp", "service", "research", "development",
+})
+_LATIN_NAME = re.compile(r"^[A-Za-z][A-Za-z\s.,'-]*$")
+_KO_PERSON_NAME = re.compile(r"^[가-힣]{2,4}$")
+_TRAILING_EDGE_PUNCT = " \t-–—/|,·•:"
 _BRACKET_TOKEN = re.compile(r"\[([^\[\]]+)\]|【([^【】]+)】|\(([^()]+)\)")
 _REPLY_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
 _ORG_UNIT = re.compile(
@@ -103,16 +115,76 @@ def _extract_subject_department(subject: str) -> str:
     return ""
 
 
+def _is_person_name_token(token: str, *, has_trailing_dept: bool = False) -> bool:
+    cleaned = unicodedata.normalize("NFKC", token).strip()
+    if not cleaned:
+        return False
+    if _ORG_UNIT.search(cleaned):
+        return False
+    if _LATIN_NAME.fullmatch(cleaned):
+        words = [word.casefold() for word in re.findall(r"[A-Za-z]+", cleaned)]
+        if not words or any(word in _EN_DEPT_WORDS for word in words):
+            return False
+        if len(words) == 1 and cleaned.isupper() and 2 <= len(cleaned) <= 6:
+            return False
+        return True
+    if has_trailing_dept and _KO_PERSON_NAME.fullmatch(cleaned):
+        return True
+    return False
+
+
+def _clean_trailing_department(text: str) -> str:
+    head = re.split(r"[\(\[【]", text, maxsplit=1)[0].strip(_TRAILING_EDGE_PUNCT)
+    if not head or "@" in head:
+        return ""
+    if "/" in head:
+        parts = [part.strip(_TRAILING_EDGE_PUNCT) for part in head.split("/")]
+        candidates = [
+            part for part in parts
+            if part and "@" not in part and not _is_non_dept_token(part)
+            and _department_key(part) not in _RANK_KEYS and not _is_person_name_token(part)
+        ]
+        for part in candidates:
+            if _ORG_UNIT.fullmatch(part) and part not in _GENERIC_ORG_WORDS:
+                return part
+        return candidates[0] if candidates else ""
+    tokens = [tok.strip(_TRAILING_EDGE_PUNCT) for tok in head.split() if tok.strip(_TRAILING_EDGE_PUNCT)]
+    while tokens and (_department_key(tokens[-1]) in _RANK_KEYS or _is_non_dept_token(tokens[-1])):
+        tokens.pop()
+    while tokens and (_department_key(tokens[0]) in _RANK_KEYS or _is_non_dept_token(tokens[0])):
+        tokens.pop(0)
+    candidate = " ".join(tokens).strip()
+    if (
+        not candidate
+        or "@" in candidate
+        or _is_non_dept_token(candidate)
+        or _department_key(candidate) in _RANK_KEYS
+        or _is_person_name_token(candidate)
+    ):
+        return ""
+    return candidate
+
+
 def _extract_sender_department_from_display(sender: str) -> str:
     if not sender:
         return ""
     display = re.sub(r"<[^>]+>", "", sender).strip().strip('"').strip("'").strip()
     if not display or "@" in display:
         return ""
+    trailing_dept = ""
     for match in _BRACKET_TOKEN.finditer(display):
         token = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        trailing = _clean_trailing_department(display[match.end():]) if match.group(3) is not None else ""
+        if token and _is_person_name_token(token, has_trailing_dept=bool(trailing)):
+            if trailing and not trailing_dept:
+                trailing_dept = trailing
+            continue
         if token and not _is_non_dept_token(token) and _department_key(token) not in _RANK_KEYS:
             return token
+        if trailing and not trailing_dept:
+            trailing_dept = trailing
+    if trailing_dept:
+        return trailing_dept
     if "/" in display:
         parts = [part.strip() for part in display.split("/") if part.strip() and "@" not in part]
         for part in parts:
@@ -526,3 +598,51 @@ def tracker_title_vectors(
     except Exception as exc:
         _LOG.warning("Tracker embeddings fell back to local matching (%s)", type(exc).__name__)
         return {}
+
+
+def refresh_tracker_departments(root, store, *, source_inventory=None) -> dict:
+    """Re-derive departments for already-stored sources without running LLM extraction."""
+    from studio.core.tracker_risks import invalidate_tracker_alibis
+    from studio.core.weekly_tracker import (
+        _REPORT_META_CACHE,
+        _REPORT_META_LOCK,
+        _read_report,
+        invalidate_tracker_folder_cache,
+    )
+
+    root = Path(root).resolve(strict=True)
+    invalidate_tracker_folder_cache()
+    with _REPORT_META_LOCK:
+        _REPORT_META_CACHE.clear()
+    snapshot = store.tracker_snapshot(str(root))
+    config = snapshot["config"]
+    aliases = config["department_aliases"]
+    source_folders = config["source_folders"]
+    read_config = {**config, "subject_keywords": []}
+    updates: dict[str, tuple[str, str]] = {}
+    for source in snapshot["sources"]:
+        path = source["source_path"]
+        report = None
+        try:
+            report = _read_report(root, path, read_config)
+        except (OSError, ValueError):
+            report = None
+        if report is not None:
+            meta = report[0]
+            updates[path] = (meta["department"], meta["raw_department"])
+        else:
+            raw_dept = tracker_department_hint(
+                path, source["subject"], source["sender"], "", {},
+                source_folders=source_folders,
+            )
+            dept = tracker_department_hint(
+                path, source["subject"], source["sender"], "", aliases,
+                source_folders=source_folders,
+            )
+            updates[path] = (dept, raw_dept)
+    result = store.refresh_tracker_source_departments(str(root), updates, reproject=True)
+    if result["updatedSources"] > 0:
+        if source_inventory is not None:
+            source_inventory.invalidate()
+        invalidate_tracker_alibis(store)
+    return {"checkedSources": len(snapshot["sources"]), **result}

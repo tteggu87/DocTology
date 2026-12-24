@@ -898,7 +898,10 @@
         <label>완전 침묵 기준 (주) <input id="tracker-drop-weeks" type="number" min="1" max="12" value="1"></label>
         <label>정체·복붙 기준 (주) <input id="tracker-stalled-weeks" type="number" min="2" max="12" value="2"></label>
       </div>
-      <button id="tracker-rules-save" type="submit">규칙 저장</button>
+      <div class="tracker-controls">
+        <button id="tracker-rules-save" type="submit">규칙 저장</button>
+        <button id="tracker-departments-refresh" class="btn-secondary" type="button">부서 재판별</button>
+      </div>
     </form>
     <section class="tracker-drawer-section" aria-labelledby="tracker-source-heading">
       <h3 id="tracker-source-heading">보고서</h3>

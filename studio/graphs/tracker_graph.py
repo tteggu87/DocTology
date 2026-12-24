@@ -228,6 +228,7 @@ class TrackerSyncGraph:
 
             pending: list[dict[str, Any]] = []
             skipped_sources: list[str] = []
+            dept_updates: dict[str, tuple[str, str]] = {}
             for source in discovered:
                 old = previous.get(source["source_path"]) or {}
                 from datetime import date as _date
@@ -241,6 +242,23 @@ class TrackerSyncGraph:
                     pending.append(source)
                 else:
                     skipped_sources.append(source["source_path"])
+                    if (
+                        old.get("department") != source["department"]
+                        or old.get("raw_department") != source["raw_department"]
+                    ):
+                        dept_updates[source["source_path"]] = (source["department"], source["raw_department"])
+
+            if dept_updates and not is_cancelled():
+                refreshed = self.store.refresh_tracker_source_departments(
+                    self.workspace, dept_updates, reproject=True,
+                )
+                if refreshed["updatedSources"] > 0:
+                    invalidate_tracker_alibis(self.store)
+                    snapshot = self.store.tracker_snapshot(self.workspace)
+                    revision = snapshot["sync_revision"]
+                    previous = {s["source_path"]: s for s in snapshot["sources"]}
+                    runtime["previous"] = previous
+                    runtime["revision"] = revision
 
             pending.sort(key=lambda row: (row["received_at"], row["source_path"]))
             total = len(pending)
