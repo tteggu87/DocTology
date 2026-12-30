@@ -1935,6 +1935,45 @@ source_of_truth: true
         self.assertEqual(status, "ok")
         self.assertEqual(observed, {"inside.txt"})
 
+    def test_collect_git_changed_files_includes_staged_diff_and_both_rename_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp) / "repo"
+            (repo_root / "docs").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(repo_root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo_root), "config", "user.email", "test@example.com"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_root), "config", "user.name", "Test"],
+                check=True,
+            )
+            settings = repo_root / "settings.yaml"
+            settings.write_text("value: old\n", encoding="utf-8")
+            note = repo_root / "docs" / "NOTE.md"
+            note.write_text("# Canonical Note\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo_root), "commit", "-qm", "initial"],
+                check=True,
+            )
+
+            # Stage a change and revert working copy to HEAD; --cached union must still report it.
+            settings.write_text("value: new\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo_root), "add", "settings.yaml"], check=True)
+            settings.write_text("value: old\n", encoding="utf-8")
+
+            # Rename a canonical doc; --no-renames must report both source and destination.
+            subprocess.run(
+                ["git", "-C", str(repo_root), "mv", "docs/NOTE.md", "NOTE.md"],
+                check=True,
+            )
+
+            observed, status = self.validator.collect_git_changed_files(repo_root)
+
+        self.assertEqual(status, "ok")
+        self.assertEqual(observed, {"settings.yaml", "docs/NOTE.md", "NOTE.md"})
+
     def test_git_coverage_excludes_default_list_alias_only_under_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"

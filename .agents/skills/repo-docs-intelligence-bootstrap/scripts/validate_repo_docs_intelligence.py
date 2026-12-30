@@ -2459,6 +2459,7 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
                 "-C",
                 str(repo_root),
                 "diff",
+                "--no-renames",
                 "--relative",
                 "--name-only",
                 "-z",
@@ -2469,24 +2470,24 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
             capture_output=True,
             check=False,
         )
-        if tracked.returncode != 0:
-            tracked = subprocess.run(
-                [
-                    "git",
-                    "--no-optional-locks",
-                    "-C",
-                    str(repo_root),
-                    "diff",
-                    "--cached",
-                    "--relative",
-                    "--name-only",
-                    "-z",
-                    "--",
-                    ".",
-                ],
-                capture_output=True,
-                check=False,
-            )
+        staged = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                str(repo_root),
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--relative",
+                "--name-only",
+                "-z",
+                "--",
+                ".",
+            ],
+            capture_output=True,
+            check=False,
+        )
         untracked = subprocess.run(
             [
                 "git",
@@ -2504,13 +2505,14 @@ def collect_git_changed_files(repo_root: Path) -> tuple[set[str] | None, str]:
         )
     except OSError:
         return None, "git_unavailable"
-    if tracked.returncode != 0 or untracked.returncode != 0:
+    if staged.returncode != 0 or untracked.returncode != 0:
         return None, "git_status_failed"
+    tracked_stdout = tracked.stdout if tracked.returncode == 0 else b""
 
     return (
         {
             value.decode("utf-8", errors="surrogateescape").replace("\\", "/")
-            for value in (tracked.stdout + untracked.stdout).split(b"\0")
+            for value in (tracked_stdout + staged.stdout + untracked.stdout).split(b"\0")
             if value
         },
         "ok",
